@@ -61,3 +61,25 @@ continuar o trabalho em outra sessão.
    - invalidar o `vu1NormShadow`;
    - se abortar, restaurar os QW 215 e 216 e voltar ao código original.
 3. Medir no R36H: tempo do VU1 por field com e sem a troca, fields/s e tempo por field. Depois, seguir para os programas `2cfd` e `cd8f`.
+
+## Atualização: modo de troca feito (medido no PC, 28/11/2026)
+- **Ciclos (medido):** 66 × vértices + 89, ou **+ 88 quando o último vértice pula o ISW do ADC**. A regra bate com
+  todas as 3.000 chamadas registradas. Implementado em `native4dfeReplace` (`PS2X_VU1_NATIVE=replace`).
+  - O programa termina com pc = 0x520 e ebit = 0 (medido).
+  - A troca só acontece com o pipeline vazio, sem XGKICK ativo e com orçamento de ciclos suficiente. Nos outros
+    casos, ou se a versão nativa abortar, roda o original (os QW 215 e 216 são restaurados antes).
+- **Equivalência (medido):** a luta roda 70 s com e sem a troca. Os 51 fields (4940–4990) e a VRAM no 4990 são
+  **idênticos byte a byte**. 100% das chamadas foram trocadas (16.384 de 16.384 numa rodada de 50 s).
+- **Desempenho (medido no PC): ainda sem ganho.**
+  - Versão nativa: ~22–28 µs por chamada.
+  - Original: ~23 µs por chamada, estimado pelo `PS2X_VU1_PROGSTATS` (751 ms / 32.990 chamadas do 4dfe, incluindo as
+    outras entradas).
+  - Causa provável (código): a versão nativa ainda faz, em toda FMAC, os testes de faixa do `fmacCore`, mais um `vnorm`
+    a cada leitura de operando e leituras escalares via memória (`lane()`).
+  - O ganho no A35 não foi medido.
+- **Próximos passos para ter ganho:**
+  1. Guardar os registradores já normalizados (`vnorm` só na escrita, como o código gerado faz).
+  2. Trocar `lane()` por extração direta.
+  3. Testar o caminho rápido sem os testes de faixa (`fmacFastImpl`, como o runtime faz quando as flags estão
+     mortas). A checagem `PS2X_VU1_NATIVE=check` precisa continuar 100%.
+  4. Medir no R36H.
