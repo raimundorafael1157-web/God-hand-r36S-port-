@@ -1,0 +1,61 @@
+== fase 0 ambiente 20211106-103837
+Linux rg351mp 4.4.189 #3 SMP Wed Oct 13 23:24:26 EDT 2021 aarch64 aarch64 aarch64 GNU/Linux
+NAME="Ubuntu"
+VERSION="19.10 (Eoan Ermine)"
+ID=ubuntu
+ldd (Ubuntu GLIBC 2.30-0ubuntu2.2) 2.30
+Game Console R35S/R36S fix by lxc
+processor	: 0
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd04
+CPU revision	: 2
+processor	: 1
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd04
+CPU revision	: 2
+processor	: 2
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd04
+CPU revision	: 2
+processor	: 3
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd04
+CPU revision	: 2
+/sys/devices/system/cpu/cpu0 gov=performance cur=1512000 min=1008000 max=1512000 avail=1008000 1200000 1248000 1296000 1512000 
+/sys/devices/system/cpu/cpu1 gov=performance cur=1512000 min=1008000 max=1512000 avail=1008000 1200000 1248000 1296000 1512000 
+/sys/devices/system/cpu/cpu2 gov=performance cur=1512000 min=1008000 max=1512000 avail=1008000 1200000 1248000 1296000 1512000 
+/sys/devices/system/cpu/cpu3 gov=performance cur=1512000 min=1008000 max=1512000 avail=1008000 1200000 1248000 1296000 1512000 
+/sys/class/devfreq/dmc gov=performance cur=786000000 avail=528000000 666000000 786000000
+/sys/class/devfreq/ff400000.gpu gov=performance cur=520000000 avail=520000000 480000000 400000000
+perf_event_paranoid=1 uid=0
+              total        used        free      shared  buff/cache   available
+Mem:            897         170          39           1         686         710
+Swap:             0           0           0
+/dev/mmcblk0p2  6.5G  5.7G  502M  93% /
+/sys/class/thermal/thermal_zone0 soc-thermal 49090
+/sys/class/thermal/thermal_zone1 gpu-thermal 49090
+-rw-r--r-- 1 root root 38921168 Feb  8  2020 /usr/lib/aarch64-linux-gnu/libmali-bifrost-g31-rxp0-wayland-gbm.so
+lrwxrwxrwx 1 root root       10 Feb  8  2020 /usr/lib/aarch64-linux-gnu/libmali.so -> libMali.so
+lrwxrwxrwx 1 root root       10 Apr 11  2019 /usr/lib/aarch64-linux-gnu/libmali.so.1 -> libmali.so
+== hashes
+56db0e177bd8e1b66bab8807881252c9cd8361250edff9640ef587d89ef49ca4  godhand-B
+0b9f78a715459ed7e3bc27222433831691d1dcc58dde6b5a4eff4ee2dc674bfe  godhand-X
+f68916198fc945a774ceb65ec96aad85048120729b24be7d9af1860f6ba77655  stage1.state
+7b70979805c993a15b83b138ccd1262009dbf4052fc17059abad0b01da8d8f32  run_bench_f0.sh
+823aeb46200159dc691c87384650ddba144ce2420f3a3865e726bdd929755d81  run_fase0.sh

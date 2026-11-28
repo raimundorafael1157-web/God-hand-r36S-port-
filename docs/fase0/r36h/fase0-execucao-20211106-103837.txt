@@ -1,0 +1,41 @@
+10:38:37 == fase 0 20211106-103837: ISO '/roms/ps2/God Hand (USA).iso', 135 s por execução, ordem B1 R1 P1 N1a N2a B2 N2b N1b P2 R2
+10:38:43 temperatura no início: 53 C
+10:39:43 == execução 1 (B1): godhand-B , temperatura antes 48 C
+10:41:59    [bench-summary] seconds=90 speed avg=7% p5=7% | fields/s avg=4.1 | frames/s avg=2.1 p5=2.0 | flips/s avg=0.0 p (exit code 124)
+10:42:59 == execução 2 (R1): godhand-X PS2X_RAMDUMP=300,900, temperatura antes 52 C
+10:45:15    [bench-summary] seconds=90 speed avg=6% p5=3% | fields/s avg=3.5 | frames/s avg=1.7 p5=1.0 | flips/s avg=0.0 p (exit code 124)
+10:45:15    [ramdump] state load at tick 4931
+10:45:15    [ramdump] tick +300 -> ramdump-300.bin
+10:46:15 == execução 3 (P1): godhand-X PS2X_HOSTPROF=1 PS2X_HOSTPROF_AFTER=45 PS2X_HOSTPROF_US=2000, temperatura antes 54 C
+10:48:32    [bench-summary] seconds=90 speed avg=6% p5=3% | fields/s avg=3.3 | frames/s avg=1.7 p5=1.0 | flips/s avg=0.0 p (exit code 124)
+10:48:32    [hostprof] 22446 samples -> hostprof.txt
+10:49:52 == execução 4 (N1a): godhand-X PS2X_NOVIF=1 PS2X_RAMDUMP=300,900, temperatura antes 55 C
+10:52:08    [bench-summary] seconds=90 speed avg=20% p5=20% | fields/s avg=12.1 | frames/s avg=6.0 p5=6.0 | flips/s avg=0. (exit code 124)
+10:52:08    [ramdump] state load at tick 4931
+10:52:08    [ramdump] tick +300 -> ramdump-300.bin
+10:52:08    [ramdump] tick +900 -> ramdump-900.bin
+10:55:08 == execução 5 (N2a): godhand-X PS2X_NOVIF=1 PS2X_STUB=15fba8 PS2X_RAMDUMP=300,900, temperatura antes 57 C
+10:57:24    [bench-summary] seconds=90 speed avg=24% p5=23% | fields/s avg=14.3 | frames/s avg=7.1 p5=7.0 | flips/s avg=0. (exit code 124)
+10:57:24    [stub] 0x15fba8 -> immediate return
+10:57:24    [ramdump] state load at tick 4931
+10:57:24    [ramdump] tick +300 -> ramdump-300.bin
+10:57:24    [ramdump] tick +900 -> ramdump-900.bin
+11:00:24 == execução 6 (B2): godhand-B , temperatura antes 58 C
+11:02:40    [bench-summary] seconds=90 speed avg=7% p5=7% | fields/s avg=4.1 | frames/s avg=2.1 p5=2.0 | flips/s avg=0.0 p (exit code 124)
+11:05:40 == execução 7 (N2b): godhand-X PS2X_NOVIF=1 PS2X_STUB=15fba8, temperatura antes 60 C
+11:07:56    [bench-summary] seconds=90 speed avg=24% p5=23% | fields/s avg=14.4 | frames/s avg=7.2 p5=7.0 | flips/s avg=0. (exit code 124)
+11:07:56    [stub] 0x15fba8 -> immediate return
+11:10:56 == execução 8 (N1b): godhand-X PS2X_NOVIF=1, temperatura antes 62 C
+11:13:12    [bench-summary] seconds=90 speed avg=20% p5=20% | fields/s avg=12.1 | frames/s avg=6.0 p5=6.0 | flips/s avg=0. (exit code 124)
+11:16:12 == execução 9 (P2): godhand-X PS2X_HOSTPROF=1 PS2X_HOSTPROF_AFTER=45 PS2X_HOSTPROF_US=2000, temperatura antes 60 C
+11:18:29    [bench-summary] seconds=90 speed avg=6% p5=3% | fields/s avg=3.3 | frames/s avg=1.7 p5=1.0 | flips/s avg=0.0 p (exit code 124)
+11:18:29    [hostprof] 22444 samples -> hostprof.txt
+11:21:29 == execução 10 (R2): godhand-X PS2X_RAMDUMP=300,900, temperatura antes 62 C
+11:23:45    [bench-summary] seconds=90 speed avg=6% p5=3% | fields/s avg=3.5 | frames/s avg=1.7 p5=1.0 | flips/s avg=0.0 p (exit code 124)
+11:23:45    [ramdump] state load at tick 4931
+11:23:45    [ramdump] tick +300 -> ramdump-300.bin
+11:23:45 == fim; temperatura 75 C
+Validação funcional (bytes diferentes na RAM do EE, mesmo field após o carregamento do save)
++300  R1 x R2: 1
++300  R1 x N1a: 2
++300  R1 x N2a: 106674

@@ -4,7 +4,34 @@ Este arquivo existe para passar o projeto inteiro para outra conta ou outra sess
 **Para quem chega agora (outra IA ou pessoa): leia tudo antes de agir.** As regras da seção 2 foram combinadas com
 o dono do projeto ao longo de muitas sessões e continuam valendo.
 
-Estado em: **27/11/2026, noite** (sexta-feira, dia do primeiro teste no aparelho).
+Estado em: **28/11/2026**. **Leia primeiro a seção 0**, que resume tudo o que aconteceu depois de 27/11. As seções 1 a 11
+são de 27/11 e continuam valendo.
+
+## 0. Atualização de 28/11/2026 (o mais recente)
+
+| Etapa | O que foi feito | Onde está |
+|---|---|---|
+| Teste A/B no R36H (27/11) | B: GSThread −24,5%, fps igual (2,1). O alarme falso de erro foi corrigido (`sceCdGetError`) | `docs/resultados-r36h-2026-11-27.md` |
+| Fase 1: VU1 | Microbenchmarks isolados (`tools/vu1_microbench`): FMAC ~202 ciclos no A35 (24% conta, 62% flags/anel/escrita, 15% contagem de ciclos); `movemask` do sse2neon 13 ciclos | `docs/medicoes/fase1-*` |
+| Rodada M (B × M) | Contagens exatas: 850 mil FMAC por field, caminho `double` 0,66%, GIF 7 mil envios de ~3,7 vértices; instrumentação +34,9% | `docs/medicoes/rodada-M-*`, `docs/relatorio-estrategico-r36h-2026-11-28.md`, `patches/medicao/M01-M03` |
+| **Fase 0 (no R36H)** | **B 244,6 ms por field (2,1 fps); N1 sem VIF/VU1 82,6 ms (6,0 fps), com a lógica idêntica byte a byte; N2 sem `Trans` 69,9 ms (7,1 fps), com a lógica alterada; IOP satura um núcleo nas variantes rápidas** | `docs/fase0/relatorio-fase0.md`, `docs/fase0/r36h/` (logs, validação, perfis), `patches/medicao/M04-fase0-experimental.patch`, `scripts/fase0/` |
+| Arquitetura do renderizador nativo | Recomendada: híbrida, trocando os 3 programas de malha do VU1 por código nativo na entrada do VU1 + GLES do GS para o resto + IOP/áudio nativos + runtime. Estimativa: ~5–6 fps só com o renderizador, 8–12 plausível com o resto. 30 fps sem caminho demonstrado | `docs/fase0/arquitetura-renderizador-nativo.md` |
+| **Fase R0 (Tela)** | **Autorizada e em andamento:** o B apresentar imagem na tela física do R36H, ritmo por relógio no painel de 78 Hz, telemetria; numa cópia descartável, sem tocar na referência | (ainda sem resultado) |
+
+**Regras novas do usuário para estas fases:**
+- Trabalhar em cópia descartável.
+- Não alterar a referência (A, B, runtime, patches).
+- Não avançar de fase sem autorização explícita (a R0 não autoriza a R1).
+- Na Fase 0 e na R0 o usuário pediu **sem commits**. Depois pediu explicitamente para atualizar o GitHub com as
+  informações atuais (este commit traz só relatórios, logs, scripts e patches de registro, nunca dados do jogo).
+
+**Achados que mudam premissas:**
+- `func_0030AC40` é a `main()` do jogo, não uma rotina de desenho.
+- O jogo é determinístico: a RAM do EE fica igual byte a byte entre execuções, o que serve de validação funcional.
+- O Celosia também substituiu o IOP e o áudio por código nativo.
+
+**Cuidado com o cartão do usuário:** o adaptador desconecta em arquivos grandes. Mandar binários em pedaços
+compactados de 4 MB, como fazem os atalhos 6 e 7.
 Branch de trabalho: `claude/artifact-session-5x53uj`. A `main` não foi alterada.
 Último commit antes deste arquivo: `90cddb6`.
 

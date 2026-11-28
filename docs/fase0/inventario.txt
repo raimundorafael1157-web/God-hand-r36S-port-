@@ -1,0 +1,38 @@
+# Fase 0 — inventário 2026-11-28T04:46:05Z
+repo HEAD: 17f2e5a23d71bfcf3ba9d937183d222018816795 branch claude/artifact-session-5x53uj
+árvore de produção: ad5f1b82c0901ec15d6b09afa3d274499e6a4edc + alterações 0010/vu-wait (status abaixo)
+ M runtime/ps2xRuntime/include/ps2_prof.h
+ M runtime/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_async_vif.cpp
+?? runtime/ps2xRuntime/include/sse2neon.h
+== binários de produção
+89a78cb4479706195dc2ab95225aa42f0f6883cde30d42da6660e587556225af  /home/user/God-hand-r36S-port-/builds/rk3326/godhand-A
+56db0e177bd8e1b66bab8807881252c9cd8361250edff9640ef587d89ef49ca4  /home/user/God-hand-r36S-port-/builds/rk3326/godhand-B
+f68916198fc945a774ceb65ec96aad85048120729b24be7d9af1860f6ba77655  /home/user/God-hand-r36S-port-/builds/rk3326/stage1.state
+a791104ed15cb006647a9b28d324c170ce6aa96e6f6c1c0d52d6f184a4429870  /home/user/God-hand-r36S-port-/source/godhand-recomp/build-x64/bin/godhand
+0b298a32e6c6df5034a6f0e16a4cfaef1fbd1ff56470d470287c643115258187  /home/user/God-hand-r36S-port-/source/godhand-recomp/build-rk3326/bin/godhand
+== cópia descartável
+/tmp/claude-0/-home-user-God-hand-r36S-port-/307435b0-379e-5e55-823e-4a332768f316/scratchpad/clean (worktree em 14e956a + 0001-0010 + M01 + M02-M03 + amostrador experimental)
+ M godhand.ini
+ M runtime/ps2xIOP/include/ps2x/iop/iop_pad.h
+ M runtime/ps2xIOP/src/iop_subsystem.cpp
+ M runtime/ps2xRuntime/CMakeLists.txt
+ M runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+ M runtime/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+ M runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+ M runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_async_vif.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_host_gamepads.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_pnach.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+ M runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+ M runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+ M runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+ M runtime/ps2xTest/CMakeLists.txt
+ M runtime/ps2xTest/tools/gs_replay.cpp
+ M src/CMakeLists.txt
+ M src/main.cpp
+?? build-rk3326-M/
+0b9f78a715459ed7e3bc27222433831691d1dcc58dde6b5a4eff4ee2dc674bfe  /tmp/claude-0/-home-user-God-hand-r36S-port-/307435b0-379e-5e55-823e-4a332768f316/scratchpad/fase0/godhand-X
+2128b1dd264a6aa7dec320560a5336d48f56bb8bc2f2cb309a1ebb7b3111a943  /tmp/claude-0/-home-user-God-hand-r36S-port-/307435b0-379e-5e55-823e-4a332768f316/scratchpad/fase0/godhand-X.unstripped
+3b60deb07d04e34876e68590372282948b1939141bf86e37a65af58124dade3a  ../GodHand-fase0.zip

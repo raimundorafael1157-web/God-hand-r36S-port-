@@ -1,0 +1,4 @@
+Validação funcional (bytes diferentes na RAM do EE, mesmo field após o carregamento do save)
++300  R1 x R2: 1
++300  R1 x N1a: 2
++300  R1 x N2a: 106674
