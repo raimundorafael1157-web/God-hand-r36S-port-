@@ -1,0 +1,466 @@
+diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 14:02:33.950818697 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 20:30:12.995340155 +0000
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #include "runtime/ps2_vu1.h"
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
+ #include "runtime/gs/ps2_gif_arbiter.h"
+@@ -1309,6 +1310,57 @@
+     m_stopRequested = true;
+ }
+ 
++namespace
++{
++    // R2 (VU1 nativo): PS2X_VU1_PROGSTATS=1 conta, por (imagem, pc de entrada), as chamadas, os ciclos do VU e o tempo
++    // do host gasto no VU1; imprime a cada ~10 s de host. So diagnostico.
++    thread_local uint32_t t_vu1EntryPc = 0u;
++    struct Vu1ProgStat { uint64_t calls = 0, cycles = 0, ns = 0; };
++    struct Vu1ProgStats
++    {
++        std::map<std::pair<uintptr_t, uint32_t>, Vu1ProgStat> table;
++        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    };
++    Vu1ProgStats *vu1ProgStats()
++    {
++        static Vu1ProgStats *stats = []() -> Vu1ProgStats * {
++            const char *v = std::getenv("PS2X_VU1_PROGSTATS");
++            return v && *v && *v != '0' ? new Vu1ProgStats() : nullptr;
++        }();
++        return stats;
++    }
++    const char *vu1ProgName(uintptr_t program)
++    {
++        static const std::pair<uint64_t, const char *> known[] = {
++            {0x2CFD7F04D22A4C7Full, "2cfd"}, {0x390AE9C7C1A68D47ull, "390a"}, {0x4DFEF01657B65F6Aull, "4dfe"},
++            {0x5DCE334B68799D95ull, "5dce"}, {0xCD8F1FC2068BD71Dull, "cd8f"}};
++        for (const auto &k : known)
++            if (reinterpret_cast<uintptr_t>(findCompiledVu1ProgramByHash(k.first)) == program)
++                return k.second;
++        return program ? "outro" : "interp";
++    }
++    void vu1ProgStatsAdd(Vu1ProgStats &stats, uintptr_t program, uint32_t entry, uint64_t cycles, uint64_t ns)
++    {
++        auto &e = stats.table[{program, entry}];
++        ++e.calls;
++        e.cycles += cycles;
++        e.ns += ns;
++        const auto now = std::chrono::steady_clock::now();
++        if (now - stats.last < std::chrono::seconds(10))
++            return;
++        stats.last = now;
++        uint64_t totalNs = 0;
++        for (const auto &kv : stats.table)
++            totalNs += kv.second.ns;
++        for (const auto &kv : stats.table)
++            std::fprintf(stderr, "[vu1-progstats] %s:%x calls %llu cycles %llu host %.1f ms (%.1f%%) %.1f ns/cycle\n",
++                         vu1ProgName(kv.first.first), kv.first.second, static_cast<unsigned long long>(kv.second.calls),
++                         static_cast<unsigned long long>(kv.second.cycles), kv.second.ns / 1e6,
++                         totalNs ? 100.0 * kv.second.ns / totalNs : 0.0,
++                         kv.second.cycles ? static_cast<double>(kv.second.ns) / kv.second.cycles : 0.0);
++    }
++}
++
+ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+                              uint8_t *vuData, uint32_t dataSize,
+                              GS &gs, PS2Memory *memory,
+@@ -1318,6 +1370,7 @@
+     const ps2x_prof::Scope profScope(m_unit == Unit::VU1 ? ps2x_prof::VU1 : ps2x_prof::VU0);
+     resetScheduler();
+     m_state.pc = startPC & microAddressMask();
++    t_vu1EntryPc = m_state.pc;
+     m_state.ebit = false;
+     m_state.haltAfterDelaySlot = false;
+     m_state.stoppedByD = false;
+@@ -1391,6 +1444,16 @@
+             }
+         }
+     }
++    if (Vu1ProgStats *ps = m_unit == Unit::VU1 ? vu1ProgStats() : nullptr)
++    {
++        const uint64_t c0 = m_cycle;
++        const auto t0 = std::chrono::steady_clock::now();
++        const auto program = reinterpret_cast<uintptr_t>(lookupCompiledVu1Program(vuCode, codeSize, memory));
++        VU1InterpreterAccess::runLoop(*this, vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles, true);
++        vu1ProgStatsAdd(*ps, program, t_vu1EntryPc, m_cycle - c0,
++                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
++        return;
++    }
+     VU1InterpreterAccess::runLoop(*this, vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles, true);
+ }
+ 
+diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 14:02:33.630568926 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 20:50:39.321115646 +0000
+@@ -4149,6 +4149,8 @@
+         vu.advanceOneCycle();
+         return ended ? StepResult::Ended : StepResult::Continue;
+     }
++
++#include "vu1_native_4dfe.inl"
+ };
+ 
+ void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);
+diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	1970-01-01 00:00:00.000000000 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 20:50:39.319740742 +0000
+@@ -0,0 +1,359 @@
++    // ---------------------------------------------------------------------------------------------------------------
++    // R2 (VU1 nativo): programa 4DFEF01657B65F6A, entrada 0x520 (malha com skinning de 3 ossos, saida ST/RGBA/XYZ).
++    // Transcricao instrucao a instrucao do microprograma (0x0B8..0x518), na ordem do programa, sem simular o tempo do
++    // pipeline. Mesma aritmetica do codigo gerado: operandos normalizados (vnorm), MUL/ADD/MADD em float com
++    // arredondamento para zero (MXCSR do VU), cargas e ITOF/CLIP sobre o valor cru. As flags lidas pelo programa sao
++    // resolvidas estaticamente: FMAND le a MAC do OPMSUB (4 ciclos antes), FCAND le o clip do CLIP do mesmo vertice, Q
++    // vem do DIV anterior em ordem de programa (todas as leituras ficam >= 7 ciclos depois do DIV). As flags "sticky"
++    // de zero/sinal sao acumuladas como no fmacV. Qualquer operacao fora da faixa segura (fmacCore.safe == false) ou
++    // DIV por zero aborta (retorna false) e o chamador roda o codigo original.
++    // Nao inclui dados do jogo: so a semantica das instrucoes do VU.
++    // ---------------------------------------------------------------------------------------------------------------
++    struct Native4dfe
++    {
++        __m128 R[33]; // vf0..vf31 cru; [32] = ACC
++        int32_t vi[16];
++        float q, p, i;
++        uint32_t clip, mac, statusIn;
++        __m128 stickyZero, stickySign;
++        uint32_t stickyScalar;
++        uint32_t lastMac;
++        uint32_t exactOps;
++        bool bail;
++        uint8_t *mem;
++        VU1Interpreter *vuMutable;
++        uint32_t vertices;
++        uint32_t adcSkips;
++    };
++
++    static VU1_FORCE_INLINE __m128 nN(const Native4dfe &n, uint32_t r)
++    {
++        return r == 0u ? kVf0() : vnorm(n.R[r]);
++    }
++
++    static VU1_FORCE_INLINE __m128 nB(const Native4dfe &n, uint32_t r, uint32_t lane)
++    {
++        const __m128 v = nN(n, r);
++        switch (lane)
++        {
++        case 0u: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 0, 0, 0));
++        case 1u: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1));
++        case 2u: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2));
++        default: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3));
++        }
++    }
++
++    static VU1_FORCE_INLINE void nW(Native4dfe &n, uint32_t r, __m128 value, uint32_t dest)
++    {
++        if (r != 0u)
++            n.R[r] = blendDest(n.R[r], value, dest);
++    }
++
++    template <FK K>
++    static VU1_FORCE_INLINE __m128 nF(Native4dfe &n, uint32_t dest, __m128 s, __m128 t, __m128 a, uint32_t *mac = nullptr)
++    {
++        constexpr bool productSum = K == FK::Madd || K == FK::Msub || K == FK::Opmsub;
++        const FmacCore c = fmacCore<K>(dest, s, t, a);
++        if (!c.safe)
++        {
++            // Mesmo caminho do fmacV: o valor vem do fmacExact (so difere perto de FLT_MIN/FLT_MAX), as flags
++            // "sticky" tambem. fmacExact nao usa vu/ctx alem da assinatura.
++            static Vu1FastCtx dummyCtx;
++            FmacFlags flags;
++            __m128 normalized;
++            const __m128 result = fmacExact<K>(*n.vuMutable, dummyCtx, 0u, dest, c.s, c.t, a, c.result, normalized, flags);
++            n.stickyScalar |= flags.status | flags.extra;
++            ++n.exactOps;
++            if (mac)
++                *mac = flags.mac;
++            return result;
++        }
++        __m128 zeroLanes = c.resultZero;
++        __m128 signLanes = c.result;
++        if constexpr (productSum)
++        {
++            zeroLanes = _mm_or_ps(zeroLanes, c.productZero);
++            signLanes = _mm_or_ps(signLanes, c.product);
++        }
++        if (dest != 0xFu)
++        {
++            const __m128 mask = destMask(dest);
++            zeroLanes = _mm_and_ps(zeroLanes, mask);
++            signLanes = _mm_and_ps(signLanes, mask);
++        }
++        n.stickyZero = _mm_or_ps(n.stickyZero, zeroLanes);
++        n.stickySign = _mm_or_ps(n.stickySign, signLanes);
++        if (mac)
++        {
++            const uint32_t sign = kRev4[_mm_movemask_ps(c.result)] & dest;
++            const uint32_t zeroBits = kRev4[_mm_movemask_ps(c.resultZero)] & dest;
++            *mac = zeroBits | (sign << 4);
++        }
++        return c.result;
++    }
++
++    // LQ.dest vf[t], imm(vi[s])
++    static VU1_FORCE_INLINE void nLQ(Native4dfe &n, uint32_t t, int32_t base, int32_t imm, uint32_t dest)
++    {
++        nW(n, t, ldq(n.mem, qaddr(base, imm)), dest);
++    }
++
++    static VU1_FORCE_INLINE void nSQ(Native4dfe &n, uint32_t s, int32_t base, int32_t imm, uint32_t dest)
++    {
++        const __m128 v = s == 0u ? kVf0() : n.R[s];
++        storeDest(reinterpret_cast<float *>(n.mem + qaddr(base, imm)), v, dest);
++    }
++
++    static VU1_FORCE_INLINE int32_t nILW(const Native4dfe &n, int32_t base, int32_t imm, uint32_t lane)
++    {
++        return static_cast<int16_t>(ldw(n.mem, qaddr(base, imm) + lane * 4u) & 0xFFFFu);
++    }
++
++    static VU1_FORCE_INLINE void nCLIP(Native4dfe &n, __m128 fsRaw, __m128 ftRaw)
++    {
++        const uint32_t wBits = static_cast<uint32_t>(_mm_extract_ps(ftRaw, 3));
++        const int32_t limit = (wBits & 0x7F800000u) != 0u ? static_cast<int32_t>(wBits & 0x7FFFFFFFu) : 0x007FFFFF;
++        alignas(16) uint32_t lanes[4];
++        _mm_store_ps(reinterpret_cast<float *>(lanes), fsRaw);
++        uint32_t flags = 0u;
++        for (uint32_t component = 0; component < 3u; ++component)
++        {
++            const uint32_t bits = lanes[component];
++            if (static_cast<int32_t>(bits) > limit)
++                flags |= 1u << (component * 2u);
++            if (static_cast<int32_t>(bits ^ 0x80000000u) > limit)
++                flags |= 2u << (component * 2u);
++        }
++        n.clip = ((n.clip << 6) | (flags & 0x3Fu)) & 0xFFFFFFu;
++    }
++
++    static VU1_FORCE_INLINE bool nDIV(Native4dfe &n, float numRaw, float denRaw, const VU1Interpreter &vu)
++    {
++        const float num = vu.normalizeOperand(numRaw);
++        const float den = vu.normalizeOperand(denRaw);
++        if (den == 0.0f)
++        {
++            n.bail = true;
++            return false;
++        }
++        uint32_t ignored = 0u;
++        n.q = vu.normalizeResult(num / den, ignored);
++        return true;
++    }
++
++    static VU1_FORCE_INLINE float lane(__m128 v, uint32_t l)
++    {
++        alignas(16) float f[4];
++        _mm_store_ps(f, v);
++        return f[l];
++    }
++
++    static VU1_FORCE_INLINE __m128 nI(const Native4dfe &n) { return _mm_set1_ps(vnormScalar(n.i)); }
++    static VU1_FORCE_INLINE __m128 nQ(const Native4dfe &n) { return _mm_set1_ps(vnormScalar(n.q)); }
++    static VU1_FORCE_INLINE float vnormScalar(float v) { return lane(vnorm(_mm_set1_ps(v)), 0u); }
++
++    static VU1_FORCE_INLINE int16_t i16(int32_t v) { return static_cast<int16_t>(v); }
++
++    // Roda o programa inteiro (entrada 0x520 ate o fim no 0x518). Retorna false se abortou (estado de n invalido).
++    static bool native4dfeRun(const VU1Interpreter &vu, Native4dfe &n)
++    {
++        constexpr uint32_t X = 0x8u, Y = 0x4u, Z = 0x2u, W = 0x1u, XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu;
++        constexpr float k255 = 255.0f;
++        const float k001 = std::bit_cast<float>(0x3C23D70Au);  // LOI 0.01
++        const float k1_127 = std::bit_cast<float>(0x3C010204u); // LOI 0.00787402
++        __m128 &A = n.R[32];
++        int32_t *vi = n.vi;
++        n.stickyZero = _mm_setzero_ps();
++        n.stickySign = _mm_setzero_ps();
++        n.stickyScalar = 0u;
++        n.exactOps = 0u;
++        n.bail = false;
++        n.vertices = 0u;
++        n.adcSkips = 0u;
++        // 0x520: B 0x0B8 (atraso: NOP)
++        // 0x0B8 XTOP vi4
++        vi[4] = static_cast<int32_t>(vu.m_state.top & 0x3FFu);
++        nLQ(n, 27, vi[4], 0, XYZW);                 // 0x0C0
++        vi[5] = i16(vi[4] + 256);                   // 0x0C8
++        n.i = k255;                                 // 0x0D0
++        nW(n, 14, nF<FK::Mul>(n, W, kVf0(), _mm_set1_ps(vnormScalar(n.i)), _mm_setzero_ps()), W); // 0x0D8 MULi.w vf14,vf0,I
++        nSQ(n, 27, vi[5], 0, XYZW);                 // 0x0E0
++        n.i = k001;                                 // 0x0F8
++        vi[6] = i16(vi[5] + 1);                     // 0x100
++        vi[7] = static_cast<int16_t>(ldw(n.mem, qaddr(vi[4], 0)) & 0xFFFFu); // 0x108 ILWR.x
++        vi[7] = i16(vi[8] & vi[7]);                 // 0x110
++        vi[4] = i16(vi[4] + 2);                     // 0x118
++        nLQ(n, 14, vi[4], 4, XYZ);                  // 0x120
++        vi[11] = nILW(n, vi[4], 3, 1);              // 0x128
++        vi[12] = nILW(n, vi[4], 3, 2);              // 0x130
++        vi[13] = nILW(n, vi[4], 3, 3);              // 0x138
++        nW(n, 14, itof<0u>(n.R[14]), XYZ);          // 0x140
++        nLQ(n, 15, vi[11], 0, XYZW);                // 0x148
++        nLQ(n, 16, vi[11], 1, XYZW);                // 0x150
++        nLQ(n, 17, vi[11], 2, XYZW);                // 0x158
++        {                                           // 0x160 MULi.xyz vf14 | LQ vf18,3(vi11)
++            const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 14), nI(n), _mm_setzero_ps());
++            nLQ(n, 18, vi[11], 3, XYZW);
++            nW(n, 14, u, XYZ);
++        }
++        nLQ(n, 27, vi[12], 0, XYZW);                // 0x168
++        nLQ(n, 28, vi[13], 0, XYZW);                // 0x170
++        nLQ(n, 5, vi[4], 0, XYZW);                  // 0x178
++        nLQ(n, 23, vi[4], 5, XYZW);                 // 0x180
++        nW(n, 23, itof<0u>(n.R[23]), XYZW);         // 0x188 ITOF0 | LOI 1/127
++        n.i = k1_127;
++        nW(n, 23, nF<FK::Mul>(n, XYZW, nN(n, 23), nI(n), _mm_setzero_ps()), XYZW); // 0x190
++        // 0x198..0x1F0: matriz misturada dos 3 ossos (vf15..vf18), com as cargas intercaladas
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 15), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 29, vi[12], 1, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 27), nB(n, 14, 1), A); nLQ(n, 30, vi[13], 1, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 14, 2), A); n.i = k001; nW(n, 15, u, XYZW); } // 0x1A8 | LOI
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 16), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 27, vi[12], 2, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 14, 1), A); nLQ(n, 28, vi[13], 2, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 30), nB(n, 14, 2), A); nW(n, 16, u, XYZW); }
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 17), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 29, vi[12], 3, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 27), nB(n, 14, 1), A); nLQ(n, 30, vi[13], 3, XYZW); A = u; }
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 14, 2), A); nW(n, 17, u, XYZW); }
++        A = nF<FK::Mul>(n, XYZW, nN(n, 18), nB(n, 14, 0), _mm_setzero_ps());   // 0x1E0
++        A = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 14, 1), A);                // 0x1E8
++        nW(n, 18, nF<FK::Madd>(n, XYZW, nN(n, 30), nB(n, 14, 2), A), XYZW);   // 0x1F0
++        A = nF<FK::Mul>(n, XYZW, nN(n, 15), nB(n, 5, 0), _mm_setzero_ps());   // 0x1F8
++        A = nF<FK::Madd>(n, XYZW, nN(n, 16), nB(n, 5, 1), A);                 // 0x200
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 17), nB(n, 5, 2), A); nLQ(n, 22, 0, 201, XYZW); A = u; } // 0x208
++        nW(n, 5, nF<FK::Madd>(n, XYZW, nN(n, 18), nB(n, 0, 3), A), XYZW);     // 0x210
++        A = blendDest(A, nF<FK::Mul>(n, XYZ, nN(n, 15), nB(n, 23, 0), _mm_setzero_ps()), XYZ); // 0x218
++        A = blendDest(A, nF<FK::Madd>(n, XYZ, nN(n, 16), nB(n, 23, 1), A), XYZ);               // 0x220
++        A = blendDest(A, nF<FK::Madd>(n, XYZ, nN(n, 17), nB(n, 23, 2), A), XYZ);               // 0x228
++        nW(n, 31, nF<FK::Madd>(n, XYZW, kVf0(), nB(n, 0, 3), A), XYZW);                        // 0x230
++        {                                                                                       // 0x238 ERLENG P,vf31
++            const float x = vu.normalizeOperand(lane(n.R[31], 0)), y = vu.normalizeOperand(lane(n.R[31], 1)),
++                        z = vu.normalizeOperand(lane(n.R[31], 2));
++            const float len = std::sqrt(x * x + y * y + z * z);
++            n.p = len != 0.0f ? 1.0f / len : len;
++        }
++        vi[11] = nILW(n, vi[4], 9, 1);              // 0x240
++        vi[12] = nILW(n, vi[4], 9, 2);              // 0x248
++        vi[13] = nILW(n, vi[4], 9, 3);              // 0x250
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps()); nLQ(n, 14, vi[4], 10, XYZ); A = u; } // 0x258
++        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A);                  // 0x260
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A);                  // 0x268
++        nW(n, 26, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A), XYZW);     // 0x270
++        A = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps());    // 0x278
++        A = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A);                 // 0x280
++        A = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A);                 // 0x288
++        {                                                                     // 0x290 MADDw vf13 | DIV Q,vf0w,vf26w
++            const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A);
++            nDIV(n, 1.0f, lane(n.R[26], 3), vu);
++            nW(n, 13, u, XYZW);
++        }
++        nLQ(n, 6, vi[4], 2, XY);                    // 0x298
++        n.R[6] = blendDest(n.R[6], _mm_set1_ps(1.0f), Z); // 0x2A0 MR32.z vf6,vf0 (vf6.z = vf0.w)
++        nW(n, 14, itof<0u>(n.R[14]), XYZ);          // 0x2B0 ITOF0 | LOI 0.01
++        n.i = k001;
++        nW(n, 14, nF<FK::Mul>(n, XYZ, nN(n, 14), nI(n), _mm_setzero_ps()), XYZ); // 0x2B8
++        nW(n, 6, itof<12u>(n.R[6]), XY);            // 0x2C0
++        nLQ(n, 27, vi[11], 0, XYZW);                // 0x2C8
++        nLQ(n, 28, vi[12], 0, XYZW);                // 0x2D0
++        nLQ(n, 29, vi[13], 0, XYZW);                // 0x2D8
++        if (n.bail)
++            return false;
++
++        for (;;)
++        {
++            ++n.vertices;
++            // 0x2E0 CLIPw.xyz vf13,vf13w | LQ vf30,1(vi11)
++            nCLIP(n, n.R[13], n.R[13]);
++            nLQ(n, 30, vi[11], 1, XYZW);
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 27), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 27, vi[12], 1, XYZW); A = u; } // 0x2E8
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 14, 1), A); nLQ(n, 28, vi[13], 1, XYZW); A = u; }             // 0x2F0
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 14, 2), A); nLQ(n, 29, vi[11], 2, XYZW); nW(n, 15, u, XYZW); } // 0x2F8
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 30), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 30, vi[12], 2, XYZW); A = u; } // 0x300
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 27), nB(n, 14, 1), A); nLQ(n, 27, vi[13], 2, XYZW); A = u; }             // 0x308
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 14, 2), A); nLQ(n, 28, vi[11], 3, XYZW); nW(n, 16, u, XYZW); } // 0x310
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 29), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 29, vi[12], 3, XYZW); A = u; } // 0x318
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 30), nB(n, 14, 1), A); nLQ(n, 30, vi[13], 3, XYZW); A = u; }             // 0x320
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 27), nB(n, 14, 2), A); nLQ(n, 5, vi[4], 6, XYZW); nW(n, 17, u, XYZW); }   // 0x328
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 28), nB(n, 14, 0), _mm_setzero_ps()); nLQ(n, 23, vi[4], 11, XYZW); A = u; } // 0x330
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 14, 1), A); nLQ(n, 7, vi[4], 1, XYZW); A = u; }               // 0x338
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 30), nB(n, 14, 2), A); nLQ(n, 19, 0, 203, XYZW); nW(n, 18, u, XYZW); }    // 0x340
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 15), nB(n, 5, 0), _mm_setzero_ps()); nLQ(n, 14, vi[4], 16, XYZ); A = u; }  // 0x348
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 16), nB(n, 5, 1), A); nLQ(n, 6, vi[4], 2, XY); A = u; }                  // 0x350
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 17), nB(n, 5, 2), A); n.R[6] = blendDest(n.R[6], _mm_set1_ps(1.0f), Z); A = u; } // 0x358
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 18), nB(n, 0, 3), A); vi[15] = nILW(n, vi[4], 0, 3); nW(n, 5, u, XYZW); } // 0x360
++            nW(n, 23, itof<0u>(n.R[23]), XYZW);     // 0x368 ITOF0 | IADDI vi7,-1
++            vi[7] = i16(vi[7] - 1);
++            { const __m128 u = itof<0u>(n.R[14]); nLQ(n, 20, 0, 216, XYZ); nW(n, 14, u, XYZ); } // 0x370
++            nW(n, 7, itof<0u>(n.R[7]), XYZW);       // 0x378 ITOF0 vf7 | FCAND 0x3FFFF
++            vi[1] = (n.clip & 0x3FFFFu) != 0u ? 1 : 0;
++            nW(n, 6, itof<12u>(n.R[6]), XY);        // 0x380 ITOF12 | LOI 1/127
++            n.i = k1_127;
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 23), nI(n), _mm_setzero_ps()); n.i = k001; nW(n, 23, u, XYZW); } // 0x388
++            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 14), nI(n), _mm_setzero_ps()); vi[2] = i16(vi[15] & vi[8]); nW(n, 14, u, XYZ); } // 0x390
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 7), nN(n, 19), _mm_setzero_ps()); nLQ(n, 27, 0, 200, XYZW); nW(n, 7, u, XYZW); } // 0x398
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 26), nQ(n), _mm_setzero_ps()); nLQ(n, 28, 0, 201, XYZW); nW(n, 8, u, XYZW); }    // 0x3A0
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 15), nB(n, 23, 0), _mm_setzero_ps()); nLQ(n, 29, 0, 202, XYZW); A = u; }       // 0x3A8
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 16), nB(n, 23, 1), A); nLQ(n, 19, 0, 215, XYZ); A = u; }                     // 0x3B0
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 17), nB(n, 23, 2), A); vi[14] = i16(vi[15] & vi[3]); A = u; }                // 0x3B8
++            nW(n, 23, nF<FK::Madd>(n, XYZW, kVf0(), nB(n, 0, 3), A), XYZW);                                                            // 0x3C0
++            A = nF<FK::Mul>(n, XYZW, nN(n, 27), nB(n, 31, 0), _mm_setzero_ps());                                                        // 0x3C8
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 31, 1), A); nSQ(n, 19, 0, 216, XYZ); A = u; }                     // 0x3D0
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 31, 2), A); vi[11] = nILW(n, vi[4], 15, 1); A = u; }              // 0x3D8
++            { const __m128 u = nF<FK::Madd>(n, XYZW, kVf0(), nB(n, 0, 3), A); vi[12] = nILW(n, vi[4], 15, 2); nW(n, 31, u, XYZW); }     // 0x3E0
++            { const __m128 u = nF<FK::Mul>(n, W, nN(n, 7), nN(n, 25), _mm_setzero_ps()); vi[13] = nILW(n, vi[4], 15, 3); nW(n, 7, u, W); } // 0x3E8
++            { const __m128 u = nF<FK::Add>(n, W, nN(n, 22), nB(n, 0, 0), _mm_setzero_ps()); vi[1] = i16(vi[1] | vi[14]); nW(n, 8, u, W); } // 0x3F0
++            nW(n, 20, nF<FK::Sub>(n, XYZ, nN(n, 20), nN(n, 19), _mm_setzero_ps()), XYZ);                                                // 0x3F8
++            { const __m128 u = _mm_max_ps(nN(n, 31), nB(n, 0, 0)); nLQ(n, 27, 0, 204, XYZW); nW(n, 31, u, XYZW); }                      // 0x400
++            nLQ(n, 28, 0, 205, XYZW);                                                                                                   // 0x408
++            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 8), nN(n, 19), _mm_setzero_ps()); nLQ(n, 29, 0, 206, XYZW); nW(n, 21, u, XYZ); } // 0x410
++            { const __m128 u = ftoi<4u>(nN(n, 8)); nSQ(n, 8, 0, 215, XYZ); nW(n, 8, u, XYZW); }                                         // 0x418
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 27), nB(n, 31, 0), _mm_setzero_ps()); nLQ(n, 27, 0, 211, XYZW); A = u; }      // 0x420
++            A = nF<FK::Madd>(n, XYZW, nN(n, 28), nB(n, 31, 1), A);                                                                     // 0x428
++            A = nF<FK::Madd>(n, XYZW, nN(n, 29), nB(n, 31, 2), A);                                                                     // 0x430
++            { const __m128 u = nF<FK::Madd>(n, XYZ, nN(n, 25), nB(n, 0, 3), A); nSQ(n, 8, vi[6], 2, XYZW); nW(n, 31, u, XYZ); }         // 0x438
++            { const __m128 u = nF<FK::Add>(n, XYZ, nN(n, 27), nN(n, 6), _mm_setzero_ps());                                              // 0x440 | MTIR vi9,vf8w
++              vi[9] = static_cast<int16_t>(static_cast<uint32_t>(_mm_extract_ps(n.R[8], 3)) & 0xFFFFu); nW(n, 6, u, XYZ); }
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps()); nLQ(n, 27, vi[11], 0, XYZW); A = u; }     // 0x448
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A); nLQ(n, 28, vi[12], 0, XYZW); A = u; }                   // 0x450
++            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 7), nN(n, 31), _mm_setzero_ps()); nLQ(n, 29, vi[13], 0, XYZW); nW(n, 7, u, XYZ); } // 0x458
++            nW(n, 6, nF<FK::Mul>(n, XYZW, nN(n, 6), nQ(n), _mm_setzero_ps()), XYZW);                                                    // 0x460
++            A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A);                                                                       // 0x468
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A); vi[9] = i16(vi[9] + vi[3]); nW(n, 26, u, XYZW); }       // 0x470
++            const bool taken = vi[2] != 0;                                                                                             // 0x478 MINIw | IBNE vi2
++            nW(n, 7, _mm_min_ps(nN(n, 7), nB(n, 14, 3)), XYZW);
++            nSQ(n, 6, vi[6], 0, XYZW);                                                                                                 // 0x480 (atraso)
++            uint32_t crossMac = 0u;
++            if (!taken)
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 20), nN(n, 21), _mm_setzero_ps()), XYZ);                                 // 0x488
++                nF<FK::Opmsub>(n, XYZ, nN(n, 21), nN(n, 20), A, &crossMac);                                                            // 0x490 (vf0)
++            }
++            else
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 21), nN(n, 20), _mm_setzero_ps()), XYZ);                                 // 0x4A0
++                nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 21), A, &crossMac);                                                            // 0x4A8 (vf0)
++            }
++            nDIV(n, 1.0f, lane(n.R[26], 3), vu);                                                                                       // 0x498/0x4B0
++            nW(n, 7, ftoi<0u>(nN(n, 7)), XYZW);                                                                                        // 0x4B8
++            A = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps()); vi[14] = 32;                                            // 0x4C0
++            A = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A); vi[14] = i16(vi[14] & static_cast<int32_t>(crossMac));               // 0x4C8
++            vi[1] = i16(vi[1] | vi[14]);                                                                                               // 0x4D0
++            { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 23), nN(n, 0), _mm_setzero_ps()); nSQ(n, 7, vi[6], 1, XYZW); nW(n, 31, u, XYZW); } // 0x4D8
++            const bool skipAdc = vi[1] == 0;                                                                                           // 0x4E0 MADDAz | IBEQ vi1
++            A = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A);
++            nW(n, 13, nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A, &n.lastMac), XYZW); vi[6] = i16(vi[6] + 3);                    // 0x4E8 (atraso)
++            if (!skipAdc)                                                                                                              // 0x4F0 ISW.w vi9,-1(vi6)
++                storeDest(reinterpret_cast<float *>(n.mem + qaddr(vi[6], -1)),
++                          _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(static_cast<uint16_t>(vi[9] & 0xFFFF)))), W);
++            else
++                ++n.adcSkips;
++            const bool again = vi[7] != 0;                                                                                             // 0x4F8 IBNE vi7
++            vi[4] = i16(vi[4] + 6);                                                                                                    // 0x500 (atraso)
++            if (n.bail)
++                return false;
++            if (!again)
++                break;
++            if (n.vertices > 4096u)
++                return false;
++        }
++        // 0x508 XGKICK vi5 (feito pelo chamador), 0x510 E, 0x518 NOP
++        return true;
++    }
