@@ -83,3 +83,20 @@ continuar o trabalho em outra sessão.
   3. Testar o caminho rápido sem os testes de faixa (`fmacFastImpl`, como o runtime faz quando as flags estão
      mortas). A checagem `PS2X_VU1_NATIVE=check` precisa continuar 100%.
   4. Medir no R36H.
+
+## Atualização 2: primeira otimização (medido no PC, 28/11/2026)
+- **Mudanças:**
+  - registradores normalizados guardados (`vnorm` só na escrita);
+  - extração direta de lanes;
+  - FMAC em float simples, sem os testes de faixa. Continua indo ao caminho exato quando o produto satura, como no
+    `fmacFastImpl`. Desliga com `PS2X_VU1_NATIVE_FAST=0`.
+- **O OPMSUB do teste de face precisa do caminho exato (medido):** com o float simples, o sinal de z errou em
+  4.955 de 17.408 chamadas, por cancelamento, e o bit ADC 0x8000 saiu diferente. Com o OPMSUB no caminho exato,
+  a checagem volta a dar **19.456 de 19.456 chamadas idênticas**.
+- **Troca, 70 s de luta:** 24.576 de 24.576 chamadas trocadas. Os 51 fields e a VRAM continuam **idênticos** à rodada sem
+  troca.
+- **Desempenho no PC:** **14,8 µs por chamada nativa**, contra ~23 µs estimados para o original. Isso dá **~1,5× no
+  4dfe:520**.
+  - O 4dfe responde por ~12% do tempo do VU1 no PC (`PS2X_VU1_PROGSTATS`).
+  - O ganho total do VU1 é pequeno até os programas `2cfd` e `cd8f` (~85% do tempo) também terem versão nativa.
+  - O ganho no A35 ainda não foi medido.

@@ -301,8 +301,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
  void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 21:35:06.381820541 +0000
-@@ -0,0 +1,363 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 22:58:14.984751346 +0000
+@@ -0,0 +1,431 @@
 +    // ---------------------------------------------------------------------------------------------------------------
 +    // R2 (VU1 nativo): programa 4DFEF01657B65F6A, entrada 0x520 (malha com skinning de 3 ossos, saida ST/RGBA/XYZ).
 +    // Transcricao instrucao a instrucao do microprograma (0x0B8..0x518), na ordem do programa, sem simular o tempo do
@@ -317,6 +317,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    struct Native4dfe
 +    {
 +        __m128 R[33]; // vf0..vf31 cru; [32] = ACC
++        __m128 Nn[33]; // os mesmos registradores ja normalizados (vnorm so na escrita)
 +        int32_t vi[16];
 +        float q, p, i;
 +        uint32_t clip, mac, statusIn;
@@ -325,6 +326,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +        uint32_t lastMac;
 +        uint32_t exactOps;
 +        bool bail;
++        bool fast;
 +        uint8_t *mem;
 +        VU1Interpreter *vuMutable;
 +        uint32_t vertices;
@@ -334,7 +336,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +
 +    static VU1_FORCE_INLINE __m128 nN(const Native4dfe &n, uint32_t r)
 +    {
-+        return r == 0u ? kVf0() : vnorm(n.R[r]);
++        return r == 0u ? kVf0() : n.Nn[r];
 +    }
 +
 +    static VU1_FORCE_INLINE __m128 nB(const Native4dfe &n, uint32_t r, uint32_t lane)
@@ -352,13 +354,71 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    static VU1_FORCE_INLINE void nW(Native4dfe &n, uint32_t r, __m128 value, uint32_t dest)
 +    {
 +        if (r != 0u)
++        {
 +            n.R[r] = blendDest(n.R[r], value, dest);
++            n.Nn[r] = blendDest(n.Nn[r], vnorm(value), dest);
++        }
 +    }
 +
 +    template <FK K>
 +    static VU1_FORCE_INLINE __m128 nF(Native4dfe &n, uint32_t dest, __m128 s, __m128 t, __m128 a, uint32_t *mac = nullptr)
 +    {
 +        constexpr bool productSum = K == FK::Madd || K == FK::Msub || K == FK::Opmsub;
++        // O OPMSUB do teste de face fica no caminho exato: o sinal de z decide o ADC e, por cancelamento, o float
++        // rapido erra o sinal em alguns vertices (medido: 4.955 de 17.408 chamadas diferentes).
++        if (K != FK::Opmsub && n.fast)
++        {
++            constexpr bool cross = K == FK::Opmsub || K == FK::Opmula;
++            __m128 fs = s, ft = t;
++            if constexpr (cross)
++            {
++                fs = _mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 0, 2, 1));
++                ft = _mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 1, 0, 2));
++            }
++            __m128 result, product = _mm_setzero_ps();
++            bool saturated = false;
++            if constexpr (K == FK::Add)
++                result = _mm_add_ps(fs, ft);
++            else if constexpr (K == FK::Sub)
++                result = _mm_sub_ps(fs, ft);
++            else
++            {
++                product = _mm_mul_ps(fs, ft);
++                if constexpr (productSum)
++                    saturated = (static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(_mm_and_ps(product, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))),
++                                                                                  _mm_set1_ps(std::numeric_limits<float>::max())))) & kRev4[dest]) != 0u;
++                if constexpr (K == FK::Mul || K == FK::Opmula)
++                    result = product;
++                else if constexpr (K == FK::Madd)
++                    result = _mm_add_ps(a, product);
++                else
++                    result = _mm_sub_ps(a, product);
++            }
++            if (!saturated)
++            {
++                if constexpr (cross)
++                    result = _mm_and_ps(result, destMask(0xEu));
++                const __m128 zero = _mm_setzero_ps();
++                const __m128 resultZero = _mm_cmpeq_ps(result, zero);
++                __m128 zeroLanes = resultZero, signLanes = result;
++                if constexpr (productSum)
++                {
++                    zeroLanes = _mm_or_ps(zeroLanes, _mm_or_ps(_mm_cmpeq_ps(fs, zero), _mm_cmpeq_ps(ft, zero)));
++                    signLanes = _mm_or_ps(signLanes, product);
++                }
++                if (dest != 0xFu)
++                {
++                    const __m128 mask = destMask(dest);
++                    zeroLanes = _mm_and_ps(zeroLanes, mask);
++                    signLanes = _mm_and_ps(signLanes, mask);
++                }
++                n.stickyZero = _mm_or_ps(n.stickyZero, zeroLanes);
++                n.stickySign = _mm_or_ps(n.stickySign, signLanes);
++                if (mac)
++                    *mac = (kRev4[_mm_movemask_ps(resultZero)] & dest) | ((kRev4[_mm_movemask_ps(result)] & dest) << 4);
++                return result;
++            }
++        }
 +        const FmacCore c = fmacCore<K>(dest, s, t, a);
 +        if (!c.safe)
 +        {
@@ -449,9 +509,13 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +
 +    static VU1_FORCE_INLINE float lane(__m128 v, uint32_t l)
 +    {
-+        alignas(16) float f[4];
-+        _mm_store_ps(f, v);
-+        return f[l];
++        switch (l)
++        {
++        case 0u: return _mm_cvtss_f32(v);
++        case 1u: return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1)));
++        case 2u: return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2)));
++        default: return _mm_cvtss_f32(_mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3)));
++        }
 +    }
 +
 +    static VU1_FORCE_INLINE __m128 nI(const Native4dfe &n) { return _mm_set1_ps(vnormScalar(n.i)); }
@@ -469,6 +533,10 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +        const float k1_127 = std::bit_cast<float>(0x3C010204u); // LOI 0.00787402
 +        __m128 &A = n.R[32];
 +        int32_t *vi = n.vi;
++        for (uint32_t r = 0; r < 33u; ++r)
++            n.Nn[r] = vnorm(n.R[r]);
++        static const bool fastEnv = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_FAST"); return !v || *v != '0'; }();
++        n.fast = fastEnv;
 +        n.stickyZero = _mm_setzero_ps();
 +        n.stickySign = _mm_setzero_ps();
 +        n.stickyScalar = 0u;
@@ -552,7 +620,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +            nW(n, 13, u, XYZW);
 +        }
 +        nLQ(n, 6, vi[4], 2, XY);                    // 0x298
-+        n.R[6] = blendDest(n.R[6], _mm_set1_ps(1.0f), Z); // 0x2A0 MR32.z vf6,vf0 (vf6.z = vf0.w)
++        nW(n, 6, _mm_set1_ps(1.0f), Z); // 0x2A0 MR32.z vf6,vf0 (vf6.z = vf0.w)
 +        nW(n, 14, itof<0u>(n.R[14]), XYZ);          // 0x2B0 ITOF0 | LOI 0.01
 +        n.i = k001;
 +        nW(n, 14, nF<FK::Mul>(n, XYZ, nN(n, 14), nI(n), _mm_setzero_ps()), XYZ); // 0x2B8
@@ -583,7 +651,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 30), nB(n, 14, 2), A); nLQ(n, 19, 0, 203, XYZW); nW(n, 18, u, XYZW); }    // 0x340
 +            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 15), nB(n, 5, 0), _mm_setzero_ps()); nLQ(n, 14, vi[4], 16, XYZ); A = u; }  // 0x348
 +            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 16), nB(n, 5, 1), A); nLQ(n, 6, vi[4], 2, XY); A = u; }                  // 0x350
-+            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 17), nB(n, 5, 2), A); n.R[6] = blendDest(n.R[6], _mm_set1_ps(1.0f), Z); A = u; } // 0x358
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 17), nB(n, 5, 2), A); nW(n, 6, _mm_set1_ps(1.0f), Z); A = u; } // 0x358
 +            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 18), nB(n, 0, 3), A); vi[15] = nILW(n, vi[4], 0, 3); nW(n, 5, u, XYZW); } // 0x360
 +            nW(n, 23, itof<0u>(n.R[23]), XYZW);     // 0x368 ITOF0 | IADDI vi7,-1
 +            vi[7] = i16(vi[7] - 1);
