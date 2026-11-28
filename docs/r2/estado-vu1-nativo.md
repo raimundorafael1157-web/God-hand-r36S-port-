@@ -51,7 +51,11 @@ continuar o trabalho em outra sessão.
 1. ~~Checagem~~ **feita e 100% idêntica** (acima). Fórmula do status usada:
    `((statusIn & 0xFF0) & ~0x30) | nibbles(lastMac) | (sticky << 6)`.
 2. Modo de troca: rodar o nativo no lugar do original. Para isso:
-   - calcular os ciclos com uma fórmula ajustada aos dados do original;
+   - calcular os ciclos com uma fórmula ajustada aos dados do original. **Medido no PC** (3.000 chamadas, ciclos do
+     original do início ao fim do programa, no log `[vu1-native-cyc]`): **ciclos = 66 × vértices + 88 ou 89**. Foram
+     2.097 chamadas com +89 e 903 com +88. O número de ADCs pulados não influi (coeficiente ~0). Falta descobrir o que
+     decide 88 ou 89; provavelmente o caminho do último vértice. Para isso, registrar `taken`/`skipAdc` do último
+     vértice. Em nenhuma das chamadas havia XGKICK ativo no início;
    - fazer o XGKICK;
    - zerar as filas do pipeline;
    - invalidar o `vu1NormShadow`;
