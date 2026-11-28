@@ -1,0 +1,87 @@
+[   0.0030][BOOT] settings: wrote the default /roms/ports/godhand-r1/run/godhand.ini
+[   0.0031][BOOT] settings: env: GODHAND_HEADLESS=0 (wins over godhand.ini 1)
+[   0.0031][BOOT] settings: env: GODHAND_TIME_LIMIT_SECONDS=120 (wins over godhand.ini 120)
+[   0.0031][BOOT] settings: ini: GODHAND_DUMP_ON_TIME_LIMIT=1
+[   0.0032][BOOT] settings: ini: GODHAND_MISSING_FUNCTION=stop
+[   0.0032][BOOT] settings: ini: GODHAND_DLL_LOG=/roms/ports/godhand-r1/run/logs/dll_loads.csv
+[   0.0032][BOOT] settings: ini: PS2X_GS_RENDERER=native
+[   0.0032][BOOT] settings: env: PS2X_GS_SCALE=1 (wins over godhand.ini 1)
+[   0.0032][BOOT] settings: ini: GODHAND_START_MAXIMIZED=0
+[   0.0032][BOOT] settings: ini: GODHAND_START_FULLSCREEN=0
+[   0.0032][BOOT] settings: ini: PS2X_DUMP_RAM_ON_MISSING=/roms/ports/godhand-r1/run/logs/missing_ram.bin
+[   0.0032][BOOT] settings: ini: GODHAND_DUMP_RAM=/roms/ports/godhand-r1/run/logs/timeout_ram.bin
+[   0.0033][BOOT] settings: ini: PS2X_THREAD_POLICY=off
+[   0.0033][BOOT] settings: ini: PS2X_SHOW_FPS=0
+[   0.0033][BOOT] controls file: /roms/ports/godhand-r1/run/controls.ini
+[controls] wrote /roms/ports/godhand-r1/run/controls.ini with the default layout
+[   0.0165][BOOT] time limit: 120 s (hang dump at the limit)
+[   0.0168][BOOT] disc image: /roms/ps2/God Hand (USA).iso
+[CDIMAGE] mounted /roms/ps2/God Hand (USA).iso (8 entries)
+[   0.0195][BOOT] SYSTEM.CNF 57 bytes, lba 276 (boot configuration)
+[   0.0196][BOOT] SLUS_215.03 3607008 bytes, lba 277 (boot ELF)
+[   0.0196][BOOT] MODULES/IRX.IMS 314304 bytes, lba 2175 (IRX module archive)
+[   0.0196][BOOT] MODULES/IOPRP310.IMG 278353 bytes, lba 2039 (IOP replacement (reboot) image)
+[   0.0197][BOOT] _DATA.AFS 1541885952 bytes, lba 2329 (CRI AFS archive (1445 entries; the 81 SNR2 .rel DLLs are entries 706-1428))
+[   0.0197][BOOT] GODHAND.FST 32944 bytes, lba 755204 (file table)
+[   0.0197][BOOT] 0FLISTDV.DIR 23 bytes, lba 755203 (file list ("WOLVES.FST\r\n_DATA.AFS\r\n"))
+[   0.1870][BOOT] SLUS_215.03 sha256 1742f95bef65bdb2aa57b7a77df4ac7619a092e9646e1ea325bc32ec8a64f3cd (matches SLUS-21503)
+[gs-gpu] waiting for the window's EGL display (window not open yet)
+INFO: Initializing raylib 5.5
+INFO: Platform backend: NATIVE DRM
+INFO: Supported raylib modules:
+INFO:     > rcore:..... loaded (mandatory)
+INFO:     > rlgl:...... loaded (mandatory)
+INFO:     > rshapes:... loaded (optional)
+INFO:     > rtextures:. loaded (optional)
+INFO:     > rtext:..... loaded (optional)
+INFO:     > rmodels:... loaded (optional)
+INFO:     > raudio:.... loaded (optional)
+INFO: DISPLAY: No graphic card set, trying platform-gpu-card
+INFO: DISPLAY: Failed to open platform-gpu-card, trying card1
+INFO: DISPLAY: Failed to open graphic card1, trying card0
+INFO: DISPLAY: Selected DRM connector mode 640x480 (640x480p@78)
+INFO: DISPLAY: Device initialized successfully
+INFO:     > Display size: 640 x 480
+INFO:     > Screen size:  640 x 480
+INFO:     > Render size:  640 x 480
+INFO:     > Viewport offsets: 0, 0
+WARNING: GetCurrentMonitor() not implemented on target platform
+WARNING: GetCurrentMonitor() not implemented on target platform
+WARNING: SetWindowPosition() not available on target platform
+INFO: GL: Supported extensions count: 93
+INFO: GL: OpenGL device information:
+INFO:     > Vendor:   ARM
+INFO:     > Renderer: Mali-G31
+INFO:     > Version:  OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+INFO:     > GLSL:     OpenGL ES GLSL ES 3.20
+INFO: GL: VAO extension detected, VAO functions loaded successfully
+INFO: GL: NPOT textures extension detected, full NPOT textures supported
+INFO: GL: ETC1 compressed textures supported
+INFO: GL: ASTC compressed textures supported
+INFO: INPUT: Initialized input device /dev/input/event2 as gamepad
+WARNING: DRM: Failed to change keyboard mode, an SSH keyboard is probably used
+INFO: PLATFORM: DRM: Initialized successfully
+INFO: TEXTURE: [ID 1] Texture loaded successfully (1x1 | R8G8B8A8 | 1 mipmaps)
+INFO: TEXTURE: [ID 1] Default texture loaded successfully
+INFO: SHADER: [ID 1] Vertex shader compiled successfully
+INFO: SHADER: [ID 2] Fragment shader compiled successfully
+INFO: SHADER: [ID 3] Program shader loaded successfully
+INFO: SHADER: [ID 3] Default shader loaded successfully
+INFO: RLGL: Render batch vertex buffers loaded successfully in RAM (CPU)
+INFO: RLGL: Render batch vertex buffers loaded successfully in VRAM (GPU)
+INFO: RLGL: Default OpenGL state initialized successfully
+INFO: TEXTURE: [ID 2] Texture loaded successfully (128x128 | GRAY_ALPHA | 1 mipmaps)
+INFO: FONT: Default font loaded successfully (224 glyphs)
+INFO: SYSTEM: Working Directory: /roms/ports/godhand-r1/run
+INFO: AUDIO: Device initialized successfully
+INFO:     > Backend:       miniaudio | ALSA
+INFO:     > Format:        32-bit IEEE Floating Point -> 32-bit IEEE Floating Point
+INFO:     > Channels:      2 -> 2
+INFO:     > Sample rate:   48000 -> 48000
+INFO:     > Periods size:  1440
+INFO: STREAM: Initialized successfully (48000 Hz, 16 bit, Stereo)
+[gs-gles] host EGL display captured (config 2)
+WARNING: GetWindowHandle() not implemented on target platform
+WARNING: GetWindowHandle() not implemented on target platform
+[gs-gles] host display, shared context (surfaceless); SSBO bindings 70, compute SSBO blocks 35, max block 256 MB; buffer storage yes; SSBO remap off; no framebuffer fetch
+[gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f

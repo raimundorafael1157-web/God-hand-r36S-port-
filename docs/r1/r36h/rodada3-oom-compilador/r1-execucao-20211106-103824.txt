@@ -1,0 +1,13 @@
+10:38:27 == início (log desta execução: /roms/ports/godhand-r1/run/r1-execucao-20211106-103824.txt)
+10:38:27 == GD: 120 s, temperatura 56 C, extras: PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_GS_FIELD_DUMP=4936,4950,/roms/ports/godhand-r1/run/dump-GD
+10:38:43    saiu: [gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+10:38:43    [gs-gles] host EGL display captured (config 2)
+10:38:43    [gs-gles] host display, shared context (surfaceless); SSBO bindings 70, compute SSBO blocks 35, max block 256 MB; buffer storage yes; SSBO remap off; no framebuffer fetch
+10:38:43    [gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+10:39:03 == G5: 300 s, temperatura 52 C, extras: PS2X_GS_GPU=1 PS2X_FRAME_DUMP_EVERY=300 PS2X_SCREENSHOT_FIELDS=4960,5000,5100,5200,5400
+10:39:13    saiu: [gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+10:39:13    [gs-gles] host EGL display captured (config 2)
+10:39:13    [gs-gles] host display, shared context (surfaceless); SSBO bindings 70, compute SSBO blocks 35, max block 256 MB; buffer storage yes; SSBO remap off; no framebuffer fetch
+10:39:13    [gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+10:39:34 == fim, temperatura 53 C
+10:39:34 resultados em /roms/ports/godhand-r1/ENVIAR

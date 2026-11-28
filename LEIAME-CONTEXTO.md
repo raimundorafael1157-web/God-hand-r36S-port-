@@ -4,7 +4,7 @@ Este arquivo existe para passar o projeto inteiro para outra conta ou outra sess
 **Para quem chega agora (outra IA ou pessoa): leia tudo antes de agir.** As regras da seção 2 foram combinadas com
 o dono do projeto ao longo de muitas sessões e continuam valendo.
 
-Estado em: **28/11/2026**. **Leia primeiro a seção 0**, que resume tudo o que aconteceu depois de 27/11. As seções 1 a 11
+Estado em: **28/11/2026 (noite)**. **Leia primeiro a seção 0**, que resume tudo o que aconteceu depois de 27/11. As seções 1 a 11
 são de 27/11 e continuam valendo.
 
 ## 0. Atualização de 28/11/2026 (o mais recente)
@@ -16,7 +16,8 @@ são de 27/11 e continuam valendo.
 | Rodada M (B × M) | Contagens exatas: 850 mil FMAC por field, caminho `double` 0,66%, GIF 7 mil envios de ~3,7 vértices; instrumentação +34,9% | `docs/medicoes/rodada-M-*`, `docs/relatorio-estrategico-r36h-2026-11-28.md`, `patches/medicao/M01-M03` |
 | **Fase 0 (no R36H)** | **B 244,6 ms por field (2,1 fps); N1 sem VIF/VU1 82,6 ms (6,0 fps), com a lógica idêntica byte a byte; N2 sem `Trans` 69,9 ms (7,1 fps), com a lógica alterada; IOP satura um núcleo nas variantes rápidas** | `docs/fase0/relatorio-fase0.md`, `docs/fase0/r36h/` (logs, validação, perfis), `patches/medicao/M04-fase0-experimental.patch`, `scripts/fase0/` |
 | Arquitetura do renderizador nativo | Recomendada: híbrida, trocando os 3 programas de malha do VU1 por código nativo na entrada do VU1 + GLES do GS para o resto + IOP/áudio nativos + runtime. Estimativa: ~5–6 fps só com o renderizador, 8–12 plausível com o resto. 30 fps sem caminho demonstrado | `docs/fase0/arquitetura-renderizador-nativo.md` |
-| **Fase R0 (Tela)** | **Autorizada e em andamento:** o B apresentar imagem na tela física do R36H, ritmo por relógio no painel de 78 Hz, telemetria; numa cópia descartável, sem tocar na referência | (ainda sem resultado) |
+| **Fase R0 (Tela)** | **Concluída e aprovada:** imagem na tela física por 15 min, page flip no vblank (78 Hz), sem piscar nem rasgar (confirmado pelo usuário), sem regressão (mesmos eventos no mesmo tempo de jogo). Mas 0,34 field/s e 1 quadro a cada ~11 s: GSThread (rasterizador de CPU) a 100% | `docs/r0/relatorio-r0.md`, `docs/r0/r36h/`, `patches/R0-tela.patch`, `patches/R0-raylib-rcore_drm.patch`, `scripts/r0/` |
+| **R1-A (GS em GLES 3.2)** | **Autorizada pelo usuário (implementação completa) e em andamento.** Backend de GPU do Windows portado para EGL/GLES; no PC, 99,89–99,95% dos pixels iguais à CPU. No R36H: contexto ok; rodada 2 parou num erro de shader do Mali (corrigido), rodada 3 por falta de memória no compilador do Mali (shader reduzido 6,3×, aguardando teste) | `docs/r1/estado-r1a.md`, `docs/r1/r36h/`, `patches/R1A-gs-gles.patch`, `scripts/r1/`, `tools/r1/` |
 
 **Regras novas do usuário para estas fases:**
 - Trabalhar em cópia descartável.
@@ -24,6 +25,14 @@ são de 27/11 e continuam valendo.
 - Não avançar de fase sem autorização explícita (a R0 não autoriza a R1).
 - Na Fase 0 e na R0 o usuário pediu **sem commits**. Depois pediu explicitamente para atualizar o GitHub com as
   informações atuais (este commit traz só relatórios, logs, scripts e patches de registro, nunca dados do jogo).
+
+**Regras da R1-A (autorização do usuário):** implementar o GS nativo em GLES 3.2 de verdade, com autonomia técnica;
+manter EE, VIF, VU1, DMA/GIF, IOP e SPU2 como estão; trabalhar em cópia separada; não sobrescrever a referência;
+fallback só localizado e documentado; não sacrificar a imagem por fps; registrar fps de apresentação e fields/s
+separados. Parar só se houver risco de perda de dados, alteração irreversível da referência, gasto ou bloqueio externo.
+
+**Como o usuário testa agora:** pacote completo `GodHand-R1-completo.zip` (programa e save em pedaços de 4 MB;
+a ISO já está no cartão), atalho "GodHand - 9 GS GPU R1" (~8 min), e ele manda a pasta `ports/godhand-r1/ENVIAR`.
 
 **Achados que mudam premissas:**
 - `func_0030AC40` é a `main()` do jogo, não uma rotina de desenho.
@@ -33,7 +42,7 @@ são de 27/11 e continuam valendo.
 **Cuidado com o cartão do usuário:** o adaptador desconecta em arquivos grandes. Mandar binários em pedaços
 compactados de 4 MB, como fazem os atalhos 6 e 7.
 Branch de trabalho: `claude/artifact-session-5x53uj`. A `main` não foi alterada.
-Último commit antes deste arquivo: `90cddb6`.
+Último commit antes deste arquivo: `90cddb6`. Atualizações seguintes: `a7897e4` (Fase 0) e o commit da R0/R1-A.
 
 ---
 

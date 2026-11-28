@@ -1,0 +1,13 @@
+10:38:13 == R1 atalho iniciado (pasta: /roms/ports/godhand-r1)
+10:38:13 Juntando 6 pedaços de godhand-R1...
+10:38:19 godhand-R1 conferido
+10:38:19 Juntando 4 pedaços de stage1.state...
+10:38:23 stage1.state conferido
+10:38:24 ISO: /roms/ps2/God Hand (USA).iso
+10:38:24 Limpando /home/ark/godhand-teste-run (12 MB, cópia de teste antigo)
+10:38:24 Limpando /home/ark/godhand-fase0-run (12 MB, cópia de teste antigo)
+10:38:24 Limpando /home/ark/godhand-r0-run (44 MB, cópia de teste antigo)
+10:38:24 Espaço livre em /home/ark agora: 932 MB
+10:38:24 Pasta de execução: /roms/ports/godhand-r1/run (livre: 15809 MB)
+10:38:24 R1: ~8 min (GPU 2 min + GPU 5 min). Não mexa até voltar ao menu.
+10:39:34 Pronto (código 0): mande TODOS os arquivos da pasta ports/godhand-r1/ENVIAR

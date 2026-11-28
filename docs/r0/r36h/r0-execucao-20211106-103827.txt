@@ -1,0 +1,20 @@
+10:38:36 == REF: godhand-B, 90 s, temperatura 55 C, extras: PS2X_SCREENSHOT_FIELDS=40,4935,4945
+10:40:12    saiu: [run] exiting loop[  96.0206][BOOT] runtime exited: time limit; exit code 124 after 96.0205 s
+10:40:12    INFO: DISPLAY: No graphic card set, trying platform-gpu-card
+10:40:12    INFO: DISPLAY: Failed to open platform-gpu-card, trying card1
+10:40:12    INFO: DISPLAY: Failed to open graphic card1, trying card0
+10:40:12    INFO: DISPLAY: Selected DRM connector mode 640x480 (640x480p@78)
+10:40:12    INFO: DISPLAY: Device initialized successfully
+10:40:12    [   2.8667][HOOK] 0x003999d0 sceCdGetError [hle] ps2_stubs::sceCdGetError (located: scedb)
+10:40:12    [bench] loading save state /home/ark/godhand-r0-run/stage1.state (window)
+10:40:32 == T15: godhand-T, 915 s, temperatura 53 C, extras: PS2X_PRESENT_LOG=/home/ark/godhand-r0-run/r0-T15-present.csv PS2X_PRESENT_DIVISOR=2 PS2X_DRM_FLIP=1 PS2X_FRAME_DUMP_EVERY=40 PS2X_SCREENSHOT_FIELDS=4935,4960,5000,5060,5120,5200
+10:55:51    saiu: [run] exiting loop[ 918.6577][BOOT] runtime exited: time limit; exit code 124 after 918.658 s
+10:55:51    INFO: DISPLAY: No graphic card set, trying platform-gpu-card
+10:55:51    INFO: DISPLAY: Failed to open platform-gpu-card, trying card1
+10:55:51    INFO: DISPLAY: Failed to open graphic card1, trying card0
+10:55:51    INFO: DISPLAY: Selected DRM connector mode 640x480 (640x480p@78)
+10:55:51    INFO: DISPLAY: Device initialized successfully
+10:55:51    [   0.4966][HOOK] 0x003999d0 sceCdGetError [hle] ps2_stubs::sceCdGetError (located: scedb)
+10:55:51    INFO: DISPLAY: R0 swap mode: drmModePageFlip + vblank wait
+10:55:51    [bench] loading save state /home/ark/godhand-r0-run/stage1.state (window)
+10:56:11 == fim, temperatura 58 C

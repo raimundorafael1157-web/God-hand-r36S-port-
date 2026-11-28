@@ -1,0 +1,13 @@
+== REF: 120 s, temperatura 55 C, extras: PS2X_GS_GPU=0 PS2X_GS_FIELD_DUMP=4936,4950,/roms/ports/godhand-r1/run/dump-REF
+   saiu: [run] exiting loop[ 122.7664][BOOT] runtime exited: time limit; exit code 124 after 122.766 s
+   [gs-gles] host EGL display captured (config 2)
+== GD: 150 s, temperatura 55 C, extras: PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_GS_FIELD_DUMP=4936,4950,/roms/ports/godhand-r1/run/dump-GD
+   saiu: [run] exiting loop[ 155.6291][BOOT] runtime exited: time limit; exit code 124 after 155.629 s
+   [gs] GPU back end unavailable (eglInitialize failed): CPU rasterizer
+   [gs-gles] host EGL display captured (config 2)
+== G15: 915 s, temperatura 56 C, extras: PS2X_GS_GPU=1 PS2X_FRAME_DUMP_EVERY=300 PS2X_SCREENSHOT_FIELDS=4960,5200,6000,7000,8000,9000
+   saiu: [run] exiting loop[ 924.9814][BOOT] runtime exited: time limit; exit code 124 after 924.981 s
+   [gs] GPU back end unavailable (eglInitialize failed): CPU rasterizer
+   [gs-gles] host EGL display captured (config 2)
+== fim, temperatura 62 C
+resultados copiados para /roms/ports/godhand-r1

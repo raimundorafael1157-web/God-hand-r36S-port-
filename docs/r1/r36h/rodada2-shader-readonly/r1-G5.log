@@ -1,0 +1,316 @@
+[   0.0024][BOOT] settings: env: GODHAND_HEADLESS=0 (wins over godhand.ini 1)
+[   0.0025][BOOT] settings: env: GODHAND_TIME_LIMIT_SECONDS=300 (wins over godhand.ini 120)
+[   0.0026][BOOT] settings: ini: GODHAND_DUMP_ON_TIME_LIMIT=1
+[   0.0026][BOOT] settings: ini: GODHAND_MISSING_FUNCTION=stop
+[   0.0026][BOOT] settings: ini: GODHAND_DLL_LOG=/roms/ports/godhand-r1/run/logs/dll_loads.csv
+[   0.0026][BOOT] settings: ini: PS2X_GS_RENDERER=native
+[   0.0026][BOOT] settings: env: PS2X_GS_SCALE=1 (wins over godhand.ini 1)
+[   0.0026][BOOT] settings: ini: GODHAND_START_MAXIMIZED=0
+[   0.0026][BOOT] settings: ini: GODHAND_START_FULLSCREEN=0
+[   0.0026][BOOT] settings: ini: PS2X_DUMP_RAM_ON_MISSING=/roms/ports/godhand-r1/run/logs/missing_ram.bin
+[   0.0027][BOOT] settings: ini: GODHAND_DUMP_RAM=/roms/ports/godhand-r1/run/logs/timeout_ram.bin
+[   0.0027][BOOT] settings: ini: PS2X_THREAD_POLICY=off
+[   0.0027][BOOT] settings: ini: PS2X_SHOW_FPS=0
+[   0.0027][BOOT] controls file: /roms/ports/godhand-r1/run/controls.ini
+[controls] loaded /roms/ports/godhand-r1/run/controls.ini
+[   0.0068][BOOT] time limit: 300 s (hang dump at the limit)
+[   0.0071][BOOT] disc image: /roms/ps2/God Hand (USA).iso
+[CDIMAGE] mounted /roms/ps2/God Hand (USA).iso (8 entries)
+[   0.0073][BOOT] SYSTEM.CNF 57 bytes, lba 276 (boot configuration)
+[   0.0074][BOOT] SLUS_215.03 3607008 bytes, lba 277 (boot ELF)
+[   0.0074][BOOT] MODULES/IRX.IMS 314304 bytes, lba 2175 (IRX module archive)
+[   0.0074][BOOT] MODULES/IOPRP310.IMG 278353 bytes, lba 2039 (IOP replacement (reboot) image)
+[   0.0074][BOOT] _DATA.AFS 1541885952 bytes, lba 2329 (CRI AFS archive (1445 entries; the 81 SNR2 .rel DLLs are entries 706-1428))
+[   0.0074][BOOT] GODHAND.FST 32944 bytes, lba 755204 (file table)
+[   0.0075][BOOT] 0FLISTDV.DIR 23 bytes, lba 755203 (file list ("WOLVES.FST\r\n_DATA.AFS\r\n"))
+[   0.1137][BOOT] SLUS_215.03 sha256 1742f95bef65bdb2aa57b7a77df4ac7619a092e9646e1ea325bc32ec8a64f3cd (matches SLUS-21503)
+[gs-gpu] waiting for the window's EGL display (window not open yet)
+INFO: Initializing raylib 5.5
+INFO: Platform backend: NATIVE DRM
+INFO: Supported raylib modules:
+INFO:     > rcore:..... loaded (mandatory)
+INFO:     > rlgl:...... loaded (mandatory)
+INFO:     > rshapes:... loaded (optional)
+INFO:     > rtextures:. loaded (optional)
+INFO:     > rtext:..... loaded (optional)
+INFO:     > rmodels:... loaded (optional)
+INFO:     > raudio:.... loaded (optional)
+INFO: DISPLAY: No graphic card set, trying platform-gpu-card
+INFO: DISPLAY: Failed to open platform-gpu-card, trying card1
+INFO: DISPLAY: Failed to open graphic card1, trying card0
+INFO: DISPLAY: Selected DRM connector mode 640x480 (640x480p@78)
+INFO: DISPLAY: Device initialized successfully
+INFO:     > Display size: 640 x 480
+INFO:     > Screen size:  640 x 480
+INFO:     > Render size:  640 x 480
+INFO:     > Viewport offsets: 0, 0
+WARNING: GetCurrentMonitor() not implemented on target platform
+WARNING: GetCurrentMonitor() not implemented on target platform
+WARNING: SetWindowPosition() not available on target platform
+INFO: GL: Supported extensions count: 93
+INFO: GL: OpenGL device information:
+INFO:     > Vendor:   ARM
+INFO:     > Renderer: Mali-G31
+INFO:     > Version:  OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+INFO:     > GLSL:     OpenGL ES GLSL ES 3.20
+INFO: GL: VAO extension detected, VAO functions loaded successfully
+INFO: GL: NPOT textures extension detected, full NPOT textures supported
+INFO: GL: ETC1 compressed textures supported
+INFO: GL: ASTC compressed textures supported
+INFO: INPUT: Initialized input device /dev/input/event2 as gamepad
+WARNING: DRM: Failed to change keyboard mode, an SSH keyboard is probably used
+INFO: PLATFORM: DRM: Initialized successfully
+INFO: TEXTURE: [ID 1] Texture loaded successfully (1x1 | R8G8B8A8 | 1 mipmaps)
+INFO: TEXTURE: [ID 1] Default texture loaded successfully
+INFO: SHADER: [ID 1] Vertex shader compiled successfully
+INFO: SHADER: [ID 2] Fragment shader compiled successfully
+INFO: SHADER: [ID 3] Program shader loaded successfully
+INFO: SHADER: [ID 3] Default shader loaded successfully
+INFO: RLGL: Render batch vertex buffers loaded successfully in RAM (CPU)
+INFO: RLGL: Render batch vertex buffers loaded successfully in VRAM (GPU)
+INFO: RLGL: Default OpenGL state initialized successfully
+INFO: TEXTURE: [ID 2] Texture loaded successfully (128x128 | GRAY_ALPHA | 1 mipmaps)
+INFO: FONT: Default font loaded successfully (224 glyphs)
+INFO: SYSTEM: Working Directory: /roms/ports/godhand-r1/run
+INFO: AUDIO: Device initialized successfully
+INFO:     > Backend:       miniaudio | ALSA
+INFO:     > Format:        32-bit IEEE Floating Point -> 32-bit IEEE Floating Point
+INFO:     > Channels:      2 -> 2
+INFO:     > Sample rate:   48000 -> 48000
+INFO:     > Periods size:  1440
+INFO: STREAM: Initialized successfully (48000 Hz, 16 bit, Stereo)
+[gs-gles] host EGL display captured (config 2)
+WARNING: GetWindowHandle() not implemented on target platform
+WARNING: GetWindowHandle() not implemented on target platform
+[gs-gles] host display, shared context (surfaceless); SSBO bindings 70, compute SSBO blocks 35, max block 256 MB; buffer storage yes; SSBO remap off; no framebuffer fetch
+[gs-gpu] Mali-G31 / OpenGL ES 3.2 v1.r13p0-01rel0.8747d14aec16ec21ac2b2da252c4ec5f
+[gs-gpu] shader compile failed:
+0:827: S0001: Function call discards 'readonly' access qualifier.
+[gs-gpu] no GPU context: the CPU rasterizer takes over
+INFO: TIMER: Target time per frame: 0.000 milliseconds
+[   0.5036][BOOT] runtime initialized; loading /roms/ports/godhand-r1/run/game_data/SLUS_215.03
+Loading segment: 0x100000 - 0x7867b4 (filesz: 0x360ce4, memsz: 0x6867b4)
+Registered code region: 100000 - 460ce4ELF file loaded successfully. Entry point: 0x100008[   0.5420][BOOT] ELF loaded, entry 0x100008
+[   0.5421][BOOT] missing-function policy: stop; RAM dump on missing: /roms/ports/godhand-r1/run/logs/missing_ram.bin
+[   0.5436][HOOK] HLE: bound 63 SDK functions; not located in this ELF: sceSifSetSreg sceSifGetDataTable sceSifSetCmdBuffer sceSifSetSysCmdBuffer sceSifGetOtherData sceSifAllocSysMemory sceSifLoadIopHeap sceSifLoadElfPart sceSifLoadElf sceSifGetIopAddr sceSifSetIopAddr sceSifIsAliveIop sceDeci2Open sceDeci2Close sceDeci2ReqSend sceDeci2Poll sceDeci2ExRecv sceDeci2ExSend sceDeci2ExReqSend sceDeci2ExLock sceDeci2ExUnLock sceTtyWrite sceTtyRead sceTtyInit sceCdCallback sceCdInitEeCB sceCdReadIOPm sceCdSeek sceCdStandby sceCdStop sceCdPause sceCdTrayReq sceMpegAddBs sceMpegIsEnd sceMpegIsRefBuffEmpty sceMpegSetDecodeMode sceMpegGetDecodeMode sceMpegGetPictureRAW8xy sceMpegSetDefaultPtsGap sceMpegResetDefaultPtsGap sceMpegSetImageBuff sceMpegDispWidth sceMpegDispHeight sceMpegDispCenterOffX sceMpegDispCenterOffY sceMpegDemuxPssRing sceMpegDemuxPss sceMpegAddStrCallback
+[   0.5437][DLL] recompiled SNR2 module packs: 81
+[   0.5438][DLL] SNR2 DLL load logger + module code installer on; CSV: /roms/ports/godhand-r1/run/logs/dll_loads.csv
+[   0.5440][GAME] button prompts: on (the bound keys replace the PS2 button art once the sheets load)
+[   0.5442][HOOK] 0x00100008 boot_entry [recomp+observed] entry observer
+[   0.5443][HOOK] 0x00200cb0 dll_slot_redirect [recomp+observed] entry observer
+[   0.5443][HOOK] 0x002a94f0 dll_slot_heap_reset [recomp+observed] entry observer
+[   0.5443][HOOK] 0x002b4ec8 cMovie_GetStatus_watchdog [native] sweep R3: 20 s no-progress timeout for movie polls
+[   0.5443][HOOK] 0x0030b870 game_frame [recomp+observed] entry observer
+[   0.5444][HOOK] 0x00394c18 snr2_register_log [recomp+observed] entry observer
+[   0.5444][HOOK] 0x00394d00 snr2_unregister [recomp+observed] entry observer
+[   0.5444][HOOK] 0x00394dd8 snr2_link_log [recomp+observed] entry observer
+[   0.5445][HOOK] 0x00398890 sceCdLayerSearchFile [hle] ps2_stubs::sceCdSearchFile: layer argument ignored (single-layer disc)
+[   0.5445][HOOK] 0x00398b90 sceCdSearchFile [hle] ps2_stubs::sceCdSearchFile (located: scedb-short)
+[   0.5445][HOOK] 0x00398d08 sceCdNcmdDiskReady [hle] ps2_stubs::sceCdNcmdDiskReady (located: scedb)
+[   0.5445][HOOK] 0x00398da0 sceCdSync [hle] ps2_stubs::sceCdSync (located: scedb)
+[   0.5445][HOOK] 0x00398e40 sceCdSyncS [hle] ps2_stubs::sceCdSyncS (located: scedb)
+[   0.5489][HOOK] 0x00399008 sceCdInit [hle] ps2_stubs::sceCdInit (located: scedb)
+[   0.5489][HOOK] 0x00399508 sceCdDiskReady [hle] ps2_stubs::sceCdDiskReady (located: scedb)
+[   0.5490][HOOK] 0x00399728 sceCdRead [hle] ps2_stubs::sceCdRead (located: scedb)
+[   0.5490][HOOK] 0x003999a8 sceCdGetDiskType [hle] ps2_stubs::sceCdGetDiskType (located: scedb)
+[   0.5490][HOOK] 0x003999d0 sceCdGetError [hle] ps2_stubs::sceCdGetError (located: scedb)
+[   0.5490][HOOK] 0x00399a68 sceCdStatus [hle] ps2_stubs::sceCdStatus (located: scedb)
+[   0.5490][HOOK] 0x00399b20 sceCdBreak [hle] ps2_stubs::sceCdBreak (located: scedb)
+[   0.5490][HOOK] 0x00399bd8 sceCdMmode [hle] ps2_stubs::sceCdMmode (located: scedb)
+[   0.5491][HOOK] 0x00399cb0 sceCdReadClock [hle] ps2_stubs::sceCdReadClock (located: scedb)
+[   0.5491][HOOK] 0x003aff70 sceSifStopDma [hle] ps2_stubs::sceSifStopDma (located: syscall)
+[   0.5491][HOOK] 0x003b0040 sceSifDmaStat [hle] ps2_stubs::sceSifDmaStat (located: syscall)
+[   0.5492][HOOK] 0x003b0070 isceSifSetDma [hle] ps2_stubs::isceSifSetDma (located: syscall)
+[   0.5492][HOOK] 0x003b0080 sceSifSetDChain [hle] ps2_stubs::sceSifSetDChain (located: syscall)
+[   0.5492][HOOK] 0x003b0090 isceSifSetDChain [hle] ps2_stubs::isceSifSetDChain (located: syscall)
+[   0.5492][HOOK] 0x003b00a0 sceSifSetReg [hle] ps2_stubs::sceSifSetReg (located: syscall)
+[   0.5492][HOOK] 0x003b00b0 sceSifGetReg [hle] ps2_stubs::sceSifGetReg (located: syscall)
+[   0.5492][HOOK] 0x003b0120 sceResetttyinit [hle] ps2_stubs::sceResetttyinit (located: scedb-short)
+[   0.5493][HOOK] 0x003b0468 _sceSDC [hle] ps2_stubs::sceSDC (located: scedb)
+[   0.5493][HOOK] 0x003b0598 _sceIDC [hle] ps2_stubs::sceIDC (located: scedb)
+[   0.5493][HOOK] 0x003b1f28 scePrintf [hle] ps2_stubs::scePrintf (located: scedb+cb)
+[   0.5493][HOOK] 0x003b2058 sceSifGetSreg [hle] ps2_stubs::sceSifGetSreg (located: scedb-short)
+[   0.5493][HOOK] 0x003b2148 sceSifSetDma [hle] ps2_stubs::sceSifSetDma (located: scedb)
+[   0.5493][HOOK] 0x003b21d0 sceSifInitCmd [hle] ps2_stubs::sceSifInitCmd (located: scedb)
+[   0.5494][HOOK] 0x003b2450 sceSifExitCmd [hle] ps2_stubs::sceSifExitCmd (located: scedb)
+[   0.5494][HOOK] 0x003b2488 sceSifAddCmdHandler [hle] ps2_stubs::sceSifAddCmdHandler (located: scedb)
+[   0.5494][HOOK] 0x003b2500 sceSifRemoveCmdHandler [hle] ps2_stubs::sceSifRemoveCmdHandler (located: scedb)
+[   0.5494][HOOK] 0x003b2688 sceSifSendCmd [hle] ps2_syscalls::sceSifSendCmd (located: scedb)
+[   0.5494][HOOK] 0x003b2850 sceSifWriteBackDCache [hle] ps2_stubs::sceSifWriteBackDCache (located: scedb)
+[   0.5495][HOOK] 0x003b2900 sceSifInitRpc [hle] ps2_stubs::sceSifInitRpc (located: scedb)
+[   0.5495][HOOK] 0x003b2aa0 sceSifExitRpc [hle] ps2_stubs::sceSifExitRpc (located: scedb-short)
+[   0.5495][HOOK] 0x003b2f48 sceSifBindRpc [hle] ps2_stubs::sceSifBindRpc (located: scedb)
+[   0.5495][HOOK] 0x003b3128 sceSifCallRpc [hle] ps2_syscalls::sceSifCallRpc (located: scedb)
+[   0.5495][HOOK] 0x003b3328 sceSifCheckStatRpc [hle] ps2_stubs::sceSifCheckStatRpc (located: scedb)
+[   0.5495][HOOK] 0x003b3368 sceSifSetRpcQueue [hle] ps2_stubs::sceSifSetRpcQueue (located: scedb)
+[   0.5496][HOOK] 0x003b3400 sceSifRegisterRpc [hle] ps2_stubs::sceSifRegisterRpc (located: scedb)
+[   0.5496][HOOK] 0x003b34d0 sceSifRemoveRpc [hle] ps2_stubs::sceSifRemoveRpc (located: scedb)
+[   0.5496][HOOK] 0x003b3568 sceSifRemoveRpcQueue [hle] ps2_stubs::sceSifRemoveRpcQueue (located: scedb)
+[   0.5496][HOOK] 0x003b35f8 sceSifGetNextRequest [hle] ps2_stubs::sceSifGetNextRequest (located: scedb)
+[   0.5496][HOOK] 0x003b3650 sceSifExecRequest [hle] ps2_stubs::sceSifExecRequest (located: scedb)
+[   0.5496][HOOK] 0x003b3818 sceSifRpcLoop [hle] ps2_stubs::sceSifRpcLoop (located: scedb)
+[   0.5497][HOOK] 0x003b3f50 sceFsInit [hle] ps2_stubs::sceFsInit (located: scedb)
+[   0.5497][HOOK] 0x003b41e8 sceFsReset [hle] ps2_stubs::sceFsReset (located: scedb)
+[   0.5497][HOOK] 0x003b4220 sceOpen [hle] ps2_stubs::sceOpen (located: scedb)
+[   0.5497][HOOK] 0x003b44b0 sceClose [hle] ps2_stubs::sceClose (located: scedb)
+[   0.5497][HOOK] 0x003b4628 sceLseek [hle] ps2_stubs::sceLseek (located: scedb)
+[   0.5498][HOOK] 0x003b4868 sceRead [hle] ps2_stubs::sceRead (located: scedb)
+[   0.5498][HOOK] 0x003b4ad8 sceWrite [hle] ps2_stubs::sceWrite (located: scedb)
+[   0.5498][HOOK] 0x003b4d98 sceIoctl [hle] ps2_stubs::sceIoctl (located: scedb)
+[   0.5498][HOOK] 0x003b58e0 sceSifInitIopHeap [hle] ps2_stubs::sceSifInitIopHeap (located: scedb)
+[   0.5498][HOOK] 0x003b5968 sceSifAllocIopHeap [hle] ps2_stubs::sceSifAllocIopHeap (located: scedb)
+[   0.5498][HOOK] 0x003b59d8 sceSifFreeSysMemory [hle] ps2_stubs::sceSifFreeSysMemory (located: scedb-short)
+[   0.5499][HOOK] 0x003b5a50 sceSifFreeIopHeap [hle] ps2_stubs::sceSifFreeIopHeap (located: scedb-short)
+[   0.5499][HOOK] 0x003b5c10 sceSifLoadFileReset [hle] ps2_stubs::sceSifLoadFileReset (located: scedb)
+[   0.5499][HOOK] 0x003b5e50 sceSifLoadModuleBuffer [hle] ps2_syscalls::sceSifLoadModuleBuffer (located: scedb-short)
+[   0.5499][HOOK] 0x003b60a0 sceSifLoadModule [hle] ps2_syscalls::sceSifLoadModule (located: scedb-short)
+[   0.5499][HOOK] 0x003b60e8 sceSifResetIop [hle] ps2_stubs::sceSifResetIop (located: scedb)
+[   0.5499][HOOK] 0x003b6240 sceSifSyncIop [hle] ps2_stubs::sceSifSyncIop (located: scedb)
+[   0.5500][HOOK] 0x003b6290 sceSifRebootIop [hle] ps2_stubs::sceSifRebootIop (located: scedb)
+[   0.5500][BOOT] starting guest at 0x100008
+Starting execution at address 0x100008[input] built without SDL3; using GLFW's gamepads
+[input] controllers through GLFW (no vibration)
+[   0.5522][EE] EE FPU host mode: round toward zero, denormals flushed
+WARNING: GetCurrentMonitor() not implemented on target platform
+WARNING: GetCurrentMonitor() not implemented on target platform
+INFO: DISPLAY: R0 swap mode: drmModePageFlip + vblank wait
+[SifInitRpc] Initialized[sceCdSearchFile] pc=0x2be494 ra=0x2be494 file=0x1fffe70 pathAddr=0x44c0b8 path="\MODULES\IRX.IMS;1"
+[sceCdSearchFile:ok] path="\MODULES\IRX.IMS;1" lsn=0x87f size=0x4cbc0 sectors=0x9a
+[ps2xIOP] [IOP] loaded IRX id=1 entry=0x103c4 base=0x10000 start=0
+[SIF module] load-buffer-emulated id=1 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[ps2xIOP] [IOP printf] yet sif hasn't been init
+
+[ps2xIOP] [IOP] loaded IRX id=2 entry=0x14148 base=0x10d00 start=0
+[SIF module] load-buffer-emulated id=2 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+PS2 GsSetCrt: interlaced=1, videoMode=2, frameMode=0
+[ps2xIOP] [IOP] loaded IRX id=3 entry=0x1acb0 base=0x1ac00 start=0
+[SIF module] load-buffer-emulated id=3 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[ps2xIOP] [IOP Kprintf] SDR driver version 4.0.1 (C) SCEI
+
+[ps2xIOP] [IOP Kprintf]  Exit rsd_main 
+
+[ps2xIOP] [IOP] loaded IRX id=4 entry=0x20ca0 base=0x20900 start=2
+[SIF module] load-buffer-emulated id=4 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[ps2xIOP] [IOP] loaded IRX id=5 entry=0x25270 base=0x22600 start=2
+[SIF module] load-buffer-emulated id=5 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[ps2xIOP] [IOP] loaded IRX id=6 entry=0x26194 base=0x25400 start=0
+[SIF module] load-buffer-emulated id=6 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[ps2xIOP] [IOP printf] CRI ADX Driver Ver.9.67(Nov  4 2005 20:08:36)
+
+[ps2xIOP] [IOP printf] CRI ADX Driver : sceSdInit Call = 0
+
+[ps2xIOP] [IOP printf] CRI ADX Driver : Main Thread Priority = 39
+
+[ps2xIOP] [IOP printf] CRI ADX Driver : PSM Thread Priority  = 39
+
+[ps2xIOP] [IOP printf] CRI ADX Driver : DTX Thread Priority  = 48
+
+[ps2xIOP] [IOP printf] CRI ADX Driver : SPU CORE Number = 1
+
+[ps2xIOP] [IOP] loaded IRX id=7 entry=0x2cd7c base=0x2c800 start=2
+[SIF module] load-buffer-emulated id=7 ref=1 path="iopbuf:fnv64:19dbc3365ea56383"
+[sceCdSearchFile] pc=0x33286c ra=0x33286c file=0x1fffd50 pathAddr=0x3d9ee8 path="\0FLISTDV.DIR;1"
+[sceCdSearchFile:ok] path="\0FLISTDV.DIR;1" lsn=0xb8603 size=0x17 sectors=0x1
+[sceCdSearchFile] pc=0x33286c ra=0x33286c file=0x1fffd40 pathAddr=0x3d9ee8 path="\WOLVES.FST;1"
+sceCdSearchFile failed: \WOLVES.FST;1 (root: /roms/ports/godhand-r1/run/game_data, repeat=1)
+[sceCdSearchFile] pc=0x33286c ra=0x33286c file=0x1fffd40 pathAddr=0x3d9ee8 path="\_DATA.AFS;1"
+[sceCdSearchFile:ok] path="\_DATA.AFS;1" lsn=0x919 size=0x5be75000 sectors=0xb7cea
+[ps2xIOP] [IOP] EE request to server 0x2cf20 (prio 48) waited for higher-priority ready threads: 256 cycles (wait 1, in a critical section 0)
+[ipu] ipu: first bytes in: 08 10 10 13 10 13 16 16 16 16 16 16 1A 18 1A 1B 
+[ps2xIOP] [IOP] loaded IRX id=8 entry=0x42c98 base=0x42b00 start=2
+[SIF module] load-buffer-emulated id=8 ref=1 path="iopbuf:fnv64:43e20dfb6c24e67a"
+[ps2xIOP] [IOP] loaded IRX id=9 entry=0x6da40 base=0x6da00 start=2
+[SIF module] load-buffer-emulated id=9 ref=1 path="iopbuf:fnv64:63e5cc9de8698a12"
+[ps2xIOP] [IOP] EE request to server 0x1859c (prio 46) waited for higher-priority ready threads: 256 cycles (wait 2, in a critical section 0)
+INFO: TEXTURE: [ID 3] Texture loaded successfully (640x448 | R8G8B8A8 | 1 mipmaps)
+[ps2xIOP] [SIO2] pad 0 mode 0x41
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[sceCdSearchFile] pc=0x33286c ra=0x33286c file=0x3d9c68 pathAddr=0x3d9c90 path="\GODHAND.FST;1"
+[sceCdSearchFile:ok] path="\GODHAND.FST;1" lsn=0xb8604 size=0x80b0 sectors=0x11
+[sceCdSearchFile] pc=0x33286c ra=0x33286c file=0x1fffab0 pathAddr=0x3d9c90 path="\GODHAND.FST;1"
+[sceCdSearchFile:ok] path="\GODHAND.FST;1" lsn=0xb8604 size=0x80b0 sectors=0x11
+[ps2xIOP] [SIO2] pad 0 mode 0x41
+INFO: TEXTURE: [ID 3] Unloaded texture data from VRAM (GPU)
+INFO: TEXTURE: [ID 3] Texture loaded successfully (512x448 | R8G8B8A8 | 1 mipmaps)
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[ps2xIOP] [SIO2] pad 0 mode 0x73
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[ps2xIOP] [SIO2] pad 0 mode 0x73
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[ps2xIOP] [SIO2] pad 0 mode 0x73
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[ps2xIOP] [SIO2] pad 0 mode 0x79
+[ps2xIOP] [SIO2] pad 0 mode 0xf3
+[ps2xIOP] [SIO2] pad 0 mode 0x79
+[   6.1500][GAME] button prompts: sheets found at core 0x8f0280; drawing the bound keys
+[   6.2790][GAME] button prompts: keys: circle L, triangle I, square J, cross K, start Ent (text icons kept: build failed) (action prompt kept: build failed)
+[   6.5957][DLL] DLL slots: hole 0x007957c0..0x008a0000, runtime heap limit 0x007957c0; room base 0x00799080, event base 0x007a8080, mcport base 0x007c0080
+[   6.5978][DLL] slot mcport heap created: descriptor 0x00798020 heap 0x007c0000 size 0x20000
+[   6.5979][DLL] slot redirect mcport: ra 0x002ae540 heap 0x00754230 -> 0x00798020 (DLL base 0x007c0080) dll/Release/McPort.rel
+[   6.8495][DLL] #2 link ..\PS2_EE_Release\McPort.elf base 0x007c0080 size 0x1bec7 (end 0x007dbf47) check 0 (ok) relocs 606 funcs 470 ctors +0x9648 align 0x80 ra 0x002ae59c
+[   6.9932][DLL] #3 registered ..\PS2_EE_Release\McPort.elf base 0x007c0080 size 0x1bec7 name@0x007d7d80 ctors 0x007c96c8 (header 0x7c96c8) ra 0x00394e6c
+[   6.9955][DLL] module code installed: ..\PS2_EE_Release\McPort.elf base 0x007c0080 entries 2827/2827 code 0x007c0180-0x007cf578 sha256 ok
+[SifRegisterRpc] sid=0x80000400 sd=0x7d2f98 func=0x7cf018 buf=0x7d3000 cfunc=0x0 cbuf=0x0 qd=0x7d2f80 (EE server for IOP clients; the IOP serves this SID too, EE clients stay bound to it)[ps2xIOP] [IOP] sceSifBindRpc cd=0x0594d8 sid=0x80000400 -> EE server 0x007d2f98 buf 0x007d3000
+[cd-read] slow host read: 31 ms for 456704 bytes at offset 0x3d0a8800 of God Hand (USA).iso
+[ps2xIOP] [SIO2] memory card slot 1: /roms/ports/godhand-r1/run/memcards/Mcd001.ps2
+[bench] loading save state /roms/ports/godhand-r1/run/stage1.state (window)
+[  26.3211][DLL] state load: module packs reinstalled 1, without pack 0
+[savestate] State loaded (field 4931)
+[spu2-silence] output dropped to exact 0 after loud sound (t=82.204 s): ATTR c080/c001 MMIX 0fc0/0fcc MVOL 3fff,3fff/3fff,3fff EVOL 1400,1400/0000,0000 AVOL1 7fff,7fff BVOL1 7fff,7fff core0 out 0,0 voices 0/1 ADMA 0/1
+[spu2-adma] core 1 stream block 483 samples (10.0 ms) late at t=82.211 s; last sample held
+[  26.9182][BOOT] disc image prefetched into the OS file cache: 1495 MB in 26782 ms
+INFO: FILEIO: [/roms/ports/godhand-r1/run/field-4963.png] File saved successfully
+INFO: FILEIO: [/roms/ports/godhand-r1/run/field-4963.png] Image exported successfully
+INFO: FILEIO: [/roms/ports/godhand-r1/run/field-5005.png] File saved successfully
+INFO: FILEIO: [/roms/ports/godhand-r1/run/field-5005.png] Image exported successfully
+[ 300.0114][BOOT] WARN time limit of 300 s reached; stopping the run
+[hang-dump] ===== guest EE kernel (seq 42, cycle 24757545886, slice end 24757591190, next event 24757673000, running thread 4) =====
+[hang-dump]   thread  1 READY              id=0   prio=24  pc=0x00325240 ra=0x00325d2c entry=0x00100008 sp=0x00073f70
+[hang-dump]   thread  2 WAIT      sema     id=3   prio=0   pc=0x003afce8 ra=0x003b08c0 entry=0x003b0878 sp=0x0077df10
+[hang-dump]   thread  3 READY              id=0   prio=8   pc=0x00324eb0 ra=0x00000000 entry=0x00324eb0 sp=0x003c89d0
+[hang-dump]   thread  4 RUN                id=0   prio=1   pc=0x00326f68 ra=0x00326f68 entry=0x00324f08 sp=0x003ca860
+[hang-dump]   thread  5 WAIT      sleep    id=0   prio=18  pc=0x003afbc8 ra=0x003250c0 entry=0x00325010 sp=0x003cb990
+[hang-dump]   thread  6 WAIT+SUSP sleep    id=0   prio=96  pc=0x003afbc8 ra=0x003251f4 entry=0x00325100 sp=0x003cd980
+[hang-dump]   thread 12 READY              id=0   prio=32  pc=0x003afcc8 ra=0x002d5ac0 entry=0x002d5ad8 sp=0x008d9ed0
+[hang-dump]   thread 14 WAIT      sleep    id=0   prio=50  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008be350
+[hang-dump]   thread 19 WAIT      sleep    id=0   prio=52  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c13c0
+[hang-dump]   thread 20 WAIT      sleep    id=0   prio=53  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c2b20
+[hang-dump]   thread 21 WAIT      sleep    id=0   prio=54  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c4360
+[hang-dump]   thread 22 WAIT      sleep    id=0   prio=55  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c5bc0
+[hang-dump]   thread 23 WAIT      sleep    id=0   prio=56  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c7410
+[hang-dump]   thread 24 WAIT      sleep    id=0   prio=57  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008c8c70
+[hang-dump]   thread 25 WAIT      sleep    id=0   prio=58  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008ca470
+[hang-dump]   thread 26 WAIT      sleep    id=0   prio=59  pc=0x003afbc8 ra=0x002d5ac8 entry=0x002d5ad8 sp=0x008cbcb0
+[hang-dump]   thread 27 READY              id=0   prio=60  pc=0x003afcc8 ra=0x002d5ac0 entry=0x002d5ad8 sp=0x008cd3e0
+[hang-dump]   dma VIF0    @0x10008000 chcr=0x00000000     madr=0x00000000 qwc=0x0
+[hang-dump]   dma VIF1    @0x10009000 chcr=0x70000145 STR madr=0x01fffe30 qwc=0x0
+[hang-dump]   dma GIF     @0x1000a000 chcr=0x00000001     madr=0x00747710 qwc=0x0
+[hang-dump]   dma IPUfrom @0x1000b000 chcr=0x00000000     madr=0x016da580 qwc=0x0
+[hang-dump]   dma IPUto   @0x1000b400 chcr=0x00000005     madr=0x00000000 qwc=0x0
+[hang-dump]   dma SIF0    @0x1000c000 chcr=0x00000000     madr=0x00000000 qwc=0x0
+[hang-dump]   dma SIF1    @0x1000c400 chcr=0x00000000     madr=0x00000000 qwc=0x0
+[hang-dump]   dma SIF2    @0x1000c800 chcr=0x00000000     madr=0x00000000 qwc=0x0
+[hang-dump]   dma SPRfrom @0x1000d000 chcr=0x00000000     madr=0x00760c80 qwc=0x0
+[hang-dump]   dma SPRto   @0x1000d400 chcr=0x00000001     madr=0x0075cc80 qwc=0x0
+[hang-dump]   timer T0 count=0x10ab mode=0x01c2 comp=0x2589 hold=0x0000
+[hang-dump]   timer T1 count=0x2e54 mode=0x008b comp=0x0000 hold=0x0000
+[hang-dump]   timer T2 count=0x0b0b mode=0x0382 comp=0x0000 hold=0x0000
+[hang-dump]   timer T3 count=0x555d mode=0x0083 comp=0x0000 hold=0x0000
+[hang-dump]   INTC stat=0x0000000c mask=0x00000000
+[hang-dump]   GS csr=0x2008 imr=0xff00
+[hang-dump]   GS pmode=0x66 smode2=0x1 dispfb1=0x1400 display1=0x1bf27f00000000 dispfb2=0x1000 display2=0x1bf9ff0203227c bgcolor=0x0
+[hang-dump]   counters dmaStarts=33125 gifCopies=33005 gsWrites=0 vifWrites=5
+[hang-dump]   RAM written to /roms/ports/godhand-r1/run/logs/timeout_ram.bin
+[hang-dump]   pc-sample 2000 x 0x0031a5f0
+[hang-dump]   sema  1 count=1/1 waiters=0
+[hang-dump]   sema  2 count=1/1 waiters=0
+[hang-dump]   sema  3 count=0/255 waiters=1
+[hang-dump]   sema  4 count=0/1 waiters=0
+[hang-dump]   sema  5 count=0/1 waiters=0
+Game thread returned. PC=0x30add8 RA=0x30af50
+INFO: TEXTURE: [ID 3] Unloaded texture data from VRAM (GPU)
+INFO: TEXTURE: [ID 2] Unloaded texture data from VRAM (GPU)
+INFO: SHADER: [ID 3] Default shader unloaded successfully
+INFO: TEXTURE: [ID 1] Default texture unloaded successfully
+INFO: Window closed successfully
+[run] exiting loop[ 302.1032][BOOT] runtime exited: time limit; exit code 124 after 302.103 s

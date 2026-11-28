@@ -1,0 +1,20 @@
+10:38:07 == R1 atalho iniciado (pasta: /roms/ports/godhand-r1)
+10:38:07 Juntando 6 pedaços de godhand-R1...
+10:38:14 godhand-R1 conferido
+10:38:14 Juntando 4 pedaços de stage1.state...
+10:38:18 stage1.state conferido
+10:38:18 ISO: /roms/ps2/God Hand (USA).iso
+10:38:18 Espaço livre em /home/ark: 0 MB
+10:38:18 Copiando para /home/ark/godhand-r1-run ...
+10:38:21 ERRO: cópia para /home/ark/godhand-r1-run falhou (espaço?)
+10:38:21 (esta mensagem fica salva em ports/godhand-r1/r1-atalho.log)
+10:38:15 == R1 atalho iniciado (pasta: /roms/ports/godhand-r1)
+10:38:19 ISO: /roms/ps2/God Hand (USA).iso
+10:38:19 Limpando /home/ark/godhand-teste-run (283 MB, cópia de teste antigo)
+10:38:19 Limpando /home/ark/godhand-fase0-run (426 MB, cópia de teste antigo)
+10:38:19 Limpando /home/ark/godhand-r0-run (264 MB, cópia de teste antigo)
+10:38:19 Limpando /home/ark/godhand-r1-run (28 MB, cópia de teste antigo)
+10:38:19 Espaço livre em /home/ark agora: 932 MB
+10:38:19 Pasta de execução: /roms/ports/godhand-r1/run (livre: 15809 MB)
+10:38:19 R1: ~25 min (CPU 2 min, GPU 2,5 min, GPU 15 min). Não mexa até voltar ao menu.
+10:59:33 Pronto: resultados em ports/godhand-r1 (código de saída 0)

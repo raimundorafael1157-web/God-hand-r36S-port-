@@ -1,0 +1,84 @@
+--- a/raylib/src/platforms/rcore_drm.c	2026-11-28 14:05:41.728000019 +0000
++++ b/raylib/src/platforms/rcore_drm.c	2026-11-28 14:05:41.746501740 +0000
+@@ -53,6 +53,8 @@
+ #include <termios.h> // POSIX terminal control definitions - tcgetattr(), tcsetattr()
+ #include <pthread.h> // POSIX threads management (inputs reading)
+ #include <dirent.h>  // POSIX directory browsing
++#include <poll.h>    // R0: page flip event wait
++#include <string.h>
+ 
+ #include <sys/ioctl.h>      // Required for: ioctl() - UNIX System call for device-specific input/output operations
+ #include <linux/kd.h>       // Linux: KDSKBMODE, K_MEDIUMRAM constants definition
+@@ -542,8 +544,26 @@
+ }
+ 
+ // Swap back buffer with front buffer (screen drawing)
++// R0 (God Hand R36H, disposable copy): PS2X_DRM_FLIP=1 (default) shows each frame with drmModePageFlip and waits for
++// its vblank event, so frames change only at the panel's refresh (no tearing, no full modeset per frame); the first
++// frame and any frame whose flip fails fall back to the original drmModeSetCrtc. PS2X_DRM_FLIP=0 keeps raylib's path.
++static void R0FlipHandler(int fd, unsigned int frame, unsigned int sec, unsigned int usec, void *data)
++{
++    (void)fd; (void)frame; (void)sec; (void)usec;
++    *(int *)data = 0;
++}
++
+ void SwapScreenBuffer(void)
+ {
++    static int useFlip = -1;
++    static unsigned long flips = 0, setcrtcs = 0, flipFails = 0;
++    if (useFlip < 0)
++    {
++        const char *v = getenv("PS2X_DRM_FLIP");
++        useFlip = (v && v[0] == '0') ? 0 : 1;
++        TRACELOG(LOG_INFO, "DISPLAY: R0 swap mode: %s", useFlip ? "drmModePageFlip + vblank wait" : "drmModeSetCrtc (raylib original)");
++    }
++
+     eglSwapBuffers(platform.device, platform.surface);
+ 
+     if (!platform.gbmSurface || (-1 == platform.fd) || !platform.connector || !platform.crtc) TRACELOG(LOG_ERROR, "DISPLAY: DRM initialization failed to swap");
+@@ -555,8 +575,43 @@
+     int result = drmModeAddFB(platform.fd, platform.connector->modes[platform.modeIndex].hdisplay, platform.connector->modes[platform.modeIndex].vdisplay, 24, 32, gbm_bo_get_stride(bo), gbm_bo_get_handle(bo).u32, &fb);
+     if (result != 0) TRACELOG(LOG_ERROR, "DISPLAY: drmModeAddFB() failed with result: %d", result);
+ 
+-    result = drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, fb, 0, 0, &platform.connector->connector_id, 1, &platform.connector->modes[platform.modeIndex]);
+-    if (result != 0) TRACELOG(LOG_ERROR, "DISPLAY: drmModeSetCrtc() failed with result: %d", result);
++    int shown = 0;
++    if (useFlip && platform.prevFB)
++    {
++        int pending = 1;
++        result = drmModePageFlip(platform.fd, platform.crtc->crtc_id, fb, DRM_MODE_PAGE_FLIP_EVENT, &pending);
++        if (result == 0)
++        {
++            drmEventContext ev;
++            memset(&ev, 0, sizeof(ev));
++            ev.version = 2;
++            ev.page_flip_handler = R0FlipHandler;
++            int waits = 0;
++            while (pending && waits < 50) // up to ~1 s, then give up on this frame's event
++            {
++                struct pollfd pfd = { platform.fd, POLLIN, 0 };
++                if (poll(&pfd, 1, 20) > 0) drmHandleEvent(platform.fd, &ev);
++                waits++;
++            }
++            if (pending) { flipFails++; TRACELOG(LOG_WARNING, "DISPLAY: R0 page flip event did not arrive"); }
++            shown = 1;
++            flips++;
++        }
++        else
++        {
++            flipFails++;
++            if (flipFails <= 5) TRACELOG(LOG_WARNING, "DISPLAY: R0 drmModePageFlip failed (%d): falling back to drmModeSetCrtc", result);
++            if (flipFails >= 20) { useFlip = 0; TRACELOG(LOG_WARNING, "DISPLAY: R0 page flip disabled after 20 failures"); }
++        }
++    }
++    if (!shown)
++    {
++        result = drmModeSetCrtc(platform.fd, platform.crtc->crtc_id, fb, 0, 0, &platform.connector->connector_id, 1, &platform.connector->modes[platform.modeIndex]);
++        if (result != 0) TRACELOG(LOG_ERROR, "DISPLAY: drmModeSetCrtc() failed with result: %d", result);
++        setcrtcs++;
++    }
++    if (((flips + setcrtcs) % 600) == 0)
++        TRACELOG(LOG_INFO, "DISPLAY: R0 swaps: %lu page flips, %lu setcrtc, %lu flip failures", flips, setcrtcs, flipFails);
+ 
+     if (platform.prevFB)
+     {

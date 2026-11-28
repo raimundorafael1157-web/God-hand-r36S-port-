@@ -1,0 +1,23 @@
+GOD HAND R36H - TESTE R1-A (GS na GPU Mali, OpenGL ES 3.2) - PACOTE COMPLETO - EXPERIMENTAL
+
+Tudo o que o teste precisa está aqui. Só a ISO do jogo não vem (já está no cartão):
+   roms/ps2/God Hand (USA).iso   (qualquer .iso com "God Hand" no nome)
+
+INSTALAR
+1. No cartão (partição EASYROMS), APAGUE a pasta ports/godhand-r1 antiga inteira
+   e o arquivo ports/"GodHand - 9 GS GPU R1.sh" antigo.
+2. Copie a pasta "ports" deste zip para dentro da pasta ports do cartão. Deve ficar:
+     ports/GodHand - 9 GS GPU R1.sh
+     ports/godhand-r1/  com 13 arquivos:
+        godhand-R1.gz.part-00 ... part-05   (6 pedaços do programa)
+        stage1.state.gz.part-00 ... part-03 (4 pedaços do save da luta)
+        SHA256SUMS-R1, run_r1.sh, monitor_r1.sh
+3. Ejete o cartão com segurança.
+
+RODAR
+Ports -> "GodHand - 9 GS GPU R1". Leva ~8 minutos (2 min + 5 min, os dois com a GPU).
+Não mexa no console até voltar ao menu.
+
+MANDAR
+Todos os arquivos da pasta  ports/godhand-r1/ENVIAR
+E me diga: a imagem apareceu? Ficou mais rápida que antes? Algo estranho na tela?

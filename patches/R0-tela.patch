@@ -1,0 +1,101 @@
+diff -ruN -x 'build-*' -x .git -x sse2neon.h basetree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp r0tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+--- a/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 17:04:55.837652771 +0000
++++ b/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 14:18:10.020153699 +0000
+@@ -784,6 +784,13 @@
+     }
+ 
+     const bool hasFrame = static_cast<bool>(frame);
++    {   // R0 (disposable copy, debug): what the presentation asked for and got, every 60th latch.
++        static unsigned r0Latches = 0;
++        if (std::getenv("PS2X_R0_PRESENT_DEBUG") && (r0Latches++ % 60u) == 0u)
++            std::fprintf(stderr, "[r0-present] latch %u: pmode=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx -> frame %ux%u pixels=%zu has=%d\n",
++                         r0Latches, (unsigned long long)request.pmode, (unsigned long long)request.dispfb1, (unsigned long long)request.display1,
++                         (unsigned long long)request.dispfb2, (unsigned long long)request.display2, frame.width, frame.height, frame.pixels.size(), (int)hasFrame);
++    }
+     const uint32_t displayFbp = frame.displayFbp;
+     const uint32_t sourceFbp = frame.sourceFbp;
+     const uint32_t width = frame.width;
+diff -ruN -x 'build-*' -x .git -x sse2neon.h basetree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp r0tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 17:04:55.837819881 +0000
++++ b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 14:14:03.243965346 +0000
+@@ -743,6 +743,22 @@
+         SetTextureFilter(tex, TEXTURE_FILTER_BILINEAR);
+     }
+     UpdateTexture(tex, s_scratch.data());
++    // R0 (disposable copy): PS2X_FRAME_DUMP_EVERY=N writes every Nth uploaded game frame as frame-<field>.ppm (the
++    // exact pixels handed to the screen texture), to check what is presented independently of the GL back buffer.
++    static const uint32_t r0DumpEvery = [] { const char *v = std::getenv("PS2X_FRAME_DUMP_EVERY"); return v ? static_cast<uint32_t>(std::atoi(v)) : 0u; }();
++    static uint32_t r0Uploads = 0u;
++    if (r0DumpEvery != 0u && (++r0Uploads % r0DumpEvery) == 0u)
++    {
++        char name[64];
++        std::snprintf(name, sizeof(name), "frame-%llu.ppm", static_cast<unsigned long long>(currentTick));
++        if (FILE *f = std::fopen(name, "wb"))
++        {
++            std::fprintf(f, "P6\n%u %u\n255\n", width, height);
++            for (uint32_t i = 0u; i < width * height; ++i)
++                std::fwrite(s_scratch.data() + static_cast<size_t>(i) * 4u, 1, 3, f);
++            std::fclose(f);
++        }
++    }
+     if (hashImages)
+     {
+         const auto mix = [](uint32_t value)
+@@ -3080,6 +3096,7 @@
+     else
+     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+     {
++        const auto r0IterStart = PresentClock::now(); // R0 (disposable copy): start of this present iteration
+         // RK3326 port: PS2X_BENCH_LOAD_STATE also works with a window (seeing a bench state; PS2X_BENCH_LOAD_AT s).
+         {
+             static const char *windowLoadState = std::getenv("PS2X_BENCH_LOAD_STATE");
+@@ -3264,9 +3281,49 @@
+         }
+         fpsOverlay.draw();
+         }
++        // R0 (disposable copy): presentation paced by the clock on the panel's cadence. PS2X_PRESENT_DIVISOR=k (default
++        // 2): presents land at most every k panel refreshes (78 Hz panel: k=2 -> 39 Hz), waited with clock_nanosleep
++        // on an absolute deadline; PS2X_PRESENT_DIVISOR=0 turns the pacer off. PS2X_PRESENT_LOG=<file> writes one CSV
++        // line per present: time, field, pacer wait, upload+draw, swap (ms).
++        static const int r0Divisor = [] { const char *v = std::getenv("PS2X_PRESENT_DIVISOR"); return v ? std::atoi(v) : 2; }();
++        static const double r0Refresh = [] { const int hz = GetMonitorRefreshRate(GetCurrentMonitor()); return hz > 0 ? static_cast<double>(hz) : 60.0; }();
++        static FILE *r0Log = [] {
++            const char *v = std::getenv("PS2X_PRESENT_LOG");
++            FILE *f = (v && *v) ? std::fopen(v, "w") : nullptr;
++            if (f) std::fprintf(f, "# refresh_hz=%d divisor=%s\nt_ms,field,pace_wait_ms,loop_ms(sync+upload+draw),swap_ms\n", GetMonitorRefreshRate(GetCurrentMonitor()), std::getenv("PS2X_PRESENT_DIVISOR") ? std::getenv("PS2X_PRESENT_DIVISOR") : "2");
++            return f;
++        }();
++        static timespec r0Next{};
++        static bool r0Init = false;
++        static const auto r0Start = PresentClock::now();
++        static auto r0LastFlush = PresentClock::now();
++        const auto r0PaceStart = PresentClock::now();
++        if (r0Divisor > 0)
++        {
++            const long slotNs = static_cast<long>(1e9 * r0Divisor / r0Refresh);
++            timespec now{};
++            clock_gettime(CLOCK_MONOTONIC, &now);
++            const auto toNs = [](const timespec &t) { return static_cast<int64_t>(t.tv_sec) * 1000000000ll + t.tv_nsec; };
++            int64_t next = r0Init ? toNs(r0Next) + slotNs : toNs(now);
++            if (next < toNs(now) - slotNs) next = toNs(now); // fell behind (slow emulation): restart the grid, no catch-up
++            r0Next.tv_sec = static_cast<time_t>(next / 1000000000ll);
++            r0Next.tv_nsec = static_cast<long>(next % 1000000000ll);
++            r0Init = true;
++            if (next > toNs(now))
++                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &r0Next, nullptr);
++        }
+         const auto swapStart = tracingFrames ? PresentClock::now() : presentStart;
++        const auto r0SwapStart = PresentClock::now();
+         if (hostPresents)
+             EndDrawing();
++        if (r0Log)
++        {
++            const auto r0End = PresentClock::now();
++            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
++            std::fprintf(r0Log, "%.3f,%llu,%.3f,%.3f,%.3f\n", ms(r0Start, r0End), static_cast<unsigned long long>(eeScheduler().currentVSyncTick()),
++                         ms(r0PaceStart, r0SwapStart), ms(r0IterStart, r0PaceStart), ms(r0SwapStart, r0End));
++            if (r0End - r0LastFlush > std::chrono::seconds(1)) { std::fflush(r0Log); r0LastFlush = r0End; }
++        }
+         // The image shown: the GS thread's shared-present sequence, or (copy path) the field it was uploaded for.
+         ps2_host_display::notePresent(eeScheduler().currentVSyncTick(), shared ? sharedFrame.sequence : eeScheduler().currentVSyncTick());
+         fpsOverlay.present(eeScheduler().currentVSyncTick());
