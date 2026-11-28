@@ -1,15 +1,16 @@
 #!/bin/sh
 # FASE R1-A no R36H: GS em GPU (OpenGL ES 3.2 no Mali-G31) x GS por software, mesmo binário (godhand-R1).
-#   1) GD : GS na GPU, apresentação síncrona, 2 min, grava os fields 4936-4950 exatos (comparados no PC com a
+#   1) GD : GS na GPU, apresentação síncrona, 100 s, grava os fields 4936-4950 exatos (comparados no PC com a
 #           referência de CPU, que é idêntica byte a byte em qualquer máquina: o REF no aparelho não é mais preciso)
-#   2) G5 : GS na GPU, modo normal, 5 min, telemetria de apresentação e monitor (R1_LONGO=1: 15 min)
+#   2) G5 : GS na GPU, modo normal, 150 s, telemetria de apresentação e monitor (R1_LONGO=1: 15 min)
 # Tudo o que deve ser enviado fica em ports/godhand-r1/ENVIAR.
 set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 PKG=${R1_PKG:?}
 ISO=${1:?uso: run_r1.sh <iso>}
 STAMP=$(date +%Y%m%d-%H%M%S)
-rm -rf "$DIR"/dump-GD "$DIR"/dump-REF "$DIR"/r1-* "$DIR"/field-*.png "$DIR"/frame-*.ppm 2>/dev/null # resultados antigos
+rm -rf "$DIR/shadercache" # cache de shaders de versões anteriores do programa
+rm -rf "$DIR"/dump-*  "$DIR"/r1-* "$DIR"/field-*.png "$DIR"/frame-*.ppm 2>/dev/null # resultados antigos
 RUNLOG="$DIR/r1-execucao-$STAMP.txt"
 note() { echo "$*"; echo "$(date +%H:%M:%S) $*" >> "$RUNLOG"; }
 hottest() { m=0; for z in /sys/class/thermal/thermal_zone*/temp; do t=$(cat "$z" 2>/dev/null || echo 0); [ "$t" -gt "$m" ] 2>/dev/null && m=$t; done; echo $((m / 1000)); }
@@ -44,19 +45,21 @@ runone() { # tag segundos extras...
     [ -n "$GPID" ] && sh "$DIR/monitor_r1.sh" "$GPID" "$DIR/r1-$TAG-monitor.txt" &
     wait $WRAP
     note "   saiu: $(tail -1 "$DIR/r1-$TAG.log" | cut -c1-120)"
-    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders)|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
-    sleep 20
+    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
+    sleep 2
 }
-mkdir -p "$DIR/dump-GD"
 note "== início (log desta execução: $RUNLOG)"
-runone GD 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_GS_FIELD_DUMP=4936,4950,"$DIR/dump-GD"
-if [ "${R1_LONGO:-0}" = 1 ]; then GSECS=915; else GSECS=300; fi
-runone G5 $GSECS PS2X_GS_GPU=1 PS2X_FRAME_DUMP_EVERY=300 PS2X_SCREENSHOT_FIELDS=4960,5000,5100,5200,5400
+# ~5 min, só luta. R1-A final: ring simples de 16 MB (o driver recusa mapa persistente de qualquer tamanho):
+# (1) E: checagem de erros do GL ligada + memória de vídeo no field 4945 (imagem certa?);
+# (2) P: modo normal sem checagem, mais tempo, para medir fields/s e memória.
+mkdir -p "$DIR/dump-E" "$DIR/dump-P"
+runone E 60 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_GS_GL_CHECK=1 PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-E" PS2X_GS_FIELD_DUMP=4940,4945,"$DIR/dump-E"
+runone P 150 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-P" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-P"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
-(cd "$DIR" && tar czf - dump-GD 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
+(cd "$DIR" && tar czf - dump-E dump-P 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
 cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null
