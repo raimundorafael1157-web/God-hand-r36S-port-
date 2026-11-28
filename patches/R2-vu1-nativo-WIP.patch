@@ -1,6 +1,6 @@
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 14:02:33.950818697 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 20:30:12.995340155 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 20:55:27.745458018 +0000
 @@ -1,3 +1,4 @@
 +#include <chrono>
  #include "runtime/ps2_vu1.h"
@@ -72,7 +72,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      m_state.ebit = false;
      m_state.haltAfterDelaySlot = false;
      m_state.stoppedByD = false;
-@@ -1391,6 +1444,16 @@
+@@ -1391,9 +1444,91 @@
              }
          }
      }
@@ -89,15 +89,123 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      VU1InterpreterAccess::runLoop(*this, vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles, true);
  }
  
++void VU1InterpreterAccess::native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem)
++{
++    struct Stats { uint64_t runs = 0, ok = 0, bail = 0, memBad = 0, vfBad = 0, viBad = 0, accBad = 0, qpiBad = 0, clipBad = 0, macBad = 0, statusBad = 0, vertices = 0, exact = 0; int printed = 0; };
++    static Stats st;
++    Native4dfe n{};
++    for (uint32_t r = 0; r < 32u; ++r)
++        n.R[r] = _mm_loadu_ps(start.vf[r]);
++    n.R[32] = _mm_loadu_ps(start.acc);
++    for (uint32_t r = 0; r < 16u; ++r)
++        n.vi[r] = start.vi[r];
++    n.q = start.q; n.p = start.p; n.i = start.i; n.clip = start.clip; n.mac = start.mac; n.statusIn = start.status;
++    n.mem = mem.data();
++    n.vuMutable = &vu;
++    const VU1State fin = vu.m_state;
++    vu.m_state.top = start.top;
++    const bool ok = native4dfeRun(vu, n);
++    vu.m_state = fin;
++    ++st.runs;
++    if (!ok)
++        ++st.bail;
++    else
++    {
++        st.vertices += n.vertices;
++        st.exact += n.exactOps;
++        std::string diff;
++        auto note = [&](const char *t) { if (diff.size() < 900) { diff += ' '; diff += t; } };
++        char t[160];
++        bool good = true;
++        if (std::memcmp(mem.data(), finalMem, mem.size()) != 0)
++        {
++            ++st.memBad; good = false;
++            int shown = 0;
++            for (size_t a = 0; a < mem.size() && shown < 6; a += 4)
++            {
++                uint32_t x, y; std::memcpy(&x, &mem[a], 4); std::memcpy(&y, finalMem + a, 4);
++                if (x != y) { std::snprintf(t, sizeof t, "mem[%zx]=%08x/%08x", a, x, y); note(t); ++shown; }
++            }
++        }
++        bool bad = false;
++        for (uint32_t r = 1; r < 32u; ++r)
++        {
++            uint32_t x[4], y[4]; _mm_storeu_ps(reinterpret_cast<float *>(x), n.R[r]); std::memcpy(y, fin.vf[r], 16);
++            if (std::memcmp(x, y, 16) != 0) { bad = true; std::snprintf(t, sizeof t, "vf%u=%08x,%08x,%08x,%08x/%08x,%08x,%08x,%08x", r, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]); note(t); }
++        }
++        if (bad) { ++st.vfBad; good = false; }
++        bad = false;
++        for (uint32_t r = 1; r < 16u; ++r)
++            if (static_cast<int16_t>(n.vi[r]) != static_cast<int16_t>(fin.vi[r])) { bad = true; std::snprintf(t, sizeof t, "vi%u=%d/%d", r, n.vi[r], fin.vi[r]); note(t); }
++        if (bad) { ++st.viBad; good = false; }
++        { uint32_t x[4]; _mm_storeu_ps(reinterpret_cast<float *>(x), n.R[32]); if (std::memcmp(x, fin.acc, 16) != 0) { ++st.accBad; good = false; note("acc"); } }
++        if (std::memcmp(&n.q, &fin.q, 4) || std::memcmp(&n.p, &fin.p, 4) || std::memcmp(&n.i, &fin.i, 4)) { ++st.qpiBad; good = false; note("q/p/i"); }
++        if (n.clip != fin.clip) { ++st.clipBad; good = false; std::snprintf(t, sizeof t, "clip=%x/%x", n.clip, fin.clip); note(t); }
++        if (n.lastMac != fin.mac) { ++st.macBad; good = false; std::snprintf(t, sizeof t, "mac=%x/%x", n.lastMac, fin.mac); note(t); }
++        const auto nib = [](uint32_t m) { return ((m & 0xFu) ? 1u : 0u) | ((m & 0xF0u) ? 2u : 0u) | ((m & 0xF00u) ? 4u : 0u) | ((m & 0xF000u) ? 8u : 0u); };
++        const uint32_t sticky = (_mm_movemask_ps(n.stickyZero) ? 1u : 0u) | (_mm_movemask_ps(n.stickySign) ? 2u : 0u) | n.stickyScalar | nib(n.lastMac);
++        const uint32_t status = ((n.statusIn & 0xFF0u) & ~0x30u) | nib(n.lastMac) | ((sticky & 0x3Fu) << 6);
++        if ((status & 0xFFFu) != (fin.status & 0xFFFu)) { ++st.statusBad; good = false; std::snprintf(t, sizeof t, "status=%x/%x", status, fin.status); note(t); }
++        if (good)
++            ++st.ok;
++        else if (st.printed < 12)
++        {
++            ++st.printed;
++            std::fprintf(stderr, "[vu1-native] 4dfe:520 diferente (chamada %llu, %u vertices):%s\n", static_cast<unsigned long long>(st.runs), n.vertices, diff.c_str());
++        }
++    }
++    if ((st.runs & 1023u) == 0u)
++        std::fprintf(stderr, "[vu1-native] 4dfe:520 check: chamadas %llu ok %llu abortou %llu | mem %llu vf %llu vi %llu acc %llu qpi %llu clip %llu mac %llu status %llu | vertices %llu exatas %llu\n",
++                     (unsigned long long)st.runs, (unsigned long long)st.ok, (unsigned long long)st.bail, (unsigned long long)st.memBad, (unsigned long long)st.vfBad,
++                     (unsigned long long)st.viBad, (unsigned long long)st.accBad, (unsigned long long)st.qpiBad, (unsigned long long)st.clipBad,
++                     (unsigned long long)st.macBad, (unsigned long long)st.statusBad, (unsigned long long)st.vertices, (unsigned long long)st.exact);
++}
++
+ bool VU1InterpreterAccess::runLoop(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
+                                    GS &gs, PS2Memory *memory, uint32_t maxCycles, bool allowCompiled)
+ {
+@@ -1419,6 +1554,22 @@
+     const uint64_t budgetEnd = vu.m_cycle + maxCycles;
+     bool programEnded = false;
+     const Vu1RunArgs compiledArgs{vuData, dataSize, &gs, memory, codeSize, budgetEnd};
++    // R2 (VU1 nativo), PS2X_VU1_NATIVE=check: o 4DFE da entrada 0x520 roda normal; quando termina nesta chamada, a
++    // versao nativa roda numa copia do estado/memoria de antes e compara memoria, registradores e flags.
++    static const int nativeMode = []
++    {
++        const char *v = std::getenv("PS2X_VU1_NATIVE");
++        return !v || !*v || *v == '0' ? 0 : (std::strcmp(v, "check") == 0 ? 1 : 2);
++    }();
++    static const CompiledProgram native4dfeImage = findCompiledVu1ProgramByHash(0x4DFEF01657B65F6Aull);
++    std::unique_ptr<VU1State> nativeStart;
++    std::vector<uint8_t> nativeMem;
++    if (nativeMode == 1 && compiled && compiled == native4dfeImage && vu.m_unit == VU1Interpreter::Unit::VU1 && vu.m_state.pc == 0x520u &&
++        !vu.m_state.branchPending && !vu.m_state.ebit && dataSize == 0x4000u)
++    {
++        nativeStart = std::make_unique<VU1State>(vu.m_state);
++        nativeMem.assign(vuData, vuData + dataSize);
++    }
+     bool interpretNextPair = false;
+     while (vu.m_cycle < budgetEnd && !vu.m_stopRequested)
+     {
+@@ -1475,6 +1626,8 @@
+     }
+     if (vu.m_unit == VU1Interpreter::Unit::VU1)
+         t_vu1BudgetHit = !programEnded && !vu.m_stopRequested && vu.m_cycle >= budgetEnd;
++    if (nativeStart && programEnded)
++        native4dfeCheck(vu, *nativeStart, nativeMem, vuData);
+     vu.m_state.cycles = vu.m_cycle;
+     if (changeRounding)
+         _mm_setcsr((_mm_getcsr() & ~0x6000u) | (previousCsr & 0x6000u));
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 14:02:33.630568926 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 20:50:39.321115646 +0000
-@@ -4149,6 +4149,8 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 20:55:46.324868435 +0000
+@@ -4149,6 +4149,9 @@
          vu.advanceOneCycle();
          return ended ? StepResult::Ended : StepResult::Continue;
      }
 +
 +#include "vu1_native_4dfe.inl"
++    static void native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem);
  };
  
  void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);

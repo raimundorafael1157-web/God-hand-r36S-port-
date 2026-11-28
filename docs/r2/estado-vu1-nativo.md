@@ -1,7 +1,16 @@
 # R2 — VU1 nativo: estado do trabalho (em andamento, experimental)
 
-**Status:** começou, mas **ainda não foi compilado nem testado**. Nenhum ganho medido. Este arquivo serve para continuar o
-trabalho em outra sessão.
+**Status:** a versão nativa do `4dfe:520` **bate 100% com o original no PC** (medido, ver abaixo). Ela ainda **não
+substitui** o original: o modo de troca não foi feito, então **não há ganho de desempenho medido**. Este arquivo serve para
+continuar o trabalho em outra sessão.
+
+## Resultado do modo de checagem (medido no PC, 28/11/2026)
+- Comando: `tools/r1/run_pc.sh vn <godhand x64 do r1tree> 90 PS2X_VU1_NATIVE=check`. Carrega o state da luta
+  (field 4931) e roda 90 s.
+- Resultado: **44.032 chamadas, 44.032 idênticas, 0 abortadas**, com 1.082.703 vértices. São comparados memória do VU
+  (16 KB), vf1–31, vi1–15, ACC, Q/P/I, clip, MAC e status.
+- 87.534 operações caíram no caminho exato (`fmacExact`), ~8% dos vértices, e também bateram.
+- Isso confirma, na prática, a resolução estática das flags (FMAND, FCAND) e do Q.
 
 ## O que existe
 - `tools/r2/vudis.py`: desmontador do microcódigo do VU1, baseado no formato público da ISA.
@@ -15,8 +24,8 @@ trabalho em outra sessão.
     instrução por instrução, do programa `4DFEF01657B65F6A`, entrada `0x520` (0x0B8..0x518). Não simula o tempo do
     pipeline e usa a mesma aritmética do código gerado (`fmacCore`/`fmacExact`, `vnorm`, `itof`/`ftoi`, CLIP sobre o
     valor cru).
-  - A declaração `native4dfeCheck(...)` em `ps2_vu1_impl.inl`. **Falta implementar em `ps2_vu1_core.cpp`.** A tentativa
-    de inserção falhou e o arquivo ficou sem a função. É preciso escrevê-la, ou tirar a declaração, antes de compilar.
+  - `native4dfeCheck(...)` em `ps2_vu1_core.cpp`, ligado por `PS2X_VU1_NATIVE=check` dentro de `runLoopWith`.
+    Compila no x64; o aarch64 ainda não foi testado.
 
 ## Leitura do programa 4dfe:520 (código)
 - **Entrada:** `XTOP vi4`. O registro GIF em `vi4` é copiado para `vi5 = vi4 + 256`. A contagem de vértices é
@@ -39,15 +48,12 @@ trabalho em outra sessão.
 - Medido na rodada M: ~140 ns por ciclo do VU no A35, contra ~7 ns no PC, ou ~208 ms por field.
 
 ## Próximos passos
-1. Escrever `native4dfeCheck` (comparar memória, vf, vi, ACC, Q/P/I, clip, MAC e status). Ligar com
-   `PS2X_VU1_NATIVE=check` em `runLoopWith`: guardar o estado e a memória antes, rodar o original e comparar quando
-   o programa terminar.
-   - Fórmula do status final: `((statusIn & 0xFF0) & ~0x30) | nibbles(lastMac) | (sticky << 6)`.
-2. Rodar a luta no PC até 100% das chamadas baterem.
-3. Modo de troca: rodar o nativo no lugar do original. Para isso:
+1. ~~Checagem~~ **feita e 100% idêntica** (acima). Fórmula do status usada:
+   `((statusIn & 0xFF0) & ~0x30) | nibbles(lastMac) | (sticky << 6)`.
+2. Modo de troca: rodar o nativo no lugar do original. Para isso:
    - calcular os ciclos com uma fórmula ajustada aos dados do original;
    - fazer o XGKICK;
    - zerar as filas do pipeline;
    - invalidar o `vu1NormShadow`;
    - se abortar, restaurar os QW 215 e 216 e voltar ao código original.
-4. Medir no R36H. Depois, seguir para os programas `2cfd` e `cd8f`.
+3. Medir no R36H: tempo do VU1 por field com e sem a troca, fields/s e tempo por field. Depois, seguir para os programas `2cfd` e `cd8f`.
