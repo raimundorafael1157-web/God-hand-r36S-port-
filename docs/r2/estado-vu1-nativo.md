@@ -121,3 +121,28 @@ continuar o trabalho em outra sessão.
   1. O próximo alvo de maior ganho é o caminho XGKICK → GIF → GS (`xgkickAdvance`, cópia do pacote e
      `processGIFPacket`), não só o microcódigo.
   2. Depois, versão nativa do cd8f:358 e do cd8f:2378 (cerca de 40–50% do VU1).
+
+## Atualização 4: o "custo do XGKICK/GIF" era espera pelo GS (medido no PC, 28/11/2026)
+- **Cronômetros novos:**
+  - em `finishXgkick`, em volta do `submitGifPacket`;
+  - em `GS::processGIFPacket`, separando a leitura dos registradores do `RawGif` e do `Flush`.
+  - O patch dos cronômetros do GS está em `patches/R2-gif-prof-WIP.patch`.
+- **Mesma cena** (state da luta), **mesmo binário**, troca nativa ligada, 45–50 s, mudando só o backend do GS:
+
+| Backend do GS (PC) | Conta do microcódigo | XGKICK + GIF por chamada | Entrega por pacote (todos) | Leitura dos registradores no GS |
+|---|---|---|---|---|
+| padrão (GPU, llvmpipe) | 8,4 µs | 18,7 µs | 21,8 µs | 84 µs |
+| `PS2X_GS_GPU=0` (CPU) | 7,9 µs | 26,0 µs | 45,3 µs | 88 µs |
+| **`PS2X_GS_NULL=1`** (GS nulo) | **7,1 µs** | **1,7 µs** | **1,4 µs** | **0,8 µs** |
+
+- **Leitura (medido):** o caminho VU1 → XGKICK → GIF → leitura dos registradores custa ~1,7 µs por chamada.
+  - Os 18,7–26 µs das medições anteriores são **o próprio GS desenhando**: rasterização, ou a fila cheia esperando a
+    thread do GS. Eles aparecem dentro da chamada porque o processamento do pacote espera o backend.
+  - Com o GS nulo, a **conta do microcódigo** (7,1 µs) volta a ser a maior parte do custo do VU1.
+- **Consequência:** otimizar a cópia do XGKICK ou o árbitro do GIF rende no máximo ~1–1,5 µs por chamada no PC. O
+  peso real está no backend do GS. No R36H esse backend é outro (GS em GPU no Mali, ou na CPU), então a proporção
+  precisa ser medida lá com os mesmos cronômetros.
+- **Próximo passo:**
+  - no R36H, medir os mesmos números com `PS2X_GS_NULL=1` e com o GS normal;
+  - no PC, seguir com a versão nativa do cd8f:358/2378, porque com o GS nulo o microcódigo domina;
+  - o GS tradicional em GLES continua sendo a frente que ataca o custo do desenho.

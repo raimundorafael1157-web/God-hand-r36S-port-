@@ -1,6 +1,6 @@
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 14:02:33.950818697 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 23:12:59.446881251 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 23:20:21.131993292 +0000
 @@ -1,3 +1,4 @@
 +#include <chrono>
  #include "runtime/ps2_vu1.h"
@@ -72,7 +72,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      m_state.ebit = false;
      m_state.haltAfterDelaySlot = false;
      m_state.stoppedByD = false;
-@@ -1391,9 +1444,170 @@
+@@ -1391,9 +1444,171 @@
              }
          }
      }
@@ -118,8 +118,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    ++runCalls;
 +    verts += n.vertices;
 +    if ((runCalls & 16383u) == 0u)
-+        std::fprintf(stderr, "[vu1-native] so a conta: %.2f us por chamada, %.0f ns por vertice; XGKICK+GIF: %.2f us por chamada\n",
-+                     runNs / 1000.0 / runCalls, static_cast<double>(runNs) / static_cast<double>(verts), kickNs / 1000.0 / runCalls);
++        std::fprintf(stderr, "[vu1-native] so a conta: %.2f us por chamada, %.0f ns por vertice; XGKICK+GIF: %.2f us por chamada | entrega GIF/GS (todos os XGKICK): %.2f us por pacote, %.0f bytes por pacote\n",
++                     runNs / 1000.0 / runCalls, static_cast<double>(runNs) / static_cast<double>(verts), kickNs / 1000.0 / runCalls,
++                     g_xgkickSubmits ? g_xgkickSubmitNs / 1000.0 / g_xgkickSubmits : 0.0, g_xgkickSubmits ? double(g_xgkickSubmitBytes) / g_xgkickSubmits : 0.0);
 +    if (!ran || n.vertices != count)
 +    {
 +        std::memcpy(vuData + 215u * 16u, keep, 32u);
@@ -243,7 +244,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
  bool VU1InterpreterAccess::runLoop(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
                                     GS &gs, PS2Memory *memory, uint32_t maxCycles, bool allowCompiled)
  {
-@@ -1419,6 +1633,46 @@
+@@ -1419,6 +1634,46 @@
      const uint64_t budgetEnd = vu.m_cycle + maxCycles;
      bool programEnded = false;
      const Vu1RunArgs compiledArgs{vuData, dataSize, &gs, memory, codeSize, budgetEnd};
@@ -290,7 +291,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      bool interpretNextPair = false;
      while (vu.m_cycle < budgetEnd && !vu.m_stopRequested)
      {
-@@ -1475,6 +1729,8 @@
+@@ -1475,6 +1730,8 @@
      }
      if (vu.m_unit == VU1Interpreter::Unit::VU1)
          t_vu1BudgetHit = !programEnded && !vu.m_stopRequested && vu.m_cycle >= budgetEnd;
@@ -301,8 +302,31 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
          _mm_setcsr((_mm_getcsr() & ~0x6000u) | (previousCsr & 0x6000u));
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 14:02:33.630568926 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 21:38:59.114876904 +0000
-@@ -4149,6 +4149,11 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 23:20:21.130993003 +0000
+@@ -950,6 +950,7 @@
+     }
+ }
+ 
++inline uint64_t g_xgkickSubmitNs = 0, g_xgkickSubmitBytes = 0, g_xgkickSubmits = 0;
+ inline void VU1Interpreter::finishXgkick()
+ {
+     if (!m_xgkick.active)
+@@ -965,7 +966,14 @@
+         }
+     }
+     if (m_activeMemory)
++    {
++        // R2: tempo da entrega do pacote (GIF + GS) separado da copia (PS2X_VU1_NATIVE ligado).
++        const auto t0 = std::chrono::steady_clock::now();
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
++        g_xgkickSubmitNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++        g_xgkickSubmitBytes += m_xgkick.totalBytes;
++        ++g_xgkickSubmits;
++    }
+     else if (m_activeGs)
+         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+     m_xgkick.active = false;
+@@ -4149,6 +4157,11 @@
          vu.advanceOneCycle();
          return ended ? StepResult::Ended : StepResult::Continue;
      }

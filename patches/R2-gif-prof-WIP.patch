@@ -1,0 +1,45 @@
+--- /tmp/claude-0/-home-user-God-hand-r36S-port-/307435b0-379e-5e55-823e-4a332768f316/scratchpad/r0tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 14:18:10.020153699 +0000
++++ /tmp/claude-0/-home-user-God-hand-r36S-port-/307435b0-379e-5e55-823e-4a332768f316/scratchpad/r1tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 23:22:48.192407906 +0000
+@@ -1,3 +1,4 @@
++#include <chrono>
+ #include "runtime/gs/gs_frontend.h"
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
+ #include "runtime/gs/gs_cpu_backend.h"
+@@ -863,8 +864,11 @@
+     return true;
+ }
+ 
++static uint64_t g_gifProfRawNs = 0, g_gifProfFlushNs = 0, g_gifProfParseNs = 0, g_gifProfPackets = 0;
++static thread_local std::chrono::steady_clock::time_point g_gifProfStart;
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    g_gifProfStart = std::chrono::steady_clock::now();
+     const ps2x_prof::Scope profScope(ps2x_prof::Gif);
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16 || !m_backend)
+@@ -1078,9 +1082,22 @@
+             offset += imageBytes;
+         }
+     }
+-    if (m_rawGif)
+-        m_backend->RawGif(data, sizeBytes);
+-    m_backend->Flush();
++    {
++        const auto tb = std::chrono::steady_clock::now();
++        if (m_rawGif)
++            m_backend->RawGif(data, sizeBytes);
++        const auto tf = std::chrono::steady_clock::now();
++        m_backend->Flush();
++        const auto te = std::chrono::steady_clock::now();
++        g_gifProfRawNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tf - tb).count());
++        g_gifProfFlushNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(te - tf).count());
++        g_gifProfParseNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(tb - g_gifProfStart).count());
++        ++g_gifProfPackets;
++        if ((g_gifProfPackets & 65535u) == 0u)
++            std::fprintf(stderr, "[gif-prof] por pacote: leitura dos registradores %.2f us, RawGif %.2f us, Flush %.2f us (rawGif=%d)\n",
++                         g_gifProfParseNs / 1000.0 / g_gifProfPackets, g_gifProfRawNs / 1000.0 / g_gifProfPackets,
++                         g_gifProfFlushNs / 1000.0 / g_gifProfPackets, m_rawGif ? 1 : 0);
++    }
+ }
+ 
+ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
