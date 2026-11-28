@@ -100,3 +100,24 @@ continuar o trabalho em outra sessão.
   - O 4dfe responde por ~12% do tempo do VU1 no PC (`PS2X_VU1_PROGSTATS`).
   - O ganho total do VU1 é pequeno até os programas `2cfd` e `cd8f` (~85% do tempo) também terem versão nativa.
   - O ganho no A35 ainda não foi medido.
+
+## Atualização 3: 2cfd:520 e onde está o tempo (medido no PC, 28/11/2026)
+- **O 2CFD tem o mesmo código do 4DFE de 0x0B8 a 0x528** (desmontagem comparada, nenhuma diferença). A mesma rotina
+  nativa agora cobre os dois na entrada 0x520.
+  - Checagem: **62.464 de 62.464 chamadas idênticas** (1,5 milhão de vértices).
+  - Troca: 90.112 de 90.112 chamadas trocadas. Os 51 fields e a VRAM continuam **idênticos**.
+- **Participação no tempo do VU1** (`PS2X_VU1_PROGSTATS`, agora por pc no início de cada chamada):
+  - 2cfd:520 ~22%, 4dfe:520 ~14%;
+  - cd8f:358 ~22–28%, cd8f:2378 ~18–21%, cd8f:2338 ~4–10%, cd8f:20c0 ~4%;
+  - o resto < 3%.
+- **Velocidade por ciclo do VU** (mesmo binário, 60 s, com e sem a troca):
+  - 4dfe:520: 24,4 → **17,5 ns/ciclo**;
+  - 2cfd:520: 17,4 → 17,3 ns/ciclo, sem ganho. O código gerado do 2cfd já era mais leve (92 contra 133 `fmacV`).
+- **Onde está o tempo de uma chamada nativa:**
+  - **só a conta: 8,9 µs** (369 ns por vértice);
+  - **XGKICK e o processamento GIF/GS do pacote: 18,9 µs**.
+  - O VU1 "caro" das medições anteriores inclui o envio ao GS, que é mais que o dobro da conta do programa.
+- **Conclusão para os próximos passos** (medido no PC; a proporção no A35 não foi medida):
+  1. O próximo alvo de maior ganho é o caminho XGKICK → GIF → GS (`xgkickAdvance`, cópia do pacote e
+     `processGIFPacket`), não só o microcódigo.
+  2. Depois, versão nativa do cd8f:358 e do cd8f:2378 (cerca de 40–50% do VU1).
