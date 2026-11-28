@@ -146,3 +146,41 @@ continuar o trabalho em outra sessão.
   - no R36H, medir os mesmos números com `PS2X_GS_NULL=1` e com o GS normal;
   - no PC, seguir com a versão nativa do cd8f:358/2378, porque com o GS nulo o microcódigo domina;
   - o GS tradicional em GLES continua sendo a frente que ataca o custo do desenho.
+
+## Atualização 5: cd8f 20c0/2338/2378 nativo e medição com GS nulo (medido no PC, 28/11/2026)
+- **cd8f, entradas 0x20C0, 0x2338 e 0x2378:** malha sem skinning. As entradas 0x2338 e 0x2378 são `B 0x20C0`. São 87
+  pares de instruções, transcritos em `nativeCd8fRun`.
+  - **Checagem:** 30.720 de 30.720 chamadas idênticas (1,0 milhão de vértices) na primeira tentativa. Isso inclui o pc
+    final, 0x2338 ou 0x2378, conforme o caminho do último vértice.
+  - **Ciclos:** a fórmula bateu exatamente em 3.000 chamadas.
+    - 52 + 30 por vértice marcado (vi11), 32 por recortado, 34 por virado de costas e 33 por desenhado;
+    - mais 2 se a entrada for 0x2338 ou 0x2378;
+    - o último vértice não influi.
+  - **Troca, 70 s de luta:** 155.648 de 155.648 chamadas (4dfe, 2cfd e cd8f). Os 51 fields e a VRAM continuam
+    **idênticos** à rodada sem troca.
+- **Velocidade com `PS2X_GS_NULL=1`** (sem o tempo do desenho; mesmo binário, 45 s, sem e com a troca):
+
+| Programa:entrada | Original ns/ciclo | Nativo ns/ciclo |
+|---|---|---|
+| 2cfd:520 | 5,6 | 5,0 |
+| 4dfe:520 | 5,6 | 5,0 |
+| cd8f:20c0 | 6,8 | 5,7 |
+| cd8f:2338 | 6,5 | 5,3 |
+| cd8f:2378 | 6,3 | 5,1 |
+| cd8f:358 (não trocado) | 4,6 | 4,7 |
+| **VU1 total (host, 45 s)** | **12.161 ms** | **11.224 ms (−7,7%)** |
+
+- **Leitura:**
+  - Sem o desenho, o código gerado já roda a ~5–7 ns por ciclo do VU no PC. Os 17–24 ns de antes incluíam a espera
+    pelo GS.
+  - A versão nativa ganha **~10–20%** por programa trocado, ou **−7,7% no VU1 inteiro**, no PC.
+  - Ganho modesto: a transcrição ainda faz em ordem todas as operações do microcódigo, inclusive lanes que não são
+    usadas.
+  - **No A35 não foi medido.** Na rodada M o original estava em ~140 ns/ciclo, 25× o PC; a proporção do ganho lá pode
+    ser outra.
+- **Próximos passos:**
+  - medir no R36H (pacote R2; recompilar para incluir o cd8f);
+  - ganhar mais na versão nativa: eliminar lanes mortas (ex.: w dos produtos que nunca são lidos), processar 4
+    vértices por vez em SoA. Manter a checagem em 100%;
+  - cd8f:358 (548 pares, com recorte): o maior programa restante, ~25% do VU1. Melhor fazer com um gerador
+    automático do que à mão.

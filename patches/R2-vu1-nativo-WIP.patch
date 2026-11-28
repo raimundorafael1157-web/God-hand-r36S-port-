@@ -1,6 +1,6 @@
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 14:02:33.950818697 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 23:20:21.131993292 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 23:46:23.169022082 +0000
 @@ -1,3 +1,4 @@
 +#include <chrono>
  #include "runtime/ps2_vu1.h"
@@ -72,7 +72,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      m_state.ebit = false;
      m_state.haltAfterDelaySlot = false;
      m_state.stoppedByD = false;
-@@ -1391,9 +1444,171 @@
+@@ -1391,9 +1444,183 @@
              }
          }
      }
@@ -92,16 +92,19 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
  
 +// R2: PS2X_VU1_NATIVE=replace (ou qualquer valor diferente de 0/check): roda o 4DFE:520 nativo no lugar do original.
 +// Ciclos (medido no PC contra o original): 66 por vertice + 89, ou + 88 se o ultimo vertice pulou o ISW do ADC.
-+bool VU1InterpreterAccess::native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd)
++bool VU1InterpreterAccess::native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd, int which)
 +{
++    const uint32_t startPc = vu.m_state.pc;
 +    const uint32_t top = vu.m_state.top & 0x3FFu;
 +    uint32_t count = static_cast<uint32_t>(static_cast<int16_t>(ldw(vuData, qaddr(static_cast<int32_t>(top), 0)) & 0xFFFFu) & vu.m_state.vi[8]) & 0xFFFFu;
 +    if (count == 0u || count > 2048u)
 +        return false;
-+    if (vu.m_cycle + 66ull * count + 89u > budgetEnd)
++    if (vu.m_cycle + (which == 0 ? 66ull * count + 89u : 34ull * count + 54u) > budgetEnd)
 +        return false;
++    // QW guardados entre vertices (relidos pelo programa): restaurados se a versao nativa abortar.
++    const uint32_t keepQw = which == 0 ? 215u : 20u;
 +    alignas(16) uint8_t keep[32];
-+    std::memcpy(keep, vuData + 215u * 16u, 32u);
++    std::memcpy(keep, vuData + keepQw * 16u, 32u);
 +    Native4dfe n{};
 +    for (uint32_t r = 0; r < 32u; ++r)
 +        n.R[r] = _mm_loadu_ps(vu.m_state.vf[r]);
@@ -113,7 +116,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    n.vuMutable = &vu;
 +    static uint64_t runNs = 0, runCalls = 0, kickNs = 0, verts = 0;
 +    const auto r0 = std::chrono::steady_clock::now();
-+    const bool ran = native4dfeRun(vu, n);
++    uint32_t endPath = 0u;
++    const bool ran = which == 0 ? native4dfeRun(vu, n) : nativeCd8fRun(vu, n, endPath);
 +    runNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
 +    ++runCalls;
 +    verts += n.vertices;
@@ -123,7 +127,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +                     g_xgkickSubmits ? g_xgkickSubmitNs / 1000.0 / g_xgkickSubmits : 0.0, g_xgkickSubmits ? double(g_xgkickSubmitBytes) / g_xgkickSubmits : 0.0);
 +    if (!ran || n.vertices != count)
 +    {
-+        std::memcpy(vuData + 215u * 16u, keep, 32u);
++        std::memcpy(vuData + keepQw * 16u, keep, 32u);
 +        return false;
 +    }
 +    for (uint32_t r = 1; r < 32u; ++r)
@@ -138,7 +142,10 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    const auto nib = [](uint32_t m) { return ((m & 0xFu) ? 1u : 0u) | ((m & 0xF0u) ? 2u : 0u) | ((m & 0xF00u) ? 4u : 0u) | ((m & 0xF000u) ? 8u : 0u); };
 +    const uint32_t sticky = (_mm_movemask_ps(n.stickyZero) ? 1u : 0u) | (_mm_movemask_ps(n.stickySign) ? 2u : 0u) | n.stickyScalar | nib(n.lastMac);
 +    vu.m_state.status = ((n.statusIn & 0xFF0u) & ~0x30u) | nib(n.lastMac) | ((sticky & 0x3Fu) << 6);
-+    const uint64_t cycles = 66ull * n.vertices + (n.lastSkip ? 88u : 89u);
++    // Ciclos medidos contra o original no PC (formulas exatas em 3.000 chamadas cada).
++    const uint64_t cycles = which == 0 ? 66ull * n.vertices + (n.lastSkip ? 88u : 89u)
++                                       : 52ull + 30ull * n.paths[0] + 32ull * n.paths[1] + 34ull * n.paths[2] + 33ull * n.paths[3] +
++                                             (startPc != 0x20C0u ? 2u : 0u);
 +    const uint64_t end = vu.m_cycle + cycles;
 +    vu.m_cycle = end - 2u; // XGKICK no 0x508, dois pares antes do fim
 +    const auto k0 = std::chrono::steady_clock::now();
@@ -147,16 +154,18 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    kickNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - k0).count());
 +    vu.m_cycle = end;
 +    vu.m_state.cycles = end;
-+    vu.m_state.pc = s_native4dfeEndPc;
++    vu.m_state.pc = which == 0 ? s_native4dfeEndPc : (endPath ? 0x2378u : 0x2338u);
 +    vu.m_state.ebit = false;
 +    vu1NormShadow.valid = false;
 +    return true;
 +}
 +
-+void VU1InterpreterAccess::native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem)
++void VU1InterpreterAccess::native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem, int which)
 +{
 +    struct Stats { uint64_t runs = 0, ok = 0, bail = 0, memBad = 0, vfBad = 0, viBad = 0, accBad = 0, qpiBad = 0, clipBad = 0, macBad = 0, statusBad = 0, vertices = 0, exact = 0; int printed = 0; };
-+    static Stats st;
++    static Stats stAll[2];
++    Stats &st = stAll[which];
++    const char *tag = which == 0 ? "4dfe/2cfd:520" : "cd8f:20c0";
 +    Native4dfe n{};
 +    for (uint32_t r = 0; r < 32u; ++r)
 +        n.R[r] = _mm_loadu_ps(start.vf[r]);
@@ -168,7 +177,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    n.vuMutable = &vu;
 +    const VU1State fin = vu.m_state;
 +    vu.m_state.top = start.top;
-+    const bool ok = native4dfeRun(vu, n);
++    uint32_t endPath = 0u;
++    const bool ok = which == 0 ? native4dfeRun(vu, n) : nativeCd8fRun(vu, n, endPath);
 +    vu.m_state = fin;
 +    ++st.runs;
 +    if (!ok)
@@ -204,6 +214,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +        if (bad) { ++st.viBad; good = false; }
 +        { uint32_t x[4]; _mm_storeu_ps(reinterpret_cast<float *>(x), n.R[32]); if (std::memcmp(x, fin.acc, 16) != 0) { ++st.accBad; good = false; note("acc"); } }
 +        if (std::memcmp(&n.q, &fin.q, 4) || std::memcmp(&n.p, &fin.p, 4) || std::memcmp(&n.i, &fin.i, 4)) { ++st.qpiBad; good = false; note("q/p/i"); }
++        if (which == 1 && fin.pc != (endPath ? 0x2378u : 0x2338u)) { good = false; std::snprintf(t, sizeof t, "pc=%x/%x", endPath ? 0x2378u : 0x2338u, fin.pc); note(t); }
 +        if (n.clip != fin.clip) { ++st.clipBad; good = false; std::snprintf(t, sizeof t, "clip=%x/%x", n.clip, fin.clip); note(t); }
 +        if (n.lastMac != fin.mac) { ++st.macBad; good = false; std::snprintf(t, sizeof t, "mac=%x/%x", n.lastMac, fin.mac); note(t); }
 +        const auto nib = [](uint32_t m) { return ((m & 0xFu) ? 1u : 0u) | ((m & 0xF0u) ? 2u : 0u) | ((m & 0xF00u) ? 4u : 0u) | ((m & 0xF000u) ? 8u : 0u); };
@@ -218,12 +229,13 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +                std::fprintf(stderr, "[vu1-native-end] pc=%x ebit=%d halt=%d branch=%d dly=%u stopD=%d workingClip=%x clip=%x\n", fin.pc, fin.ebit, fin.haltAfterDelaySlot,
 +                             fin.branchPending, fin.branchDelay, fin.stoppedByD, vu.m_workingClip, fin.clip);
 +            }
-+            static uint64_t logged = 0;
++            static uint64_t loggedW[2] = {0, 0};
++            uint64_t &logged = loggedW[which];
 +            if (logged < 3000u && good)
 +            {
 +                ++logged;
-+                std::fprintf(stderr, "[vu1-native-cyc] %u %u %llu %u %u %u %u\n", n.vertices, n.adcSkips,
-+                             static_cast<unsigned long long>(vu.m_cycle - start.cycles), n.lastTaken, n.lastSkip, n.firstTaken, n.firstSkip);
++                std::fprintf(stderr, "[vu1-native-cyc] %d %u %u %llu %u %u %x %u %u %u %u\n", which, n.vertices, n.adcSkips,
++                             static_cast<unsigned long long>(vu.m_cycle - start.cycles), n.lastSkip, start.pc, fin.pc, n.paths[0], n.paths[1], n.paths[2], n.paths[3]);
 +            }
 +        }
 +        if (good)
@@ -231,12 +243,12 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +        else if (st.printed < 12)
 +        {
 +            ++st.printed;
-+            std::fprintf(stderr, "[vu1-native] 4dfe:520 diferente (chamada %llu, %u vertices):%s\n", static_cast<unsigned long long>(st.runs), n.vertices, diff.c_str());
++            std::fprintf(stderr, "[vu1-native] %s diferente (chamada %llu, %u vertices):%s\n", tag, static_cast<unsigned long long>(st.runs), n.vertices, diff.c_str());
 +        }
 +    }
 +    if ((st.runs & 1023u) == 0u)
-+        std::fprintf(stderr, "[vu1-native] 4dfe:520 check: chamadas %llu ok %llu abortou %llu | mem %llu vf %llu vi %llu acc %llu qpi %llu clip %llu mac %llu status %llu | vertices %llu exatas %llu\n",
-+                     (unsigned long long)st.runs, (unsigned long long)st.ok, (unsigned long long)st.bail, (unsigned long long)st.memBad, (unsigned long long)st.vfBad,
++        std::fprintf(stderr, "[vu1-native] %s check: chamadas %llu ok %llu abortou %llu | mem %llu vf %llu vi %llu acc %llu qpi %llu clip %llu mac %llu status %llu | vertices %llu exatas %llu\n",
++                     tag, (unsigned long long)st.runs, (unsigned long long)st.ok, (unsigned long long)st.bail, (unsigned long long)st.memBad, (unsigned long long)st.vfBad,
 +                     (unsigned long long)st.viBad, (unsigned long long)st.accBad, (unsigned long long)st.qpiBad, (unsigned long long)st.clipBad,
 +                     (unsigned long long)st.macBad, (unsigned long long)st.statusBad, (unsigned long long)st.vertices, (unsigned long long)st.exact);
 +}
@@ -244,7 +256,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
  bool VU1InterpreterAccess::runLoop(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
                                     GS &gs, PS2Memory *memory, uint32_t maxCycles, bool allowCompiled)
  {
-@@ -1419,6 +1634,46 @@
+@@ -1419,6 +1646,60 @@
      const uint64_t budgetEnd = vu.m_cycle + maxCycles;
      bool programEnded = false;
      const Vu1RunArgs compiledArgs{vuData, dataSize, &gs, memory, codeSize, budgetEnd};
@@ -259,13 +271,17 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    // O 2CFD tem exatamente o mesmo codigo de 0x0B8 a 0x528 (comparado na desmontagem), entao a mesma rotina vale.
 +    static const CompiledProgram native2cfdImage = findCompiledVu1ProgramByHash(0x2CFD7F04D22A4C7Full);
 +    const bool nativeImage = compiled && (compiled == native4dfeImage || compiled == native2cfdImage);
-+    if (nativeMode == 2 && nativeImage && vu.m_unit == VU1Interpreter::Unit::VU1 && vu.m_state.pc == 0x520u &&
++    static const CompiledProgram nativeCd8fImageR = findCompiledVu1ProgramByHash(0xCD8F1FC2068BD71Dull);
++    const bool cd8fEntry = compiled && compiled == nativeCd8fImageR &&
++                           (vu.m_state.pc == 0x20C0u || vu.m_state.pc == 0x2338u || vu.m_state.pc == 0x2378u);
++    const int nativeReplaceWhich = cd8fEntry ? 1 : 0;
++    if (nativeMode == 2 && (cd8fEntry || (nativeImage && vu.m_state.pc == 0x520u)) && vu.m_unit == VU1Interpreter::Unit::VU1 &&
 +        !vu.m_state.branchPending && !vu.m_state.ebit && dataSize == 0x4000u && !vu.m_xgkick.active && vu.m_storeValid == 0u &&
 +        vu.m_vfWriteValid == 0u && vu.m_viWriteValid == 0u && vu.m_accWriteValid == 0u && vu.m_flagValid == 0u && !vu.m_fdiv.valid)
 +    {
 +        static uint64_t repCalls = 0, repOk = 0, repNs = 0;
 +        const auto t0 = std::chrono::steady_clock::now();
-+        const bool replaced = native4dfeReplace(vu, vuData, budgetEnd);
++        const bool replaced = native4dfeReplace(vu, vuData, budgetEnd, nativeReplaceWhich);
 +        repNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
 +        ++repCalls;
 +        repOk += replaced ? 1u : 0u;
@@ -281,7 +297,17 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +    }
 +    std::unique_ptr<VU1State> nativeStart;
 +    std::vector<uint8_t> nativeMem;
-+    if (nativeMode == 1 && nativeImage && vu.m_unit == VU1Interpreter::Unit::VU1 && vu.m_state.pc == 0x520u &&
++    static const CompiledProgram nativeCd8fImage = findCompiledVu1ProgramByHash(0xCD8F1FC2068BD71Dull);
++    int nativeWhich = 0;
++    if (nativeMode == 1 && compiled && compiled == nativeCd8fImage && vu.m_unit == VU1Interpreter::Unit::VU1 &&
++        (vu.m_state.pc == 0x20C0u || vu.m_state.pc == 0x2338u || vu.m_state.pc == 0x2378u) && !vu.m_state.branchPending && !vu.m_state.ebit && dataSize == 0x4000u)
++    {
++        nativeWhich = 1;
++        nativeStart = std::make_unique<VU1State>(vu.m_state);
++        nativeStart->cycles = vu.m_cycle;
++        nativeMem.assign(vuData, vuData + dataSize);
++    }
++    else if (nativeMode == 1 && nativeImage && vu.m_unit == VU1Interpreter::Unit::VU1 && vu.m_state.pc == 0x520u &&
 +        !vu.m_state.branchPending && !vu.m_state.ebit && dataSize == 0x4000u)
 +    {
 +        nativeStart = std::make_unique<VU1State>(vu.m_state);
@@ -291,18 +317,18 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      bool interpretNextPair = false;
      while (vu.m_cycle < budgetEnd && !vu.m_stopRequested)
      {
-@@ -1475,6 +1730,8 @@
+@@ -1475,6 +1756,8 @@
      }
      if (vu.m_unit == VU1Interpreter::Unit::VU1)
          t_vu1BudgetHit = !programEnded && !vu.m_stopRequested && vu.m_cycle >= budgetEnd;
 +    if (nativeStart && programEnded)
-+        native4dfeCheck(vu, *nativeStart, nativeMem, vuData);
++        native4dfeCheck(vu, *nativeStart, nativeMem, vuData, nativeWhich);
      vu.m_state.cycles = vu.m_cycle;
      if (changeRounding)
          _mm_setcsr((_mm_getcsr() & ~0x6000u) | (previousCsr & 0x6000u));
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 14:02:33.630568926 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 23:20:21.130993003 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 23:46:23.170041188 +0000
 @@ -950,6 +950,7 @@
      }
  }
@@ -332,16 +358,16 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
      }
 +
 +#include "vu1_native_4dfe.inl"
-+    static bool native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd);
++    static bool native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd, int which);
 +    static inline uint32_t s_native4dfeEndPc = 0x520u;
-+    static void native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem);
++    static void native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem, int which);
  };
  
  void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);
 diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
 --- r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 22:58:14.984751346 +0000
-@@ -0,0 +1,431 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 23:44:28.402836135 +0000
+@@ -0,0 +1,563 @@
 +    // ---------------------------------------------------------------------------------------------------------------
 +    // R2 (VU1 nativo): programa 4DFEF01657B65F6A, entrada 0x520 (malha com skinning de 3 ossos, saida ST/RGBA/XYZ).
 +    // Transcricao instrucao a instrucao do microprograma (0x0B8..0x518), na ordem do programa, sem simular o tempo do
@@ -371,6 +397,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +        uint32_t vertices;
 +        uint32_t adcSkips;
 +        uint32_t lastTaken, lastSkip, firstTaken, firstSkip;
++        uint32_t paths[4]; // cd8f: 0 = vi11 (marcado), 1 = recortado, 2 = de costas, 3 = desenhado
 +    };
 +
 +    static VU1_FORCE_INLINE __m128 nN(const Native4dfe &n, uint32_t r)
@@ -771,5 +798,136 @@ diff -ruN -x 'build-*' -x .git -x generated -x game_data -x cmake -x godhand.ini
 +                return false;
 +        }
 +        // 0x508 XGKICK vi5 (feito pelo chamador), 0x510 E, 0x518 NOP
++        return true;
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // R2: programa CD8F1FC2068BD71D, entradas 0x20C0, 0x2338 e 0x2378 (malha sem skinning; 0x2338/0x2378 sao
++    // "B 0x20C0"). Mesmo metodo do 4DFE. Pontos de tempo resolvidos estaticamente (a confirmar na checagem):
++    // FMAND (0x22F8) le a MAC do OPMSUB (5 pares antes), FCAND (0x2270) le o CLIP de 0x2250 (4 pares antes), os MULq
++    // de 0x21E8/0x22E8 leem o DIV 7 pares antes. n.endPath: 0 = termina em 0x2338, 1 = termina em 0x2378.
++    // ---------------------------------------------------------------------------------------------------------------
++    static bool nativeCd8fRun(const VU1Interpreter &vu, Native4dfe &n, uint32_t &endPath)
++    {
++        constexpr uint32_t XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
++        __m128 &A = n.R[32];
++        int32_t *vi = n.vi;
++        for (uint32_t r = 0; r < 33u; ++r)
++            n.Nn[r] = vnorm(n.R[r]);
++        static const bool fastEnv = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_FAST"); return !v || *v != '0'; }();
++        n.fast = fastEnv;
++        n.stickyZero = _mm_setzero_ps();
++        n.stickySign = _mm_setzero_ps();
++        n.stickyScalar = 0u;
++        n.exactOps = 0u;
++        n.bail = false;
++        n.vertices = 0u;
++        n.adcSkips = 0u;
++        n.paths[0] = n.paths[1] = n.paths[2] = n.paths[3] = 0u;
++        const __m128 iv = _mm_set1_ps(vnormScalar(n.i));
++        vi[2] = nILW(n, 0, 24, 1);                  // 0x20C0
++        vi[4] = static_cast<int32_t>(vu.m_state.top & 0x3FFu); // 0x20C8 XTOP
++        nLQ(n, 30, vi[4], 0, XYZW);                 // 0x20D0
++        vi[5] = i16(vi[4] + 208);                   // 0x20D8
++        nSQ(n, 30, vi[5], 0, XYZW);                 // 0x20E0
++        nLQ(n, 30, vi[4], 1, XYZW);                 // 0x20E8
++        nSQ(n, 30, 0, 30, XYZW);                    // 0x20F0
++        vi[3] = i16(vi[5] + 1);                     // 0x20F8
++        vi[7] = static_cast<int16_t>(ldw(n.mem, qaddr(vi[4], 0)) & 0xFFFFu); // 0x2100
++        vi[7] = i16(vi[8] & vi[7]);                 // 0x2108
++        vi[4] = i16(vi[4] + 2);                     // 0x2110
++        nLQ(n, 5, vi[4], 0, XYZW);                  // 0x2118
++        nW(n, 6, _mm_set1_ps(1.0f), Z);             // 0x2120 MR32.z vf6,vf0
++        nW(n, 5, itof<0u>(n.R[5]), XYZ);            // 0x2138
++        nW(n, 5, nF<FK::Mul>(n, XYZ, nN(n, 5), nN(n, 23), _mm_setzero_ps()), XYZ); // 0x2158
++        nLQ(n, 7, vi[4], 1, XYZW);                  // 0x2160
++        nLQ(n, 27, 0, 8, XYZW);                     // 0x2168
++        nLQ(n, 28, 0, 9, XYZW);                     // 0x2170
++        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps());   // 0x2178
++        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A);                // 0x2180
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A); vi[13] = -2;   // 0x2188
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A); nLQ(n, 6, vi[4], 2, XY); nW(n, 24, u, XYZW); } // 0x2190
++        A = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps());   // 0x2198
++        A = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A);               // 0x21A0
++        A = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A);               // 0x21A8
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A); nDIV(n, 1.0f, lane(n.R[24], 3), vu); nW(n, 13, u, XYZW); } // 0x21B0
++        nW(n, 7, itof<0u>(n.R[7]), XYZW);           // 0x21B8
++        nW(n, 6, itof<12u>(n.R[6]), XY);            // 0x21C0
++        nW(n, 7, nF<FK::Mul>(n, XYZW, nN(n, 7), nN(n, 21), _mm_setzero_ps()), XYZW); // 0x21D8
++        nW(n, 14, nF<FK::Add>(n, XYZW, nN(n, 6), nN(n, 26), _mm_setzero_ps()), XYZW); // 0x21E0
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 24), nQ(n), _mm_setzero_ps()); nLQ(n, 5, vi[4], 3, XYZW); nW(n, 8, u, XYZW); } // 0x21E8
++        A = blendDest(A, nF<FK::Mul>(n, W, nN(n, 27), nN(n, 0), _mm_setzero_ps()), W); // 0x2200 MULA.w
++        if (n.bail)
++            return false;
++        for (;;)
++        {
++            ++n.vertices;
++            { const __m128 u = itof<0u>(n.R[5]); nLQ(n, 5, vi[4], 6, XYZW); nW(n, 25, u, XYZ); }                                  // 0x2208
++            { const __m128 u = nF<FK::Madd>(n, W, nN(n, 28), nN(n, 24), A); nLQ(n, 18, 0, 20, XYZ); nW(n, 8, u, W); }            // 0x2210
++            { const __m128 u = _mm_min_ps(nN(n, 7), iv); nLQ(n, 19, 0, 21, XYZ); nW(n, 7, u, XYZW); }                            // 0x2218
++            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 14), nQ(n), _mm_setzero_ps()); vi[14] = nILW(n, vi[4], 0, 3); nW(n, 14, u, XYZ); } // 0x2220
++            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 8), nN(n, 18), _mm_setzero_ps()); nSQ(n, 8, 0, 20, XYZ); nW(n, 22, u, XYZ); } // 0x2228
++            { const __m128 u = ftoi<0u>(nN(n, 7)); nSQ(n, 18, 0, 21, XYZW); nW(n, 7, u, XYZW); }                                 // 0x2230
++            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 25), nN(n, 23), _mm_setzero_ps()); nSQ(n, 14, vi[3], 0, XYZW); nW(n, 25, u, XYZ); } // 0x2238
++            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 19), nN(n, 18), _mm_setzero_ps()); vi[2] = i16(vi[14] & vi[8]); nW(n, 20, u, XYZ); } // 0x2240
++            { const __m128 u = _mm_min_ps(nN(n, 8), iv); vi[15] = 32; nW(n, 8, u, W); }                                           // 0x2248
++            nCLIP(n, n.R[13], n.R[13]); nSQ(n, 7, vi[3], 1, XYZW);                                                               // 0x2250
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 25, 0), _mm_setzero_ps()); nLQ(n, 6, vi[4], 5, XY); A = u; }  // 0x2258
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 25, 1), A); vi[11] = i16(vi[14] & vi[6]); A = u; }          // 0x2260
++            { const __m128 u = _mm_max_ps(nN(n, 8), nB(n, 0, 0)); vi[7] = i16(vi[7] - 1); nW(n, 8, u, W); }                       // 0x2268
++            A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 25, 2), A); vi[1] = (n.clip & 0x3FFFFu) != 0u ? 1 : 0;                     // 0x2270
++            nW(n, 24, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A), XYZW); vi[13] = vi[1];                                     // 0x2278
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 25, 0), _mm_setzero_ps()); nLQ(n, 7, vi[4], 4, XYZW); A = u; } // 0x2280
++            { const __m128 u = ftoi<4u>(nN(n, 8)); vi[4] = i16(vi[4] + 3); nW(n, 8, u, XYZW); }                                   // 0x2288
++            A = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 25, 1), A); vi[3] = i16(vi[3] + 3);                                       // 0x2290
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 25, 2), A); nDIV(n, 1.0f, lane(n.R[24], 3), vu); A = u; }   // 0x2298
++            const bool facing = vi[2] != 0;                                                                                     // 0x22A0 MADDw | IBNE vi2
++            nW(n, 13, nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A), XYZW);
++            nW(n, 7, itof<0u>(n.R[7]), XYZW); nSQ(n, 8, vi[3], -1, XYZW);                                                        // 0x22A8 (atraso)
++            uint32_t crossMac = 0u;
++            if (!facing)
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 20), nN(n, 22), _mm_setzero_ps()), XYZ);                           // 0x22B0 | MTIR
++                vi[9] = static_cast<int16_t>(static_cast<uint32_t>(_mm_extract_ps(n.R[8], 3)) & 0xFFFFu);
++                nF<FK::Opmsub>(n, XYZ, nN(n, 22), nN(n, 20), A, &crossMac);                                                      // 0x22B8
++                nW(n, 6, itof<12u>(n.R[6]), XY); vi[9] = i16(vi[9] + vi[6]);                                                     // 0x22C0 (atraso)
++            }
++            else
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 22), nN(n, 20), _mm_setzero_ps()), XYZ);                           // 0x22C8 | MTIR
++                vi[9] = static_cast<int16_t>(static_cast<uint32_t>(_mm_extract_ps(n.R[8], 3)) & 0xFFFFu);
++                nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 22), A, &crossMac); vi[9] = i16(vi[9] + vi[6]);                          // 0x22D0
++                nW(n, 6, itof<12u>(n.R[6]), XY);                                                                                 // 0x22D8
++            }
++            nW(n, 7, nF<FK::Mul>(n, XYZW, nN(n, 7), nN(n, 21), _mm_setzero_ps()), XYZW);                                         // 0x22E0 | IBNE vi11
++            const bool flagged = vi[11] != 0;
++            nW(n, 8, nF<FK::Mul>(n, XYZW, nN(n, 24), nQ(n), _mm_setzero_ps()), XYZW);                                            // 0x22E8 (atraso)
++            bool adc = flagged;
++            uint32_t path = 0u;
++            if (!flagged)
++            {
++                const bool clipped = vi[13] > 0;                                                                                // 0x22F0 IBGTZ vi13
++                vi[15] = i16(vi[15] & static_cast<int32_t>(crossMac));                                                           // 0x22F8 FMAND (atraso)
++                adc = clipped || vi[15] != 0;                                                                                    // 0x2300 IBNE vi15
++                path = clipped ? 1u : (vi[15] != 0 ? 2u : 3u);
++            }
++            ++n.paths[path];
++            if (adc)
++                storeDest(reinterpret_cast<float *>(n.mem + qaddr(vi[3], -1)),                                                  // 0x2348 ISW.w vi9
++                          _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(static_cast<uint16_t>(vi[9] & 0xFFFF)))), W);
++            else
++                ++n.adcSkips;
++            nW(n, 14, nF<FK::Add>(n, XYZW, nN(n, 6), nN(n, 26), _mm_setzero_ps()), XYZW);                                        // 0x2310/0x2350 | IBNE vi7
++            const bool again = vi[7] != 0;
++            A = blendDest(A, nF<FK::Mul>(n, W, nN(n, 27), nN(n, 0), _mm_setzero_ps(), &n.lastMac), W);                           // 0x2318/0x2358 (atraso)
++            n.lastSkip = adc ? 1u : 0u;
++            if (n.bail)
++                return false;
++            if (!again)
++                break;
++            if (n.vertices > 4096u)
++                return false;
++        }
++        endPath = n.lastSkip; // 1: saiu por 0x2348..0x2370 (fim em 0x2378); 0: fim em 0x2338
 +        return true;
 +    }
