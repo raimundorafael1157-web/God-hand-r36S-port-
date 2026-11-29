@@ -314,3 +314,23 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   - N: só break, 80 s;
   - S: base 58e8b41b, 80 s.
   São 14 arquivos na pasta ENVIAR.
+
+## Build 32a6cab7: pulo de quadros opcional (PS2X_GS_FIELDSKIP=N), arriscado, autorizado pelo usuário
+- **Achado (medido, PC):** o jogo desenha um quadro a cada 2 fields. Num intervalo chegam ~14 mil primitivas e no
+  seguinte nenhuma; ou seja, ele roda a 30 quadros de jogo por segundo. Logo, 1,674 fields/s ≈ 0,84 quadro de jogo/s.
+- **Como funciona:** com `PS2X_GS_FIELDSKIP=N`, o frontend avisa o fim de cada field ao GS da GPU (`VSync`). O GS
+  conta os quadros (intervalos com primitivas) e desenha 1 a cada N.
+  - Nos outros quadros, as primitivas e as limpezas de tela são descartadas.
+  - Transferências, CLUT e registradores continuam.
+- **Validação da lógica (medido, PC):** `PS2X_RAMDUMP=30,90` (RAM do EE 30 e 90 fields depois da carga do state).
+  Com `FIELDSKIP=2`, sai **igual byte a byte** à rodada sem pulo. A lógica do jogo não muda.
+- **Imagem (medido, PC):** cada quadro mostrado é idêntico (máx. 1) a um quadro da rodada normal. São os mesmos
+  quadros, só que metade deles (o field 4946 com pulo = o 4945 sem pulo). Não há quadro corrompido.
+- **Pacote GodHand-R2-raster-32a6cab7.zip:**
+  - R: SSBO + break;
+  - K: R + FIELDSKIP=2;
+  - S: base 58e8b41b.
+  Todas com 80 s e dump dos fields 4945 e 4946. São 15 arquivos.
+- **Versão segura:** a27e2f56. Ela está em `patches/R2-arvore-segura-a27e2f56.patch` e
+  `scripts/r2/run_r2-segura-a27e2f56.sh`, e o zip em `builds/seguras/` (local).
+  - O pulo só liga com a variável, então esta build também é segura sem ela.

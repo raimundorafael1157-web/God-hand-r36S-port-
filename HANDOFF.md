@@ -12,7 +12,8 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
   GPU, mais o GS de compute como reserva para o que o raster não cobre.
 - **Melhor resultado medido com imagem certa: 1,674 fields/s** (build 58e8b41b, a base atual). O tempo real é
   59,94 fields/s. Nenhuma melhoria conhecida chega lá sozinha.
-- **Pendente:** o teste da build **a27e2f56** (R: SSBO + break, N: break, S: base). São 14 arquivos. Veja o fim de `docs/r2/gs-tradicional-plano.md`.
+- **Pendente:** o teste da build **32a6cab7** (R: SSBO + break, K: R + pulo de quadros, S: base). São 15 arquivos. Veja o fim de `docs/r2/gs-tradicional-plano.md`.
+- **Versão segura guardada:** a27e2f56 (`patches/R2-arvore-segura-a27e2f56.patch`). O jogo desenha 1 quadro a cada 2 fields: 1,674 fields/s ≈ 0,84 quadro de jogo/s.
 
 ## 2. Resultados no aparelho (medido, quadro 4945 comparado com o PC)
 | build | modo | fields/s | ms/field | imagem |
@@ -85,6 +86,8 @@ Fases 0 e 1 estão em `docs/ia/`.
 | `PS2X_GS_RASTER_FLUSHMODE=eager\|lazy\|draw` | antigo / adiado (ordem errada) / 58e8b41b; sem valor = "break" (fecha o run sem desenhar) |
 | `PS2X_GS_RASTER_TEXSSBO=1` | texturas num SSBO lidas no fragment shader, com REGION_CLAMP/REPEAT (`PS2X_GS_RASTER_TEXPOOL_MB`, padrão 24) |
 | `PS2X_GS_RASTER_WHY=1` | histograma dos estados que ainda vão para o compute |
+| `PS2X_GS_FIELDSKIP=N` | desenha 1 quadro de jogo a cada N (arriscado; lógica validada igual no PC) |
+| `PS2X_RAMDUMP=k1,k2` | grava a RAM do EE k fields depois da carga do state (validação da lógica byte a byte) |
 | `PS2X_GS_RASTER_DRAWBARRIER=1` | volta a barreira geral no início de cada `rasterDraw` |
 | `PS2X_GS_RASTER_SPLITORDER=1` | ordem exata dos runs de duas passadas (caro) |
 | `PS2X_GS_RASTER_CLUTKEY=old` | chave antiga da CLUT (contador) |
