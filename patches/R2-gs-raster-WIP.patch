@@ -1,6 +1,6 @@
 --- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 00:03:30.265508979 +0000
-@@ -0,0 +1,65 @@
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 00:44:07.931205319 +0000
+@@ -0,0 +1,67 @@
 +#pragma once
 +
 +#include "runtime/gs/gs_backend.h"
@@ -10,6 +10,7 @@
 +#include <chrono>
 +#include <cstdint>
 +#include <memory>
++#include <unordered_map>
 +#include <vector>
 +
 +// R2 (GS tradicional, PS2X_GS_RENDERER=raster): backend de GS que vai desenhar pelo rasterizador de hardware do
@@ -64,16 +65,46 @@
 +        uint64_t submitNs = 0, flushNs = 0, syncNs = 0, presentNs = 0, transferNs = 0;
 +        uint64_t presents = 0;
 +    } m_counts;
++    std::unordered_map<uint64_t, uint64_t> m_stateHist; // chave de estado das primitivas com textura -> quantidade
 +    std::chrono::steady_clock::time_point m_lastReport = std::chrono::steady_clock::now();
 +};
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-28 14:02:33.618893990 +0000
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 00:54:19.788833179 +0000
+@@ -57,6 +57,8 @@
+     void SetTexturePageCacheEnabled(bool enabled);
+     void SetFastTriangleSetupEnabled(bool enabled);
+     void SetHardwareRasterAllowed(bool allowed);
++    // R2: liga o GS tradicional (PS2X_GS_RENDERER=raster); antes do Initialize.
++    void SetRasterMode(bool enabled);
+ 
+     // Local->host transfer read without waiting for the GPU: the copy is queued after the draws before it and done
+     // receives the bytes (as ConsumeLocalToHostBytes would give them) on this thread, from a later call of this or of
+@@ -67,5 +69,16 @@
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> m_impl;
++    // R1: when no GPU context can be made at all, the CPU rasterizer takes over (created on the first failure).
++    mutable std::unique_ptr<GSRasterBackend> m_fallback;
++    GSRasterBackend *fallback() const;
++    // R1 (diagnosis, PS2X_GS_SHADOW=1): a CPU rasterizer fed the same commands after a state load; the two local
++    // memories are compared at every draw-state change and the first divergences are logged with their state.
++    struct Shadow;
++    std::unique_ptr<Shadow> m_shadow;
++    void shadowStart();
++    void shadowSelfTest();
++    void shadowCheck(const char *reason);
++    bool shadowActive() const;
+     Stats m_stats;
+ };
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 00:03:30.267589268 +0000
-@@ -0,0 +1,131 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 00:54:19.789209687 +0000
+@@ -0,0 +1,168 @@
 +#include "runtime/gs/gs_raster_backend.h"
 +
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <algorithm>
 +
 +namespace
 +{
@@ -87,7 +118,11 @@
 +    };
 +}
 +
-+GSRasterGlesBackend::GSRasterGlesBackend() : m_compute(std::make_unique<GSGpuBackend>()) {}
++GSRasterGlesBackend::GSRasterGlesBackend() : m_compute(std::make_unique<GSGpuBackend>())
++{
++    const char *off = std::getenv("PS2X_GS_RASTER_DRAW");
++    m_compute->SetRasterMode(!(off && *off == '0')); // PS2X_GS_RASTER_DRAW=0: so classifica, desenha tudo no compute
++}
 +GSRasterGlesBackend::~GSRasterGlesBackend() = default;
 +
 +bool GSRasterGlesBackend::Requested()
@@ -153,11 +188,21 @@
 +    std::fprintf(stderr, " | ms por apresentacao: submit %.2f flush %.2f sync %.2f present %.2f transfer %.2f\n",
 +                 m_counts.submitNs / 1e6 / fields, m_counts.flushNs / 1e6 / fields, m_counts.syncNs / 1e6 / fields,
 +                 m_counts.presentNs / 1e6 / fields, m_counts.transferNs / 1e6 / fields);
++    std::vector<std::pair<uint64_t, uint64_t>> top(m_stateHist.begin(), m_stateHist.end());
++    std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
++    for (size_t i = 0; i < top.size() && i < 12u; ++i)
++    {
++        const uint64_t k = top[i].first;
++        std::fprintf(stderr, "[gs-raster-estado] %llu: tpsm %llx fpsm %llx abe %llu zte %llu ztst %llu zmsk %llu tfx %llu tcc %llu test %llx fge %llu linear %llu alpha %02llx zpsm %llx fbmsk %llu clamp %llx\n",
++                     (unsigned long long)top[i].second, k & 0x3F, (k >> 6) & 0x3F, (k >> 12) & 1, (k >> 13) & 1, (k >> 14) & 3, (k >> 16) & 1,
++                     (k >> 17) & 3, (k >> 19) & 1, (k >> 20) & 0x3FFF, (k >> 34) & 1, (k >> 35) & 1, (k >> 36) & 0xFF, (k >> 44) & 0xF,
++                     (k >> 48) & 1, (k >> 49) & 0xF);
++    }
 +}
 +
 +void GSRasterGlesBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 +{
-+    std::fprintf(stderr, "[gs-raster] PS2X_GS_RENDERER=raster: GS tradicional (etapa 1: classificacao; desenho pelo compute)\n");
++    std::fprintf(stderr, "[gs-raster] PS2X_GS_RENDERER=raster: GS tradicional (vertex/fragment) com o compute para o resto\n");
 +    m_compute->Initialize(vram, vramSize);
 +}
 +void GSRasterGlesBackend::Reset() { m_compute->Reset(); }
@@ -171,6 +216,28 @@
 +        ++m_counts.ready[type];
 +    else
 +        ++m_counts.reasons[reason];
++    if (batch.state.prim.tme)
++    {
++        const GSDrawState &st = batch.state;
++        const uint64_t test = st.context.test;
++        const uint64_t alpha = st.context.alpha;
++        uint64_t key = 0;
++        key |= static_cast<uint64_t>(st.context.tex0.psm & 0x3Fu);
++        key |= static_cast<uint64_t>(st.context.frame.psm & 0x3Fu) << 6;
++        key |= static_cast<uint64_t>(st.prim.abe ? 1u : 0u) << 12;
++        key |= static_cast<uint64_t>((test >> 16) & 7u) << 13;      // ZTE, ZTST
++        key |= static_cast<uint64_t>(st.context.zbuf.zmask ? 1u : 0u) << 16;
++        key |= static_cast<uint64_t>(st.context.tex0.tfx & 3u) << 17;
++        key |= static_cast<uint64_t>(st.context.tex0.tcc & 1u) << 19;
++        key |= static_cast<uint64_t>(test & 0x3FFFu) << 20;          // ATE/ATST/AREF/AFAIL
++        key |= static_cast<uint64_t>(st.prim.fge ? 1u : 0u) << 34;
++        key |= static_cast<uint64_t>(st.linearFilter ? 1u : 0u) << 35;
++        key |= static_cast<uint64_t>(st.prim.abe ? (alpha & 0xFFu) : 0u) << 36; // A/B/C/D do ALPHA
++        key |= static_cast<uint64_t>(st.context.zbuf.psm & 0xFu) << 44;
++        key |= static_cast<uint64_t>(st.context.frame.fbmsk != 0u ? 1u : 0u) << 48;
++        key |= static_cast<uint64_t>((st.context.clamp & 0xFu)) << 49;
++        ++m_stateHist[key];
++    }
 +    m_compute->Submit(batch);
 +}
 +void GSRasterGlesBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) { m_compute->LoadClut(tex0, texclut); }
@@ -249,6 +316,3140 @@
                      {
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:13:38.199902614 +0000
+@@ -0,0 +1,967 @@
++    // ===============================================================================================================
++    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
++    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
++    // continua no rasterizador de compute desta classe. Incluido dentro de GSGpuBackend::Impl.
++    //
++    // Protocolo com o compute (a VRAM do compute, vramBuffer, e a fonte da verdade):
++    //   - entrar no modo raster: flushFor() do compute (VRAM canonica, CLUT e uploads aplicados), carregar o alvo de
++    //     cor (FRAME, PSMCT32) e o de profundidade (ZBUF) da VRAM para texturas da GPU;
++    //   - primitivas cobertas viram vertices num vetor; mudancas de estado abrem um novo "run"; Flush() so desenha;
++    //   - qualquer operacao do compute que leia ou escreva a VRAM chama rasterLeave(): desenha o pendente, escreve de
++    //     volta na VRAM o retangulo sujo (cor e Z) e, se a operacao pode escrever a VRAM, descarta os alvos.
++    // ===============================================================================================================
++    bool rasterRequested = false;
++    bool rasterReady = false;
++    bool rasterFailed = false;
++    bool rasterMode = false;   // primitivas indo para o raster (alvos residentes)
++    bool rtResident = false;
++    bool rtDirty = false;
++    bool rtHasDepth = false;
++    bool rasterClutPending = false;
++    uint32_t rtFbp = 0u, rtFbw = 0u, rtW = 0u, rtH = 0u, rtZbp = 0u, rtZpsm = 0u;
++    int rtDirtyX0 = 0, rtDirtyY0 = 0, rtDirtyX1 = -1, rtDirtyY1 = -1;
++    GLuint rtColor = 0u, rtDepth = 0u, rtZStage = 0u, rtFbo = 0u, rtVao = 0u, rtVbo = 0u;
++    std::bitset<kPages> rtPages;
++    Program rLoadColor, rStoreColor, rLoadZ, rStoreZ, rDecode;
++    GLuint rDrawProgram = 0u, rZWriteProgram = 0u;
++    GLint rDrawLoc[12]{};
++    GLint rZWriteLoc[2]{};
++    uint64_t clutOpsTotal = 0u;
++    std::array<uint32_t, kPages> pageGen{};
++    struct RasterTex
++    {
++        GLuint tex = 0u;
++        uint32_t w = 0u, h = 0u;
++        uint64_t genSum = 0u;
++        uint64_t clutTag = 0u;
++        uint64_t lastUse = 0u;
++        std::bitset<kPages> pages;
++    };
++    std::unordered_map<uint64_t, RasterTex> rasterTextures;
++    uint64_t rasterUse = 0u;
++    struct RasterRun
++    {
++        uint32_t first = 0u, count = 0u;
++        GLuint tex = 0u;
++        uint32_t texW = 1u, texH = 1u;
++        int32_t mode[4]{};  // tme, tfx, tcc, fst
++        int32_t test[4]{};  // ate, atst, aref, afail
++        float fog[4]{};     // rgb, fge
++        int32_t blend = 0;  // 0 sem, 1 padrao (Cs-Cd)*As/128+Cd
++        int32_t iip = 1;
++        uint32_t zfunc = 0u; // 0 sem teste
++        bool zwrite = false;
++        bool linear = false;
++        uint32_t wrapS = 0u, wrapT = 0u;
++        int32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
++    };
++    std::vector<float> rasterVerts;
++    std::vector<RasterRun> rasterRuns;
++    struct RasterStats
++    {
++        uint64_t prims = 0, fallbackPrims = 0, runs = 0, draws = 0, loads = 0, stores = 0, leaves = 0, decodes = 0;
++        uint64_t convertNs = 0, drawNs = 0, loadNs = 0, storeNs = 0, decodeNs = 0;
++        uint64_t reasons[16]{};
++        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
++    } rstat;
++
++    static constexpr GLenum kColorAttachment0 = 0x8CE0, kDepthAttachment = 0x8D00, kFramebufferComplete = 0x8CD5;
++    static constexpr GLenum kDepth32F = 0x8CAC, kBlend = 0x0BE2, kDepthTest = 0x0B71, kScissorTest = 0x0C11, kDither = 0x0BD0;
++    static constexpr GLenum kCullFace = 0x0B44, kArrayBuffer = 0x8892, kFloat = 0x1406, kTexture0 = 0x84C0;
++    static constexpr GLenum kNearest = 0x2600, kLinear = 0x2601, kRepeat = 0x2901, kClampToEdge = 0x812F;
++    static constexpr GLenum kTextureCompareMode = 0x884C, kReadOnly = 0x88B8;
++    static constexpr GLenum kSrcAlpha = 0x0302, kOneMinusSrcAlpha = 0x0303, kConstantAlpha = 0x8003, kFuncAdd = 0x8006;
++    static constexpr GLbitfield kAllBarriers = 0xFFFFFFFFu;
++
++    static uint64_t rnow() { return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); }
++
++    bool rasterInit(const std::string &prefix)
++    {
++        if (!rasterRequested || rasterReady || rasterFailed)
++            return rasterReady;
++        rasterFailed = true;
++        if (!gl().rasterGraphics || !gl().BindImageTexture)
++        {
++            std::fprintf(stderr, "[gs-raster] funcoes de GL do pipeline grafico ausentes: raster desligado\n");
++            return false;
++        }
++        // Compute: carga/descarga dos alvos e decodificacao de texturas (reaproveitam readPixel/writePixelRaw/CLUT).
++        const char *loadColor = R"GLSL(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(rgba8, binding = 0) uniform writeonly highp image2D uImg;
++uniform uvec4 uArgs; // fbp, fbw, w, h
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    if (p.x >= uArgs.z || p.y >= uArgs.w) return;
++    uint c = readPixel(0u, uArgs.x, uArgs.y, p.x, p.y);
++    imageStore(uImg, ivec2(p), unpackUnorm4x8(c));
++}
++)GLSL";
++        const char *storeColor = R"GLSL(
++layout(local_size_x = 8, local_size_y = 8) in;
++uniform highp sampler2D uSrc;
++uniform uvec4 uArgs; // fbp, fbw, x0, y0
++uniform uvec4 uSize; // w, h
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    if (p.x >= uSize.x || p.y >= uSize.y) return;
++    uvec2 q = p + uArgs.zw;
++    vec4 c = texelFetch(uSrc, ivec2(q), 0);
++    uint v = packUnorm4x8(c);
++    if (uSize.z == 0xC0FFEEu) v = 0x12345678u;
++    writePixelRaw(0u, uArgs.x, uArgs.y, q.x, q.y, v);
++}
++)GLSL";
++        const char *loadZ = R"GLSL(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(r32ui, binding = 0) uniform writeonly highp uimage2D uImg;
++uniform uvec4 uArgs; // zbp, fbw, w, h
++uniform uvec4 uPsm;  // zpsm
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    if (p.x >= uArgs.z || p.y >= uArgs.w) return;
++    uint z = readPixel(uPsm.x, uArgs.x, uArgs.y, p.x, p.y);
++    imageStore(uImg, ivec2(p), uvec4(z, 0u, 0u, 0u));
++}
++)GLSL";
++        const char *storeZ = R"GLSL(
++layout(local_size_x = 8, local_size_y = 8) in;
++uniform highp sampler2D uSrc;
++uniform uvec4 uArgs; // zbp, fbw, x0, y0
++uniform uvec4 uSize; // w, h, zpsm, maxz
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    if (p.x >= uSize.x || p.y >= uSize.y) return;
++    uvec2 q = p + uArgs.zw;
++    float d = texelFetch(uSrc, ivec2(q), 0).r;
++    uint z = uint(min(floor(d * 16777216.0 + 0.5), float(uSize.w)));
++    writePixelRaw(uSize.z, uArgs.x, uArgs.y, q.x, q.y, z);
++}
++)GLSL";
++        const char *decode = R"GLSL(
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(rgba8, binding = 0) uniform writeonly highp image2D uImg;
++uniform uvec4 uTex;  // tbp, tbw, psm, w | (h << 16)
++uniform uvec4 uClut; // cpsm, csm, csa, version
++uniform uvec4 uTexa; // ta0, aem, ta1
++bool rIsFour(uint psm) { return psm == 0x14u || psm == 0x24u || psm == 0x2Cu; }
++bool rIsEight(uint psm) { return psm == 0x13u || psm == 0x1Bu; }
++uint rTexa(uint psm, uint texel)
++{
++    if (psm == 0u) return texel;
++    bool rgbZero = (texel & 0x00FFFFFFu) == 0u;
++    uint a = texel >> 24u;
++    if (psm == 1u) a = (uTexa.y != 0u && rgbZero) ? 0u : uTexa.x;
++    else if (psm == 2u || psm == 10u) a = (a & 0x80u) != 0u ? uTexa.z : ((uTexa.y != 0u && rgbZero) ? 0u : uTexa.x);
++    return (texel & 0x00FFFFFFu) | (a << 24u);
++}
++uint rClut(uint sourcePsm, uint index)
++{
++    uint cpsm = uClut.x, csm = uClut.y, csa = uClut.z, version = uClut.w;
++    bool sixteenBit = cpsm == 2u || cpsm == 10u;
++    uint clutBase = (csa & (sixteenBit ? 0x1Fu : 0x0Fu)) << 4u;
++    uint sourceIndex = rIsFour(sourcePsm) ? (index & 0x0Fu) : index;
++    uint clutIndex = (clutBase + sourceIndex) & (sixteenBit ? 0x1FFu : 0x0FFu);
++    if (!sixteenBit && csm == 0u && rIsEight(sourcePsm))
++        clutIndex = min((sourceIndex & 0xF0u) + clutBase, 240u) + (sourceIndex & 0x0Fu);
++    if (cpsm == 0u) return clutEntry(version, clutIndex) | (clutEntry(version, clutIndex + 256u) << 16u);
++    if (cpsm == 1u) return rTexa(1u, (clutEntry(version, clutIndex) | (clutEntry(version, clutIndex + 256u) << 16u)) & 0x00FFFFFFu);
++    if (sixteenBit) return rTexa(cpsm, rgba5551To8888(clutEntry(version, clutIndex)));
++    return 0xFFFF00FFu;
++}
++void main()
++{
++    uvec2 p = gl_GlobalInvocationID.xy;
++    uint w = uTex.w & 0xFFFFu, h = uTex.w >> 16u;
++    if (p.x >= w || p.y >= h) return;
++    uint psm = uTex.z;
++    uint raw = readPixel(psm, uTex.x, uTex.y, p.x, p.y);
++    uint texel;
++    if (rIsFour(psm) || rIsEight(psm)) texel = rClut(psm, raw);
++    else if (psm == 1u) texel = rTexa(1u, raw & 0x00FFFFFFu);
++    else if (psm == 2u || psm == 10u) texel = rTexa(psm, rgba5551To8888(raw));
++    else texel = raw;
++    imageStore(uImg, ivec2(p), unpackUnorm4x8(texel));
++}
++)GLSL";
++        bool okAll = true;
++        okAll &= compile(rLoadColor, prefix, loadColor, {"uArgs"});
++        okAll &= compile(rStoreColor, prefix, storeColor, {"uArgs", "uSize", "uSrc"});
++        okAll &= compile(rLoadZ, prefix, loadZ, {"uArgs", "uPsm"});
++        okAll &= compile(rStoreZ, prefix, storeZ, {"uArgs", "uSize", "uSrc"});
++        okAll &= compile(rDecode, prefix, decode, {"uTex", "uClut", "uTexa"});
++        if (!okAll)
++        {
++            std::fprintf(stderr, "[gs-raster] shaders de compute do raster nao compilaram: raster desligado\n");
++            return false;
++        }
++        const std::string vs = R"GLSL(#version 320 es
++precision highp float;
++precision highp int;
++layout(location = 0) in vec3 aPos;
++layout(location = 1) in vec4 aColor;
++layout(location = 2) in vec3 aStq;
++layout(location = 3) in float aFog;
++uniform vec2 uView;
++out vec4 vColor;
++flat out vec4 vColorFlat;
++out vec3 vStq;
++out float vFog;
++void main()
++{
++    gl_Position = vec4(aPos.x / uView.x * 2.0 - 1.0, aPos.y / uView.y * 2.0 - 1.0, aPos.z * 2.0 - 1.0, 1.0);
++    vColor = aColor;
++    vColorFlat = aColor;
++    vStq = aStq;
++    vFog = aFog;
++}
++)GLSL";
++        const std::string fs = R"GLSL(#version 320 es
++precision highp float;
++precision highp int;
++in vec4 vColor;
++flat in vec4 vColorFlat;
++in vec3 vStq;
++in float vFog;
++uniform highp sampler2D uTex;
++uniform ivec4 uMode; // tme, tfx, tcc, fst
++uniform ivec4 uTest; // ate, atst, aref, pass (0 todos, 1 so os que passam, 2 so os que falham)
++uniform vec4 uFog;   // rgb (0..255), fge
++uniform ivec2 uBlend; // padrao, iip
++out vec4 oColor;
++int c8(int v) { return clamp(v, 0, 255); }
++void main()
++{
++    vec4 col = uBlend.y != 0 ? vColor : vColorFlat;
++    ivec4 vc = ivec4(floor(col * 255.0 + 0.5));
++    ivec4 c = vc;
++    if (uMode.x != 0)
++    {
++        vec2 uv = uMode.w != 0 ? vStq.xy : vStq.xy / vStq.z;
++        ivec4 t = ivec4(floor(texture(uTex, uv) * 255.0 + 0.5));
++        bool tcc = uMode.z != 0;
++        if (uMode.y == 0)
++            c = ivec4(c8((t.r * vc.r) >> 7), c8((t.g * vc.g) >> 7), c8((t.b * vc.b) >> 7), tcc ? c8((t.a * vc.a) >> 7) : vc.a);
++        else if (uMode.y == 2)
++            c = ivec4(c8(((t.r * vc.r) >> 7) + vc.a), c8(((t.g * vc.g) >> 7) + vc.a), c8(((t.b * vc.b) >> 7) + vc.a), tcc ? c8(t.a + vc.a) : vc.a);
++        else if (uMode.y == 3)
++            c = ivec4(c8(((t.r * vc.r) >> 7) + vc.a), c8(((t.g * vc.g) >> 7) + vc.a), c8(((t.b * vc.b) >> 7) + vc.a), tcc ? t.a : vc.a);
++        else
++            c = ivec4(t.r, t.g, t.b, tcc ? t.a : vc.a);
++    }
++    if (uTest.x != 0)
++    {
++        int a = c.a, r = uTest.z;
++        bool pass = true;
++        switch (uTest.y)
++        {
++        case 0: pass = false; break;
++        case 1: pass = true; break;
++        case 2: pass = a < r; break;
++        case 3: pass = a <= r; break;
++        case 4: pass = a == r; break;
++        case 5: pass = a >= r; break;
++        case 6: pass = a > r; break;
++        default: pass = a != r; break;
++        }
++        if (uTest.w == 1 && !pass) discard;
++        if (uTest.w == 2 && pass) discard;
++    }
++    if (uFog.w != 0.0)
++    {
++        int f = int(floor(vFog * 255.0 + 0.5));
++        ivec3 fc = ivec3(uFog.rgb);
++        c.rgb = (f * c.rgb + (255 - f) * fc) >> 8;
++    }
++    oColor = vec4(vec3(c.rgb) / 255.0, uBlend.x != 0 ? min(float(c.a) / 128.0, 1.0) : float(c.a) / 255.0);
++}
++)GLSL";
++        const std::string zvs = R"GLSL(#version 320 es
++precision highp float;
++void main()
++{
++    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
++    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
++}
++)GLSL";
++        const std::string zfs = R"GLSL(#version 320 es
++precision highp float;
++precision highp int;
++uniform highp usampler2D uZ;
++uniform float uScale;
++out vec4 oColor;
++void main()
++{
++    uint z = texelFetch(uZ, ivec2(gl_FragCoord.xy), 0).r;
++    gl_FragDepth = float(z) * uScale;
++    oColor = vec4(0.0);
++}
++)GLSL";
++        const auto link = [&](const std::string &v, const std::string &f) -> GLuint
++        {
++            const GLuint a = compileStage(kVertexShader, v);
++            const GLuint b = compileStage(kFragmentShader, f);
++            if (!a || !b)
++                return 0u;
++            const GLuint p = gl().CreateProgram();
++            gl().AttachShader(p, a);
++            gl().AttachShader(p, b);
++            gl().LinkProgram(p);
++            GLint ok = 0;
++            gl().GetProgramiv(p, kLinkStatus, &ok);
++            gl().DeleteShader(a);
++            gl().DeleteShader(b);
++            if (!ok)
++            {
++                GLint length = 0;
++                gl().GetProgramiv(p, kInfoLogLength, &length);
++                std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
++                gl().GetProgramInfoLog(p, length, nullptr, log.data());
++                std::fprintf(stderr, "[gs-raster] link falhou:\n%s\n", log.c_str());
++                gl().DeleteProgram(p);
++                return 0u;
++            }
++            return p;
++        };
++        rDrawProgram = link(vs, fs);
++        rZWriteProgram = link(zvs, zfs);
++        if (!rDrawProgram || !rZWriteProgram)
++        {
++            std::fprintf(stderr, "[gs-raster] shaders graficos nao compilaram: raster desligado\n");
++            return false;
++        }
++        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend"};
++        for (int i = 0; i < 6; ++i)
++            rDrawLoc[i] = gl().GetUniformLocation(rDrawProgram, names[i]);
++        rZWriteLoc[0] = gl().GetUniformLocation(rZWriteProgram, "uZ");
++        rZWriteLoc[1] = gl().GetUniformLocation(rZWriteProgram, "uScale");
++        gl().GenFramebuffers(1, &rtFbo);
++        gl().GenVertexArrays(1, &rtVao);
++        gl().GenBuffers(1, &rtVbo);
++        gl().BindVertexArray(rtVao);
++        gl().BindBuffer(kArrayBuffer, rtVbo);
++        constexpr GLsizei stride = 11 * sizeof(float);
++        gl().VertexAttribPointer(0, 3, kFloat, 0, stride, reinterpret_cast<const void *>(0));
++        gl().VertexAttribPointer(1, 4, kFloat, 0, stride, reinterpret_cast<const void *>(3 * sizeof(float)));
++        gl().VertexAttribPointer(2, 3, kFloat, 0, stride, reinterpret_cast<const void *>(7 * sizeof(float)));
++        gl().VertexAttribPointer(3, 1, kFloat, 0, stride, reinterpret_cast<const void *>(10 * sizeof(float)));
++        for (GLuint i = 0; i < 4; ++i)
++            gl().EnableVertexAttribArray(i);
++        gl().BindVertexArray(0);
++        rasterFailed = false;
++        rasterReady = true;
++        std::fprintf(stderr, "[gs-raster] GS tradicional ativo (vertex/fragment, blending e Z da GPU)\n");
++        return true;
++    }
++
++    // ---- quais estados o raster cobre (motivo >= 0: vai para o compute) ----
++    int rasterReason(const GSPrimitiveBatch &batch) const
++    {
++        const GSDrawState &s = batch.state;
++        const auto &c = s.context;
++        switch (s.prim.type)
++        {
++        case GS_PRIM_TRIANGLE: case GS_PRIM_TRISTRIP: case GS_PRIM_TRIFAN: case GS_PRIM_SPRITE: break;
++        default: return 0;
++        }
++        if (c.frame.psm != 0u || c.frame.fbmsk != 0u)
++            return 1;
++        const uint64_t test = c.test;
++        if (((test >> 14) & 1u) != 0u)
++            return 2; // DATE
++        const uint32_t afail = static_cast<uint32_t>((test >> 12) & 3u);
++        if ((test & 1u) != 0u && afail > 1u)
++            return 3;
++        const bool zte = ((test >> 16) & 1u) != 0u;
++        const uint32_t zpsm = c.zbuf.psm & 0xFu;
++        if (zte && zpsm != 1u && zpsm != 2u && zpsm != 0xAu)
++            return 4; // Z32 (precisao de float) e outros
++        if (s.prim.abe && (c.alpha & 0xFFu) != 0x44u)
++            return 5;
++        if (s.prim.abe && s.pabe)
++            return 5;
++        if ((c.fba & 1u) != 0u || (s.scanmsk & 3u) >= 2u || (s.colclamp & 1u) == 0u)
++            return 6;
++        static const bool noTex = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOTEX"); return v && *v == '1'; }();
++        if (s.prim.tme && noTex)
++            return 7;
++        static const bool noSprite = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOSPRITE"); return v && *v == '1'; }();
++        if (noSprite && s.prim.type == GS_PRIM_SPRITE)
++            return 9;
++        if (s.prim.tme)
++        {
++            const uint32_t psm = c.tex0.psm;
++            if (psm != 0x00u && psm != 0x01u && psm != 0x02u && psm != 0x0Au && psm != 0x13u && psm != 0x14u)
++                return 7;
++            if (c.tex0.tw > 10u || c.tex0.th > 10u)
++                return 7;
++            if ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u)
++                return 8; // REGION_CLAMP/REPEAT
++            if (s.prim.type == GS_PRIM_SPRITE)
++                return 9; // sprite com textura: proxima etapa
++        }
++        return -1;
++    }
++
++    // ---- alvos ----
++    void rasterMarkTargetPages(const GSContext &c, uint32_t w, uint32_t h, std::bitset<kPages> &pages)
++    {
++        pages.reset();
++        markPages(pages, 0u, c.frame.fbp << 5u, c.frame.fbw, 0, 0, static_cast<int>(w) - 1, static_cast<int>(h) - 1);
++        const bool zte = ((c.test >> 16) & 1u) != 0u;
++        if (zte)
++            markPages(pages, 0x30u | (c.zbuf.psm & 0xFu), c.zbuf.zbp << 5u, c.frame.fbw, 0, 0, static_cast<int>(w) - 1,
++                      static_cast<int>(h) - 1);
++    }
++
++    // Os passes de compute do raster leem a VRAM pelos mesmos pontos de ligacao do compute (0 VRAM, 1 swizzle,
++    // 2 CLUT); o compute religa varios pontos entre os seus passes, entao o raster religa antes de cada dispatch.
++    void rasterBindBuffers()
++    {
++        gl().BindBufferBase(kShaderStorageBuffer, 0u, vramBuffer);
++        gl().BindBufferBase(kShaderStorageBuffer, 1u, swizzleBuffer);
++        gl().BindBufferBase(kShaderStorageBuffer, 2u, clutBuffer);
++        if (scaleBuffer)
++            gl().BindBufferBase(kShaderStorageBuffer, 12u, scaleBuffer);
++        if (hiresBuffer)
++            gl().BindBufferBase(kShaderStorageBuffer, 11u, hiresBuffer);
++    }
++
++    void dispatch2(uint32_t w, uint32_t h)
++    {
++        rasterBindBuffers();
++        gl().DispatchCompute((w + 7u) / 8u, (h + 7u) / 8u, 1u);
++    }
++
++    void rasterStore()
++    {
++        if (!rtResident || !rtDirty)
++            return;
++        rasterDraw();
++        const uint64_t t0 = rnow();
++        const int x0 = std::max(rtDirtyX0, 0), y0 = std::max(rtDirtyY0, 0);
++        const int x1 = std::min(rtDirtyX1, static_cast<int>(rtW) - 1), y1 = std::min(rtDirtyY1, static_cast<int>(rtH) - 1);
++        gl().MemBarrier(kAllBarriers);
++        if (x1 >= x0 && y1 >= y0)
++        {
++            const uint32_t w = static_cast<uint32_t>(x1 - x0 + 1), h = static_cast<uint32_t>(y1 - y0 + 1);
++            gl().UseProgram(rStoreColor.id);
++            gl().ActiveTexture(kTexture0);
++            gl().BindTexture(kTexture2D, rtColor);
++            gl().Uniform1i(rStoreColor.loc[2], 0);
++            gl().Uniform4ui(rStoreColor.loc[0], rtFbp << 5u, rtFbw, static_cast<GLuint>(x0), static_cast<GLuint>(y0));
++            static const bool pattern = [] { const char *v = std::getenv("PS2X_GS_RASTER_PATTERN"); return v && *v == '1'; }();
++            gl().Uniform4ui(rStoreColor.loc[1], w, h, pattern ? 0xC0FFEEu : 0u, 0u);
++            dispatch2(w, h);
++            {
++                static int left = 3;
++                const GLenum e = gl().GetError();
++                if (left > 0 && (e != 0u || pattern))
++                {
++                    --left;
++                    std::fprintf(stderr, "[gs-raster] descarga de cor: programa %u locs %d,%d,%d erro 0x%x\n", rStoreColor.id, rStoreColor.loc[0], rStoreColor.loc[1],
++                                 rStoreColor.loc[2], e);
++                }
++            }
++            if (rtHasDepth)
++            {
++                gl().UseProgram(rStoreZ.id);
++                gl().BindTexture(kTexture2D, rtDepth);
++                gl().Uniform1i(rStoreZ.loc[2], 0);
++                const uint32_t psm = 0x30u | rtZpsm;
++                const uint32_t maxz = rtZpsm == 1u ? 0xFFFFFFu : 0xFFFFu;
++                gl().Uniform4ui(rStoreZ.loc[0], rtZbp << 5u, rtFbw, static_cast<GLuint>(x0), static_cast<GLuint>(y0));
++                gl().Uniform4ui(rStoreZ.loc[1], w, h, psm, maxz);
++                dispatch2(w, h);
++            }
++            gl().BindTexture(kTexture2D, 0u);
++            gl().MemBarrier(kAllBarriers);
++            for (uint32_t page = 0; page < kPages; ++page)
++                if (rtPages.test(page))
++                    ++pageGen[page];
++        }
++        clutKeyValid = false;
++        rtDirty = false;
++        rtDirtyX1 = rtDirtyY1 = -1;
++        ++rstat.stores;
++        rstat.storeNs += rnow() - t0;
++    }
++
++    // Sai do modo raster antes de uma operacao do compute. writes: a operacao pode escrever a VRAM nos alvos.
++    void rasterLeave(bool writes = true)
++    {
++        if (!rasterReady)
++            return;
++        if (rasterMode)
++        {
++            ++rstat.leaves;
++            rasterStore();
++            rasterMode = false;
++        }
++        if (writes)
++            rtResident = false;
++    }
++
++    bool rasterEnsureTargets(const GSDrawState &s)
++    {
++        const auto &c = s.context;
++        const bool zte = ((c.test >> 16) & 1u) != 0u;
++        const uint32_t w = c.frame.fbw * 64u;
++        const uint32_t h = std::max<uint32_t>(c.scissor.y1 + 1u, 1u);
++        const bool same = rtResident && rtFbp == c.frame.fbp && rtFbw == c.frame.fbw && rtW == w && h <= rtH &&
++                          (!zte || (rtHasDepth && rtZbp == c.zbuf.zbp && rtZpsm == (c.zbuf.psm & 0xFu)));
++        if (same)
++            return true;
++        rasterStore();
++        const uint64_t t0 = rnow();
++        const uint32_t newH = std::max(h, rtResident && rtFbp == c.frame.fbp ? rtH : 0u);
++        if (!rtColor || rtW != w || rtH != newH)
++        {
++            if (rtColor) gl().DeleteTextures(1, &rtColor);
++            if (rtDepth) gl().DeleteTextures(1, &rtDepth);
++            if (rtZStage) gl().DeleteTextures(1, &rtZStage);
++            gl().GenTextures(1, &rtColor);
++            gl().BindTexture(kTexture2D, rtColor);
++            gl().TexStorage2D(kTexture2D, 1, kRgba8, static_cast<GLsizei>(w), static_cast<GLsizei>(newH));
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++            gl().GenTextures(1, &rtDepth);
++            gl().BindTexture(kTexture2D, rtDepth);
++            gl().TexStorage2D(kTexture2D, 1, kDepth32F, static_cast<GLsizei>(w), static_cast<GLsizei>(newH));
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureCompareMode, 0);
++            gl().GenTextures(1, &rtZStage);
++            gl().BindTexture(kTexture2D, rtZStage);
++            gl().TexStorage2D(kTexture2D, 1, kR32UI, static_cast<GLsizei>(w), static_cast<GLsizei>(newH));
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++            gl().BindTexture(kTexture2D, 0u);
++            gl().BindFramebuffer(kFramebuffer, rtFbo);
++            gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, rtColor, 0);
++            gl().FramebufferTexture2D(kFramebuffer, kDepthAttachment, kTexture2D, rtDepth, 0);
++            const GLenum status = gl().CheckFramebufferStatus(kFramebuffer);
++            gl().BindFramebuffer(kFramebuffer, 0u);
++            if (status != kFramebufferComplete)
++            {
++                std::fprintf(stderr, "[gs-raster] framebuffer incompleto (0x%x): raster desligado\n", status);
++                rasterReady = false;
++                rasterFailed = true;
++                return false;
++            }
++        }
++        rtFbp = c.frame.fbp;
++        rtFbw = c.frame.fbw;
++        rtW = w;
++        rtH = newH;
++        rtHasDepth = zte;
++        rtZbp = c.zbuf.zbp;
++        rtZpsm = c.zbuf.psm & 0xFu;
++        GSContext pc = c;
++        rasterMarkTargetPages(pc, rtW, rtH, rtPages);
++        // carga da cor
++        gl().MemBarrier(kAllBarriers);
++        gl().UseProgram(rLoadColor.id);
++        gl().BindImageTexture(0, rtColor, 0, 0, 0, kWriteOnly, kRgba8);
++        gl().Uniform4ui(rLoadColor.loc[0], rtFbp << 5u, rtFbw, rtW, rtH);
++        dispatch2(rtW, rtH);
++        if (rtHasDepth)
++        {
++            gl().UseProgram(rLoadZ.id);
++            gl().BindImageTexture(0, rtZStage, 0, 0, 0, kWriteOnly, kR32UI);
++            gl().Uniform4ui(rLoadZ.loc[0], rtZbp << 5u, rtFbw, rtW, rtH);
++            gl().Uniform4ui(rLoadZ.loc[1], 0x30u | rtZpsm, 0u, 0u, 0u);
++            dispatch2(rtW, rtH);
++            gl().MemBarrier(kAllBarriers);
++            // Z para a textura de profundidade: triangulo de tela cheia escrevendo gl_FragDepth
++            gl().BindFramebuffer(kFramebuffer, rtFbo);
++            gl().Viewport(0, 0, static_cast<GLsizei>(rtW), static_cast<GLsizei>(rtH));
++            gl().Disable(kBlend);
++            gl().Disable(kScissorTest);
++            gl().Disable(kCullFace);
++            gl().Enable(kDepthTest);
++            gl().DepthFunc(0x0207u); // ALWAYS
++            gl().DepthMask(1);
++            gl().ColorMask(0, 0, 0, 0);
++            gl().UseProgram(rZWriteProgram);
++            gl().ActiveTexture(kTexture0);
++            gl().BindTexture(kTexture2D, rtZStage);
++            gl().Uniform1i(rZWriteLoc[0], 0);
++            gl().Uniform1f(rZWriteLoc[1], 1.0f / 16777216.0f);
++            gl().BindVertexArray(rtVao);
++            gl().DrawArrays(kTriangles, 0, 3);
++            gl().BindVertexArray(0);
++            gl().ColorMask(1, 1, 1, 1);
++            gl().Disable(kDepthTest);
++            gl().BindTexture(kTexture2D, 0u);
++            gl().BindFramebuffer(kFramebuffer, 0u);
++        }
++        gl().MemBarrier(kAllBarriers);
++        rtResident = true;
++        rtDirty = false;
++        rtDirtyX1 = rtDirtyY1 = -1;
++        {   // PS2X_GS_RASTER_SELFTEST=1: ida e volta (carga + descarga sem desenho) nas 3 primeiras cargas; a VRAM deve ficar igual
++            static int left = [] { const char *v = std::getenv("PS2X_GS_RASTER_SELFTEST"); return v && *v == '1' ? 3 : 0; }();
++            if (left > 0)
++            {
++                --left;
++                std::vector<uint8_t> before(hostVramSize), after(hostVramSize);
++                downloadVram(before.data(), before.size());
++                rtDirty = true;
++                rtDirtyX0 = 0; rtDirtyY0 = 0; rtDirtyX1 = static_cast<int>(rtW) - 1; rtDirtyY1 = static_cast<int>(rtH) - 1;
++                rasterStore();
++                downloadVram(after.data(), after.size());
++                size_t diff = 0, first = SIZE_MAX;
++                for (size_t i = 0; i < before.size(); i += 4)
++                    if (std::memcmp(&before[i], &after[i], 4) != 0) { ++diff; if (first == SIZE_MAX) first = i; }
++                uint32_t b0 = 0, a0 = 0;
++                if (first != SIZE_MAX) { std::memcpy(&b0, &before[first], 4); std::memcpy(&a0, &after[first], 4); }
++                std::fprintf(stderr, "[gs-raster] autoteste ida e volta: fbp %u fbw %u %ux%u z %d (zbp %u zpsm %x): %zu palavras diferentes (primeira %zx: %08x -> %08x)\n",
++                             rtFbp, rtFbw, rtW, rtH, rtHasDepth ? 1 : 0, rtZbp, rtZpsm, diff, first == SIZE_MAX ? 0 : first, b0, a0);
++            }
++        }
++        ++rstat.loads;
++        rstat.loadNs += rnow() - t0;
++        return true;
++    }
++
++    // ---- texturas ----
++    GLuint rasterTexture(const GSDrawState &s, uint32_t &w, uint32_t &h)
++    {
++        const auto &t = s.context.tex0;
++        w = 1u << t.tw;
++        h = 1u << t.th;
++        const bool indexed = t.psm == 0x13u || t.psm == 0x14u;
++        uint64_t key = static_cast<uint64_t>(t.tbp0) | (static_cast<uint64_t>(t.tbw) << 14) | (static_cast<uint64_t>(t.psm) << 20) |
++                       (static_cast<uint64_t>(t.tw) << 26) | (static_cast<uint64_t>(t.th) << 30) | (static_cast<uint64_t>(t.tcc) << 34);
++        uint64_t clutTag = 0u;
++        if (indexed)
++            clutTag = (clutOpsTotal << 16) ^ (static_cast<uint64_t>(t.cpsm) | (static_cast<uint64_t>(t.csm) << 6) | (static_cast<uint64_t>(t.csa) << 8));
++        if (t.psm == 1u || t.psm == 2u || t.psm == 0xAu || indexed)
++        {
++            const auto &texa = s.texa;
++            key ^= (static_cast<uint64_t>(texa.ta0) << 40) ^ (static_cast<uint64_t>(texa.ta1) << 48) ^ (static_cast<uint64_t>(texa.aem ? 1u : 0u) << 56);
++        }
++        key ^= clutTag * 0x9E3779B97F4A7C15ull;
++        RasterTex &e = rasterTextures[key];
++        std::bitset<kPages> pages;
++        markPages(pages, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), 0, 0, static_cast<int>(w) - 1, static_cast<int>(h) - 1);
++        uint64_t gen = 0u;
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (pages.test(page))
++                gen += pageGen[page] * (page + 1u);
++        e.lastUse = ++rasterUse;
++        if (e.tex && e.w == w && e.h == h && e.genSum == gen && e.clutTag == clutTag)
++            return e.tex;
++        const uint64_t t0 = rnow();
++        if (!e.tex || e.w != w || e.h != h)
++        {
++            if (e.tex) gl().DeleteTextures(1, &e.tex);
++            gl().GenTextures(1, &e.tex);
++            gl().BindTexture(kTexture2D, e.tex);
++            gl().TexStorage2D(kTexture2D, 1, kRgba8, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
++            e.w = w;
++            e.h = h;
++        }
++        gl().MemBarrier(kAllBarriers);
++        gl().UseProgram(rDecode.id);
++        gl().BindImageTexture(0, e.tex, 0, 0, 0, kWriteOnly, kRgba8);
++        gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, w | (h << 16));
++        gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
++        gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
++        dispatch2(w, h);
++        gl().MemBarrier(kAllBarriers);
++        e.genSum = gen;
++        e.clutTag = clutTag;
++        e.pages = pages;
++        ++rstat.decodes;
++        rstat.decodeNs += rnow() - t0;
++        if (rasterTextures.size() > 512u)
++        {
++            // descarta as menos usadas
++            std::vector<std::pair<uint64_t, uint64_t>> uses;
++            for (auto &kv : rasterTextures)
++                uses.push_back({kv.second.lastUse, kv.first});
++            std::sort(uses.begin(), uses.end());
++            for (size_t i = 0; i < uses.size() / 2u; ++i)
++            {
++                auto it = rasterTextures.find(uses[i].second);
++                if (it != rasterTextures.end() && it->second.tex != e.tex)
++                {
++                    gl().DeleteTextures(1, &it->second.tex);
++                    rasterTextures.erase(it);
++                }
++            }
++            return rasterTextures[key].tex;
++        }
++        return e.tex;
++    }
++
++    // ---- primitivas ----
++    void rasterPushVertex(float x, float y, float z, const GSVertex &v, float s, float t, float q, float fog)
++    {
++        rasterVerts.insert(rasterVerts.end(), {x, y, z, v.r / 255.0f, v.g / 255.0f, v.b / 255.0f, v.a / 255.0f, s, t, q, fog});
++    }
++
++    bool rasterSubmit(const GSPrimitiveBatch &batch)
++    {
++        const uint64_t t0 = rnow();
++        const GSDrawState &s = batch.state;
++        const auto &c = s.context;
++        if (!rasterMode)
++        {
++            flushFor(6u); // VRAM canonica (primitivas, CLUT e uploads pendentes do compute)
++            rasterMode = true;
++        }
++        else if (rasterClutPending && s.prim.tme && (c.tex0.psm == 0x13u || c.tex0.psm == 0x14u))
++        {
++            rasterDraw();
++            flushFor(6u);
++        }
++        rasterClutPending = false;
++        if (!rasterEnsureTargets(s))
++            return false;
++        RasterRun run;
++        run.mode[0] = s.prim.tme ? 1 : 0;
++        if (s.prim.tme)
++        {
++            run.tex = rasterTexture(s, run.texW, run.texH);
++            run.mode[1] = c.tex0.tfx;
++            run.mode[2] = c.tex0.tcc;
++            run.mode[3] = s.prim.fst ? 1 : 0;
++            run.linear = s.linearFilter;
++            run.wrapS = static_cast<uint32_t>(c.clamp & 3u);
++            run.wrapT = static_cast<uint32_t>((c.clamp >> 2) & 3u);
++        }
++        const uint64_t test = c.test;
++        run.test[0] = static_cast<int32_t>(test & 1u);
++        run.test[1] = static_cast<int32_t>((test >> 1) & 7u);
++        run.test[2] = static_cast<int32_t>((test >> 4) & 0xFFu);
++        run.test[3] = static_cast<int32_t>((test >> 12) & 3u); // AFAIL
++        run.fog[0] = s.fogR; run.fog[1] = s.fogG; run.fog[2] = s.fogB; run.fog[3] = s.prim.fge ? 1.0f : 0.0f;
++        run.blend = s.prim.abe ? 1 : 0;
++        run.iip = s.prim.iip ? 1 : 0;
++        const bool zte = ((test >> 16) & 1u) != 0u;
++        static const GLenum zfuncs[4] = {0x0200u, 0x0207u, 0x0206u, 0x0204u}; // NEVER, ALWAYS, GEQUAL, GREATER
++        run.zfunc = zte ? zfuncs[(test >> 17) & 3u] : 0u;
++        run.zwrite = zte && !c.zbuf.zmask;
++        static const bool noZWrite = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOZWRITE"); return v && *v == '1'; }();
++        if (noZWrite)
++            run.zwrite = false;
++        run.sx0 = c.scissor.x0; run.sy0 = c.scissor.y0; run.sx1 = c.scissor.x1; run.sy1 = c.scissor.y1;
++
++        const float ofx = static_cast<float>(c.xyoffset.ofx) / 16.0f, ofy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
++        const float zscale = 1.0f / 16777216.0f;
++        const double zmax = (c.zbuf.psm & 0xFu) == 1u ? 16777215.0 : 65535.0;
++        const auto zf = [&](double z) { return static_cast<float>(std::min(std::max(z, 0.0), zmax)) * zscale; };
++        const float tw = static_cast<float>(run.texW), th = static_cast<float>(run.texH);
++        const size_t before = rasterVerts.size() / 11u;
++        int bx0, by0, bx1, by1;
++        if (s.prim.type == GS_PRIM_SPRITE)
++        {
++            const GSVertex &a = batch.vertices[0], &b = batch.vertices[1];
++            static int logLeft = [] { const char *v = std::getenv("PS2X_GS_RASTER_LOG"); return v ? std::atoi(v) : 0; }();
++            if (logLeft > 0)
++            {
++                --logLeft;
++                std::fprintf(stderr, "[gs-raster-sprite] v0 %.2f,%.2f v1 %.2f,%.2f z %.0f rgba %u,%u,%u,%u ofs %u,%u sc %u-%u,%u-%u fbp %u fbw %u abe %d alpha %llx test %llx zbp %u zpsm %x zmsk %d tme %d count %u\n",
++                             a.x, a.y, b.x, b.y, b.z, b.r, b.g, b.b, b.a, c.xyoffset.ofx, c.xyoffset.ofy, c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1,
++                             c.frame.fbp, c.frame.fbw, s.prim.abe ? 1 : 0, (unsigned long long)c.alpha, (unsigned long long)c.test, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask ? 1 : 0,
++                             s.prim.tme ? 1 : 0, batch.vertexCount);
++            }
++            const float x0 = a.x - ofx + 0.5f, y0 = a.y - ofy + 0.5f, x1 = b.x - ofx + 0.5f, y1 = b.y - ofy + 0.5f;
++            const float z = zf(b.z);
++            const float fog = b.fog / 255.0f;
++            const float corners[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
++            for (const auto &p : corners)
++                rasterPushVertex(p[0], p[1], z, b, 0.0f, 0.0f, 1.0f, fog);
++            bx0 = static_cast<int>(std::floor(std::min(x0, x1))); by0 = static_cast<int>(std::floor(std::min(y0, y1)));
++            bx1 = static_cast<int>(std::ceil(std::max(x0, x1))); by1 = static_cast<int>(std::ceil(std::max(y0, y1)));
++        }
++        else
++        {
++            float mnx = 1e9f, mny = 1e9f, mxx = -1e9f, mxy = -1e9f;
++            for (int i = 0; i < 3; ++i)
++            {
++                const GSVertex &v = batch.vertices[i];
++                const float x = v.x - ofx + 0.5f, y = v.y - ofy + 0.5f;
++                float ss = v.s, tt = v.t, qq = v.q;
++                if (s.prim.fst)
++                {
++                    ss = static_cast<float>(v.u) / 16.0f / tw;
++                    tt = static_cast<float>(v.v) / 16.0f / th;
++                    qq = 1.0f;
++                }
++                rasterPushVertex(x, y, zf(v.z), v, ss, tt, qq, v.fog / 255.0f);
++                mnx = std::min(mnx, x); mny = std::min(mny, y); mxx = std::max(mxx, x); mxy = std::max(mxy, y);
++            }
++            bx0 = static_cast<int>(std::floor(mnx)); by0 = static_cast<int>(std::floor(mny));
++            bx1 = static_cast<int>(std::ceil(mxx)); by1 = static_cast<int>(std::ceil(mxy));
++        }
++        bx0 = std::max(bx0, static_cast<int>(c.scissor.x0)); by0 = std::max(by0, static_cast<int>(c.scissor.y0));
++        bx1 = std::min(bx1, static_cast<int>(c.scissor.x1)); by1 = std::min(by1, static_cast<int>(c.scissor.y1));
++        if (bx0 <= bx1 && by0 <= by1)
++        {
++            if (!rtDirty) { rtDirtyX0 = bx0; rtDirtyY0 = by0; rtDirtyX1 = bx1; rtDirtyY1 = by1; }
++            else { rtDirtyX0 = std::min(rtDirtyX0, bx0); rtDirtyY0 = std::min(rtDirtyY0, by0); rtDirtyX1 = std::max(rtDirtyX1, bx1); rtDirtyY1 = std::max(rtDirtyY1, by1); }
++            rtDirty = true;
++        }
++        const uint32_t added = static_cast<uint32_t>(rasterVerts.size() / 11u - before);
++        // junta com o run anterior se o estado for o mesmo
++        if (!rasterRuns.empty())
++        {
++            RasterRun &last = rasterRuns.back();
++            RasterRun probe = run;
++            probe.first = last.first;
++            probe.count = last.count;
++            if (std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
++            {
++                last.count += added;
++                ++rstat.prims;
++                rstat.convertNs += rnow() - t0;
++                return true;
++            }
++        }
++        run.first = static_cast<uint32_t>(before);
++        run.count = added;
++        rasterRuns.push_back(run);
++        ++rstat.runs;
++        ++rstat.prims;
++        rstat.convertNs += rnow() - t0;
++        static const bool eager = [] { const char *v = std::getenv("PS2X_GS_RASTER_EAGER"); return v && *v == '1'; }();
++        if (eager)
++        {
++            static int probe = [] { const char *v = std::getenv("PS2X_GS_RASTER_PROBE"); return v ? std::atoi(v) : 0; }();
++            std::vector<uint8_t> before;
++            if (probe > 0)
++            {
++                before.resize(hostVramSize);
++                rasterDraw(); // so o pendente anterior; o desta primitiva esta no run
++                downloadVram(before.data(), before.size());
++            }
++            rasterLeave(true);
++            if (probe > 0)
++            {
++                --probe;
++                std::vector<uint8_t> after(hostVramSize);
++                downloadVram(after.data(), after.size());
++                size_t changed = 0, zeroed = 0;
++                for (size_t i = 0; i < after.size(); i += 4)
++                    if (std::memcmp(&before[i], &after[i], 4) != 0) { ++changed; uint32_t w; std::memcpy(&w, &after[i], 4); if (!w) ++zeroed; }
++                std::fprintf(stderr, "[gs-raster-probe] prim tipo %u: %zu palavras mudaram (%zu para zero); alvo %ux%u fbp %u z %d\n",
++                             static_cast<unsigned>(s.prim.type), changed, zeroed, rtW, rtH, rtFbp, rtHasDepth ? 1 : 0);
++            }
++        }
++        return true;
++    }
++
++    void rasterApplyRun(const RasterRun &r, int pass)
++    {
++        // pass: 0 normal, 1 so os que passam no alpha test (com Z), 2 so os que falham (sem Z: AFAIL FB_ONLY)
++        gl().Uniform4i(rDrawLoc[2], r.mode[0], r.mode[1], r.mode[2], r.mode[3]);
++        gl().Uniform4i(rDrawLoc[3], r.test[0], r.test[1], r.test[2], pass);
++        gl().Uniform4f(rDrawLoc[4], r.fog[0], r.fog[1], r.fog[2], r.fog[3]);
++        gl().Uniform2i(rDrawLoc[5], r.blend, r.iip);
++        if (r.blend)
++        {
++            gl().Enable(kBlend);
++            gl().BlendEquationSeparate(kFuncAdd, kFuncAdd);
++            gl().BlendFuncSeparate(kSrcAlpha, kOneMinusSrcAlpha, kConstantAlpha, 0u);
++            gl().BlendColor(0.0f, 0.0f, 0.0f, 128.0f / 255.0f);
++        }
++        else
++            gl().Disable(kBlend);
++        if (r.zfunc)
++        {
++            gl().Enable(kDepthTest);
++            gl().DepthFunc(r.zfunc);
++            gl().DepthMask(r.zwrite && pass != 2 ? 1 : 0);
++        }
++        else
++            gl().Disable(kDepthTest);
++        gl().Scissor(r.sx0, r.sy0, r.sx1 - r.sx0 + 1, r.sy1 - r.sy0 + 1);
++        if (r.mode[0])
++        {
++            gl().ActiveTexture(kTexture0);
++            gl().BindTexture(kTexture2D, r.tex);
++            const GLenum filter = r.linear ? kLinear : kNearest;
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, filter);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, filter);
++            gl().TexParameteri(kTexture2D, kTextureWrapS, r.wrapS ? kClampToEdge : kRepeat);
++            gl().TexParameteri(kTexture2D, kTextureWrapT, r.wrapT ? kClampToEdge : kRepeat);
++        }
++        gl().DrawArrays(kTriangles, static_cast<GLint>(r.first), static_cast<GLsizei>(r.count));
++        ++rstat.draws;
++        {
++            static int errLeft = 20;
++            const GLenum e = gl().GetError();
++            if (e != 0u && errLeft > 0)
++            {
++                --errLeft;
++                std::fprintf(stderr, "[gs-raster] erro GL 0x%x no desenho (run %u+%u, programa %u)\n", e, r.first, r.count, rDrawProgram);
++            }
++        }
++    }
++
++    void rasterDraw()
++    {
++        if (rasterRuns.empty())
++            return;
++        const uint64_t t0 = rnow();
++        gl().MemBarrier(kAllBarriers);
++        gl().BindFramebuffer(kFramebuffer, rtFbo);
++        gl().Viewport(0, 0, static_cast<GLsizei>(rtW), static_cast<GLsizei>(rtH));
++        gl().Disable(kCullFace);
++        gl().Disable(kDither);
++        gl().Enable(kScissorTest);
++        gl().UseProgram(rDrawProgram);
++        gl().Uniform2f(rDrawLoc[0], static_cast<float>(rtW), static_cast<float>(rtH));
++        gl().Uniform1i(rDrawLoc[1], 0);
++        gl().BindVertexArray(rtVao);
++        gl().BindBuffer(kArrayBuffer, rtVbo);
++        while (gl().GetError() != 0u) {}
++        gl().BufferData(kArrayBuffer, static_cast<GLsizeiptr>(rasterVerts.size() * sizeof(float)), rasterVerts.data(), kStreamDraw);
++        for (const RasterRun &r : rasterRuns)
++        {
++            const bool split = r.test[0] && r.test[3] == 1 && r.zfunc && r.zwrite;
++            if (split)
++            {
++                rasterApplyRun(r, 1);
++                rasterApplyRun(r, 2);
++            }
++            else
++                rasterApplyRun(r, r.test[0] ? 1 : 0);
++        }
++        gl().BindVertexArray(0);
++        gl().BindTexture(kTexture2D, 0u);
++        gl().Disable(kBlend);
++        gl().Disable(kDepthTest);
++        gl().Disable(kScissorTest);
++        gl().DepthMask(1);
++        gl().BindFramebuffer(kFramebuffer, 0u);
++        gl().MemBarrier(kAllBarriers);
++        rasterVerts.clear();
++        rasterRuns.clear();
++        rstat.drawNs += rnow() - t0;
++    }
++
++    void rasterReport()
++    {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - rstat.last < std::chrono::seconds(10))
++            return;
++        rstat.last = now;
++        std::fprintf(stderr,
++                     "[gs-raster] raster %llu prims (%llu runs, %llu draws), compute %llu prims | cargas %llu (%.1f ms) descargas %llu (%.1f ms) saidas %llu "
++                     "| texturas decodificadas %llu (%.1f ms) | conversao %.1f ms, desenho %.1f ms | motivos compute:",
++                     (unsigned long long)rstat.prims, (unsigned long long)rstat.runs, (unsigned long long)rstat.draws, (unsigned long long)rstat.fallbackPrims,
++                     (unsigned long long)rstat.loads, rstat.loadNs / 1e6, (unsigned long long)rstat.stores, rstat.storeNs / 1e6, (unsigned long long)rstat.leaves,
++                     (unsigned long long)rstat.decodes, rstat.decodeNs / 1e6, rstat.convertNs / 1e6, rstat.drawNs / 1e6);
++        for (int i = 0; i < 10; ++i)
++            std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
++        std::fprintf(stderr, "\n");
++    }
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-28 14:02:33.624261513 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 00:54:19.788230287 +0000
+@@ -1,4 +1,5 @@
+ #include "runtime/gs/gs_gpu_backend.h"
++#include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/gs_shared_present.h"
+ #include "runtime/gs/gs_swizzle.h"
+ #include "runtime/gs/ps2_gs_memory.h"
+@@ -24,6 +25,7 @@
+ #include <set>
+ #include <sstream>
+ #include <thread>
++#include <unordered_map>
+ #include <filesystem>
+ #include <fstream>
+ 
+@@ -120,7 +122,7 @@
+ 
+     std::atomic<bool> s_asyncPresent{false};
+ 
+-    constexpr size_t kRingChunk = 16u * 1024u * 1024u;
++    constexpr size_t kRingChunkDefault = 16u * 1024u * 1024u;
+     constexpr uint32_t kRingChunks = 4u;
+     constexpr size_t kRingAlign = 256u;
+ 
+@@ -257,6 +259,9 @@
+     size_t dataCapacity = 0;
+     GLuint ringBuffer = 0;
+     uint8_t *ring = nullptr;
++    bool ringPlain = false; // R1: ring without a persistent map (written with glBufferSubData)
++    size_t kRingChunk = kRingChunkDefault; // R1: per-chunk size; smaller on OpenGL ES (Mali fails a 64 MB persistent map)
++    uint64_t ringOversize = 0u;
+     uint32_t ringChunk = 0u;
+     size_t ringOffset = 0u;
+     std::array<GLsync, kRingChunks> ringFences{};
+@@ -750,8 +755,15 @@
+     {
+         const size_t payloadSize = size;
+         size = std::max<size_t>(size, 16u);
+-        if (!ring || size > kRingChunk)
++        if ((!ring && !ringPlain) || size > kRingChunk)
++        {
++            if (ring || ringPlain)
++            {
++                if (ringOversize++ == 0u)
++                    std::fprintf(stderr, "[gs-gpu] ring: upload of %zu bytes is larger than a chunk (%zu); using a separate buffer\n", size, kRingChunk);
++            }
+             return SIZE_MAX;
++        }
+         ringOffset = (ringOffset + kRingAlign - 1u) & ~(kRingAlign - 1u);
+         if (ringOffset + size > kRingChunk)
+         {
+@@ -768,7 +780,17 @@
+             ringOffset = 0u;
+         }
+         const size_t offset = static_cast<size_t>(ringChunk) * kRingChunk + ringOffset;
+-        if (data)
++        if (data && ringPlain)
++        {
++            gl().BindBuffer(kShaderStorageBuffer, ringBuffer);
++            gl().BufferSubData(kShaderStorageBuffer, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(payloadSize), data);
++            if (payloadSize < size)
++            {
++                static const std::array<uint8_t, 16> zeros{};
++                gl().BufferSubData(kShaderStorageBuffer, static_cast<GLintptr>(offset + payloadSize), static_cast<GLsizeiptr>(size - payloadSize), zeros.data());
++            }
++        }
++        else if (data)
+         {
+             std::memcpy(ring + offset, data, payloadSize);
+             if (payloadSize < size)
+@@ -911,6 +933,36 @@
+             std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
+             gl().GetShaderInfoLog(shader, length, nullptr, log.data());
+             std::fprintf(stderr, "[gs-gpu] shader compile failed:\n%s\n", log.c_str());
++            {   // R1: the source lines each error points at ("0:<line>:"), so a driver-only error can be fixed remotely
++                std::vector<std::string> lines;
++                {
++                    std::string line;
++                    for (char ch : source)
++                    {
++                        if (ch == '\n') { lines.push_back(line); line.clear(); } else line += ch;
++                    }
++                    lines.push_back(line);
++                }
++                // The driver numbers the translated source (GLES header lines added in front of the #version line's
++                // successor), so print a window around the reported line in both numberings.
++                size_t at = 0u;
++                int shown = 0;
++                while ((at = log.find("0:", at)) != std::string::npos && shown < 8)
++                {
++                    const int number = std::atoi(log.c_str() + at + 2u);
++                    at += 2u;
++                    if (number <= 0)
++                        continue;
++                    ++shown;
++                    for (int offset : {0, -4})
++                    {
++                        std::fprintf(stderr, "[gs-gpu]   around line %d (offset %d):\n", number, offset);
++                        for (int l = number + offset - 2; l <= number + offset + 2; ++l)
++                            if (l >= 1 && static_cast<size_t>(l) <= lines.size())
++                                std::fprintf(stderr, "[gs-gpu]   %5d| %s\n", l, lines[static_cast<size_t>(l - 1)].c_str());
++                    }
++                }
++            }
+             std::fflush(stderr);
+             gl().DeleteShader(shader);
+             return false;
+@@ -1487,6 +1539,16 @@
+         std::string error;
+         if (!context.Create(error))
+         {
++            // R1: on the R36H the GPU context lives on raylib's EGL display, captured when the window opens. Calls
++            // that come before that (Initialize during start-up) retry later instead of giving up on the GPU.
++            if (GSGL::HostDisplayPending())
++            {
++                static bool told = false;
++                if (!told)
++                    std::fprintf(stderr, "[gs-gpu] waiting for the window's EGL display (%s)\n", error.c_str());
++                told = true;
++                return false;
++            }
+             std::fprintf(stderr, "[gs-gpu] %s\n", error.c_str());
+             std::fflush(stderr);
+             failed = true;
+@@ -1494,6 +1556,7 @@
+         }
+         std::fprintf(stderr, "[gs-gpu] %s / %s\n", reinterpret_cast<const char *>(gl().GetString(kRenderer)),
+                      reinterpret_cast<const char *>(gl().GetString(kVersion)));
++        const auto compileStart = std::chrono::steady_clock::now(); // R1: shader build time (Mali)
+         std::fflush(stderr);
+ 
+         GSSwizzle::GetFormat(0u);
+@@ -1544,28 +1607,75 @@
+         clutOpBuffer = makeBuffer(16u, nullptr, 8u);
+         pageMapBuffer = makeBuffer(16u, nullptr, 9u);
+         dataCapacity = 16u;
+-        gl().GenBuffers(1, &ringBuffer);
+-        gl().BindBuffer(kShaderStorageBuffer, ringBuffer);
+-        gl().BufferStorage(kShaderStorageBuffer, static_cast<GLsizeiptr>(kRingChunk * kRingChunks), nullptr,
+-                           kMapWriteBit | kMapPersistentBit | kMapCoherentBit);
+-        ring = static_cast<uint8_t *>(gl().MapBufferRange(kShaderStorageBuffer, 0, static_cast<GLsizeiptr>(kRingChunk * kRingChunks),
+-                                                          kMapWriteBit | kMapPersistentBit | kMapCoherentBit));
+-
+-        const bool ok = compile(raster, prefix, GSGpuShaders::kRaster, {"uRaster"}) &&
+-                        compile(pageCopy, prefix, GSGpuShaders::kPageCopy, {}) &&
+-                        compile(clutLoad, prefix, GSGpuShaders::kClutLoad, {"uClutA", "uClutB"}) &&
+-                        compile(upload, prefix, GSGpuShaders::kUpload, {"uUpload"}) &&
+-                        compile(copyRead, prefix, GSGpuShaders::kCopyRead, {"uSrc", "uSize"}) &&
+-                        compile(copyWrite, prefix, GSGpuShaders::kCopyWrite, {"uDst", "uSize"}) &&
+-                        compile(clear, prefix, GSGpuShaders::kClear, {"uFrame", "uRect"}) &&
+-                        compile(poke, prefix, GSGpuShaders::kPoke, {"uArgs", "uArgs2"}) &&
+-                        compile(present, prefix, GSGpuShaders::kPresent, {"uOut", "uC1", "uC2", "uMode"});
++        // R1: on Mali-G31 (r13p0) a 64 MB persistent coherent map fails with GL_OUT_OF_MEMORY and every upload then
++        // fell back to glBufferData, which also ran out of memory (wrong image, growing RSS). On OpenGL ES the ring is
++        // smaller (PS2X_GS_RING_MB, default 8 MB total) and halves on a failed map before giving up on persistent maps.
++        // R1-A final: libMali r13p0 refuses every persistent coherent map (measured: 64, 8, 4, 2 and 1 MB all fail with
++        // GL_OUT_OF_MEMORY), and a ring too small sends ~750 KB uploads to separate buffers until GPU memory runs out.
++        // On OpenGL ES: plain 16 MB ring (4 x 4 MB) written with glBufferSubData, no map attempt (PS2X_GS_RING_MB).
++        bool tryPersistent = true;
++        if (context.Gles())
++        {
++            tryPersistent = std::getenv("PS2X_GS_RING_PERSISTENT") != nullptr;
++            size_t totalMb = 16u;
++            if (const char *env = std::getenv("PS2X_GS_RING_MB"))
++                totalMb = std::max<size_t>(1u, static_cast<size_t>(std::strtoul(env, nullptr, 10)));
++            kRingChunk = std::max<size_t>(totalMb * 1024u * 1024u / kRingChunks, 256u * 1024u);
++        }
++        while (tryPersistent && gl().BufferStorage && !ring)
++        {
++            gl().GenBuffers(1, &ringBuffer);
++            gl().BindBuffer(kShaderStorageBuffer, ringBuffer);
++            gl().BufferStorage(kShaderStorageBuffer, static_cast<GLsizeiptr>(kRingChunk * kRingChunks), nullptr,
++                               kMapWriteBit | kMapPersistentBit | kMapCoherentBit);
++            ring = static_cast<uint8_t *>(gl().MapBufferRange(kShaderStorageBuffer, 0, static_cast<GLsizeiptr>(kRingChunk * kRingChunks),
++                                                              kMapWriteBit | kMapPersistentBit | kMapCoherentBit));
++            if (ring)
++                break;
++            while (gl().GetError() != 0u) {}
++            gl().DeleteBuffers(1, &ringBuffer);
++            ringBuffer = 0u;
++            std::fprintf(stderr, "[gs-gpu] ring: persistent map of %zu KB failed\n", kRingChunk * kRingChunks / 1024u);
++            if (kRingChunk <= 256u * 1024u)
++                break;
++            kRingChunk /= 2u;
++        }
++        if (!ring)
++        {
++            // R1: no persistent maps: the same ring, written with glBufferSubData (the chunk fences still order reuse).
++            gl().GenBuffers(1, &ringBuffer);
++            gl().BindBuffer(kShaderStorageBuffer, ringBuffer);
++            gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(kRingChunk * kRingChunks), nullptr, kDynamicDraw);
++            ringPlain = true;
++        }
++        std::fprintf(stderr, "[gs-gpu] ring: %u x %zu KB, %s\n", kRingChunks, kRingChunk / 1024u, ring ? "persistent map" : "glBufferSubData");
++
++        // R1: every program is built even when one fails, so one run reports all of a driver's complaints.
++        bool ok = true;
++        const auto build = [&](Program &program, const char *body, std::initializer_list<const char *> uniforms, const char *name)
++        {
++            if (!compile(program, prefix, body, uniforms))
++            {
++                std::fprintf(stderr, "[gs-gpu] program '%s' failed\n", name);
++                ok = false;
++            }
++        };
++        build(raster, GSGpuShaders::kRaster, {"uRaster"}, "raster");
++        build(pageCopy, GSGpuShaders::kPageCopy, {}, "pageCopy");
++        build(clutLoad, GSGpuShaders::kClutLoad, {"uClutA", "uClutB"}, "clutLoad");
++        build(upload, GSGpuShaders::kUpload, {"uUpload"}, "upload");
++        build(copyRead, GSGpuShaders::kCopyRead, {"uSrc", "uSize"}, "copyRead");
++        build(copyWrite, GSGpuShaders::kCopyWrite, {"uDst", "uSize"}, "copyWrite");
++        build(clear, GSGpuShaders::kClear, {"uFrame", "uRect"}, "clear");
++        build(poke, GSGpuShaders::kPoke, {"uArgs", "uArgs2"}, "poke");
++        build(present, GSGpuShaders::kPresent, {"uOut", "uC1", "uC2", "uMode"}, "present");
+         if (!ok)
+         {
+             failed = true;
+             return false;
+         }
+         hwEnabled = setupHardwareRaster(prefix);
++        rasterInit(prefix); // R2: GS tradicional (so com PS2X_GS_RENDERER=raster)
+         const char *hashValue = std::getenv("PS2X_FRAME_HASH");
+         if (context.Shared() && hashValue && *hashValue == '1')
+         {
+@@ -1590,6 +1700,9 @@
+             }
+         }
+         initialized = true;
++        std::fprintf(stderr, "[gs-gpu] shaders ready in %.0f ms\n",
++                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compileStart).count());
++        std::fflush(stderr);
+         if (hostVram)
+             uploadHostVram();
+         return true;
+@@ -1598,6 +1711,11 @@
+     void barrier()
+     {
+         gl().MemBarrier(kAllBarrierBits);
++        // R1 (diagnosis): PS2X_GS_FINISH_EACH=1 waits for the GPU at every pass boundary (tests a synchronization
++        // problem: the shadow mode, which reads the memory back at each state change, drew correctly on Mali).
++        static const bool finishEach = [] { const char *v = std::getenv("PS2X_GS_FINISH_EACH"); return v && *v == '1'; }();
++        if (finishEach)
++            gl().Finish();
+     }
+ 
+     void uploadHostVram()
+@@ -2447,7 +2565,7 @@
+         std::memcpy(p + 11, &v0.z, 8u);
+         std::memcpy(p + 13, &v1.z, 8u);
+         std::memcpy(p + 15, &v2.z, 8u);
+-        if (scale > 1u) // Z for the shaders above 1x: whole base + float offsets (no double math per sample)
++        if (scale > 1u || context.Gles()) // Z above 1x and on GLES (no double): whole base + float offsets
+         {
+             p[33] = static_cast<uint32_t>(std::clamp(std::floor(v0.z + 0.5), 0.0, 4294967295.0));
+             p[34] = fbits(static_cast<float>(v1.z - v0.z));
+@@ -2606,6 +2724,7 @@
+         op.cov = texclut.cov;
+         op.epoch = epoch;
+         clutOps.push_back(op);
++        ++clutOpsTotal;
+         ++batchClutLoads;
+         batchClutPages |= source;
+     }
+@@ -2820,6 +2939,8 @@
+             return false;
+         flushFor(3u);
+         const size_t bytes = static_cast<size_t>(total) * 4u;
++        if (slot->capacity < bytes && !gl().BufferStorage)
++            return false; // R1: no persistent maps (OpenGL ES without EXT_buffer_storage): synchronous read
+         if (slot->capacity < bytes)
+         {
+             if (slot->buffer)
+@@ -2959,7 +3080,13 @@
+         lastFrame.sourceFbp = slot.displayFbp;
+         lastFrame.usedPreferred = false;
+         lastFrame.pixels.resize(static_cast<size_t>(slot.width) * slot.height * 4u);
+-        std::memcpy(lastFrame.pixels.data(), slot.mapped, lastFrame.pixels.size());
++        if (slot.mapped)
++            std::memcpy(lastFrame.pixels.data(), slot.mapped, lastFrame.pixels.size());
++        else
++        {
++            gl().BindBuffer(kCopyWriteBuffer, slot.buffer);
++            gl().GetBufferSubData(kCopyWriteBuffer, 0, static_cast<GLsizeiptr>(lastFrame.pixels.size()), lastFrame.pixels.data());
++        }
+     }
+ 
+     PresentationFrame presentAsync(uint32_t width, uint32_t height, uint32_t displayFbp)
+@@ -2986,8 +3113,16 @@
+             gl().GenBuffers(1, &slot.buffer);
+             gl().BindBuffer(kCopyWriteBuffer, slot.buffer);
+             const GLbitfield flags = kMapReadBit | kMapPersistentBit | kMapCoherentBit;
+-            gl().BufferStorage(kCopyWriteBuffer, static_cast<GLsizeiptr>(bytes), nullptr, flags | kClientStorageBit);
+-            slot.mapped = static_cast<const uint8_t *>(gl().MapBufferRange(kCopyWriteBuffer, 0, static_cast<GLsizeiptr>(bytes), flags));
++            if (gl().BufferStorage)
++            {
++                gl().BufferStorage(kCopyWriteBuffer, static_cast<GLsizeiptr>(bytes), nullptr, flags | kClientStorageBit);
++                slot.mapped = static_cast<const uint8_t *>(gl().MapBufferRange(kCopyWriteBuffer, 0, static_cast<GLsizeiptr>(bytes), flags));
++            }
++            else
++            {
++                gl().BufferData(kCopyWriteBuffer, static_cast<GLsizeiptr>(bytes), nullptr, kStreamRead);
++                slot.mapped = nullptr; // mapped for reading when harvested
++            }
+             slot.capacity = bytes;
+         }
+         barrier();
+@@ -3097,6 +3232,8 @@
+             values[i * 2u + 1u] = static_cast<uint16_t>(words[i] >> 16u);
+         }
+     }
++#include "gs_gpu_raster.inc"
++
+ };
+ 
+ // PS2X_GS_ASYNC_PRESENT: 0 = synchronous readback of the displayed image; 1 = asynchronous, shows the newest readback
+@@ -3128,7 +3265,6 @@
+     m_impl->fastTriangleSetup = !setting || std::string_view(setting) != "0";
+ }
+ 
+-GSGpuBackend::~GSGpuBackend() = default;
+ 
+ void GSGpuBackend::SetTexturePageCacheEnabled(bool enabled)
+ {
+@@ -3140,11 +3276,463 @@
+     m_impl->fastTriangleSetup = enabled;
+ }
+ 
++void GSGpuBackend::SetRasterMode(bool enabled)
++{
++    m_impl->rasterRequested = enabled;
++}
++
+ void GSGpuBackend::SetHardwareRasterAllowed(bool allowed)
+ {
+     m_impl->hwAllowed = allowed;
+ }
+ 
++GSRasterBackend *GSGpuBackend::fallback() const
++{
++    if (m_fallback)
++        return m_fallback.get();
++    Impl &d = *m_impl;
++    if (!d.initialized && !d.failed)
++        d.ensure();
++    if (!d.failed)
++        return nullptr;
++    std::fprintf(stderr, "[gs-gpu] no GPU context: the CPU rasterizer takes over\n");
++    std::fflush(stderr);
++    m_fallback = std::make_unique<GSCpuBackend>();
++    if (d.hostVram && d.hostVramSize)
++        m_fallback->Initialize(d.hostVram, d.hostVramSize);
++    return m_fallback.get();
++}
++
++struct GSGpuBackend::Shadow
++{
++    std::unique_ptr<GSCpuBackend> cpu;
++    std::vector<uint8_t> memory;
++    GSBackendState state{};
++    bool haveState = false;
++    bool pending = false;
++    bool active = false;
++    GSDrawState last{};
++    uint32_t run = 0u;
++    int reports = 0;
++    uint64_t checks = 0u;
++    uint64_t clean = 0u;
++    std::vector<uint8_t> gpu;
++    std::vector<uint8_t> ref;
++};
++
++static bool shadowRequested()
++{
++    static const bool on = [] { const char *v = std::getenv("PS2X_GS_SHADOW"); return v && *v == '1'; }();
++    return on;
++}
++
++bool GSGpuBackend::shadowActive() const
++{
++    return m_shadow && m_shadow->active;
++}
++
++// R1 (diagnosis, with PS2X_GS_SHADOW=1): isolated features drawn by the CPU rasterizer and by this back end in a free
++// corner of the local memory (pages 448-511), each compared on its own; the memory is restored afterwards.
++void GSGpuBackend::shadowSelfTest()
++{
++    Shadow &sh = *m_shadow;
++    Impl &d = *m_impl;
++    if (sh.memory.size() < GSSwizzle::kMemorySize)
++        return;
++    const std::vector<uint8_t> base = sh.memory;
++    std::vector<uint8_t> cpuMemory = base;
++    GSCpuBackend cpu;
++    cpu.Initialize(cpuMemory.data(), static_cast<uint32_t>(cpuMemory.size()));
++    if (sh.haveState)
++        cpu.ImportState(sh.state);
++    GSRasterBackend &gpu = *this;
++    const auto restore = [&]
++    {
++        std::memcpy(cpuMemory.data(), base.data(), base.size());
++        d.flushBatch();
++        d.gl().BindBuffer(kShaderStorageBuffer, d.vramBuffer);
++        d.gl().BufferSubData(kShaderStorageBuffer, 0, static_cast<GLsizeiptr>(GSSwizzle::kMemorySize), base.data());
++        d.clutKeyValid = false;
++    };
++    const auto upload = [&](uint32_t dbp, uint8_t dbw, uint8_t dpsm, uint16_t w, uint16_t h, const std::vector<uint8_t> &data)
++    {
++        GSTransferCommand cmd{};
++        cmd.bitbltbuf.dbp = dbp;
++        cmd.bitbltbuf.dbw = dbw;
++        cmd.bitbltbuf.dpsm = dpsm;
++        cmd.trxreg.rrw = w;
++        cmd.trxreg.rrh = h;
++        cmd.direction = 0u;
++        for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpu), &gpu})
++        {
++            b->BeginTransfer(cmd);
++            b->UploadImage(data.data(), static_cast<uint32_t>(data.size()));
++        }
++    };
++    constexpr uint32_t kFbp = 448u, kZ16 = 452u, kZ24 = 454u, kTex32 = 460u * 32u, kTex8 = 462u * 32u, kTex4 = 464u * 32u, kClut = 470u * 32u;
++    const auto baseState = [&]
++    {
++        GSDrawState st{};
++        st.context.frame.fbp = kFbp;
++        st.context.frame.fbw = 1u;
++        st.context.frame.psm = 0u;
++        st.context.scissor.x0 = 0u;
++        st.context.scissor.x1 = 63u;
++        st.context.scissor.y0 = 0u;
++        st.context.scissor.y1 = 63u;
++        st.context.zbuf.zbp = kZ16;
++        st.context.zbuf.psm = 0x3Au;
++        st.context.zbuf.zmask = true;
++        st.context.test = (1ull << 16) | (1ull << 17); // ZTE, ZTST ALWAYS
++        st.colclamp = 1u;
++        st.prim.type = GS_PRIM_TRIANGLE;
++        return st;
++    };
++    const auto vtx = [](float x, float y, double z, uint32_t rgba, float s = 0.f, float t = 0.f, uint16_t u = 0, uint16_t v = 0, uint8_t fog = 0)
++    {
++        GSVertex vx{};
++        vx.x = x; vx.y = y; vx.z = z;
++        vx.r = rgba & 0xFF; vx.g = (rgba >> 8) & 0xFF; vx.b = (rgba >> 16) & 0xFF; vx.a = rgba >> 24;
++        vx.q = 1.f; vx.s = s; vx.t = t; vx.u = u; vx.v = v; vx.fog = fog;
++        return vx;
++    };
++    const auto draw = [&](const GSDrawState &st, std::initializer_list<GSVertex> vs)
++    {
++        GSPrimitiveBatch b{};
++        b.state = st;
++        uint8_t n = 0;
++        for (const GSVertex &v : vs)
++            b.vertices[n++] = v;
++        b.vertexCount = n;
++        cpu.Submit(b);
++        gpu.Submit(b);
++    };
++    const auto loadClut = [&](const GSTex0Reg &tex0)
++    {
++        GSTexClutReg tc{};
++        cpu.LoadClut(tex0, tc);
++        gpu.LoadClut(tex0, tc);
++    };
++    std::vector<uint8_t> c, g;
++    int failed = 0, tests = 0;
++    const auto check = [&](const char *name)
++    {
++        ++tests;
++        cpu.Flush();
++        cpu.SnapshotVram(c);
++        SnapshotVram(g);
++        size_t bytes = 0, firstAt = SIZE_MAX;
++        int maxDelta = 0;
++        const size_t n = std::min(c.size(), g.size());
++        for (size_t i = 0; i < n; ++i)
++            if (c[i] != g[i])
++            {
++                ++bytes;
++                maxDelta = std::max(maxDelta, std::abs(int(c[i]) - int(g[i])));
++                if (firstAt == SIZE_MAX)
++                    firstAt = i;
++            }
++        size_t drawn = 0;
++        for (size_t i = kFbp * 8192u; i < (kFbp + 2u) * 8192u && i < n; ++i)
++            drawn += c[i] != base[i];
++        if (bytes == 0)
++            std::fprintf(stderr, "[gs-selftest] %-28s OK   (CPU changed %zu frame bytes)\n", name, drawn);
++        else
++        {
++            ++failed;
++            uint32_t gw = 0, cw = 0;
++            std::memcpy(&gw, &g[firstAt & ~size_t(3)], 4);
++            std::memcpy(&cw, &c[firstAt & ~size_t(3)], 4);
++            std::fprintf(stderr, "[gs-selftest] %-28s FAIL %zu bytes differ (max delta %d), first at 0x%zx page %zu: GPU %08x CPU %08x (CPU changed %zu frame bytes)\n",
++                         name, bytes, maxDelta, firstAt, firstAt / 8192u, gw, cw, drawn);
++        }
++        std::fflush(stderr);
++        restore();
++    };
++
++    // Textures: 64x64 CT32 gradient, 128x64 T8 indices, 128x128 T4 indices, 256-entry CT32 palette.
++    std::vector<uint8_t> tex32(64 * 64 * 4), tex8(128 * 64), tex4(128 * 128 / 2), clut(256 * 4);
++    for (int y = 0; y < 64; ++y)
++        for (int x = 0; x < 64; ++x)
++        {
++            uint8_t *p = &tex32[(y * 64 + x) * 4];
++            p[0] = uint8_t(x * 4); p[1] = uint8_t(y * 4); p[2] = uint8_t((x ^ y) * 4); p[3] = 0x80;
++        }
++    for (size_t i = 0; i < tex8.size(); ++i)
++        tex8[i] = uint8_t((i * 7u) ^ (i >> 7));
++    for (size_t i = 0; i < tex4.size(); ++i)
++        tex4[i] = uint8_t(((i * 5u) & 0xF) | (((i * 3u + 1u) & 0xF) << 4));
++    for (int i = 0; i < 256; ++i)
++    {
++        clut[i * 4 + 0] = uint8_t(i); clut[i * 4 + 1] = uint8_t(255 - i); clut[i * 4 + 2] = uint8_t(i * 3); clut[i * 4 + 3] = uint8_t(0x40 + (i & 0x3F));
++    }
++    std::fprintf(stderr, "[gs-selftest] start\n");
++    restore();
++
++    { GSDrawState st = baseState(); draw(st, {vtx(4, 4, 0, 0x800000FF), vtx(60, 10, 0, 0x8000FF00), vtx(20, 58, 0, 0x80FF0000)}); check("triangle flat"); }
++    { GSDrawState st = baseState(); st.prim.iip = true; draw(st, {vtx(4, 4, 0, 0x800000FF), vtx(60, 10, 0, 0x8000FF00), vtx(20, 58, 0, 0x80FF0000)}); check("triangle gouraud"); }
++    { GSDrawState st = baseState(); st.prim.type = GS_PRIM_SPRITE; draw(st, {vtx(8, 8, 0, 0x80406080), vtx(40, 50, 0, 0x80406080)}); check("sprite flat"); }
++    for (int zfmt = 0; zfmt < 2; ++zfmt)
++    {
++        GSDrawState st = baseState();
++        st.prim.iip = true;
++        st.context.zbuf.zmask = false;
++        st.context.zbuf.zbp = zfmt ? kZ24 : kZ16;
++        st.context.zbuf.psm = zfmt ? 0x31u : 0x3Au;
++        st.context.test = (1ull << 16) | (2ull << 17); // ZTE, GEQUAL
++        draw(st, {vtx(4, 4, 1000, 0x800000FF), vtx(60, 10, 1000, 0x800000FF), vtx(20, 58, 1000, 0x800000FF)});
++        draw(st, {vtx(10, 2, 500, 0x8000FF00), vtx(62, 30, 500, 0x8000FF00), vtx(30, 62, 500, 0x8000FF00)});
++        draw(st, {vtx(2, 30, 1500, 0x80FF0000), vtx(50, 20, 3000, 0x80FF0000), vtx(40, 62, 200, 0x80FF0000)});
++        check(zfmt ? "z test Z24 GEQUAL" : "z test Z16S GEQUAL");
++    }
++    {
++        GSDrawState st = baseState();
++        draw(st, {vtx(0, 0, 0, 0x80204060), vtx(63, 0, 0, 0x80204060), vtx(0, 63, 0, 0x80204060)});
++        st.prim.abe = true;
++        st.context.alpha = 0x8000000044ull;
++        st.prim.iip = true;
++        draw(st, {vtx(4, 4, 0, 0x40FF8000), vtx(60, 10, 0, 0x7000FF80), vtx(20, 58, 0, 0x208080FF)});
++        check("alpha blend (Cs-Cd)*As+Cd");
++    }
++    {
++        GSDrawState st = baseState();
++        st.prim.iip = true;
++        st.context.zbuf.zmask = false;
++        st.context.test = 0x517FDull; // the game's: ATE, ATST, AREF 0x7F, AFAIL FB_ONLY, ZTE, GEQUAL
++        draw(st, {vtx(4, 4, 100, 0x10FF0000), vtx(60, 10, 100, 0xF000FF00), vtx(20, 58, 100, 0x800000FF)});
++        check("alpha test 0x517fd");
++    }
++    upload(kTex32, 1, 0x00, 64, 64, tex32);
++    upload(kClut, 1, 0x00, 16, 16, clut);
++    upload(kTex8, 2, 0x13, 128, 64, tex8);
++    upload(kTex4, 2, 0x14, 128, 128, tex4);
++    check("uploads CT32/T8/T4/clut");
++    upload(kTex32, 1, 0x00, 64, 64, tex32);
++    upload(kClut, 1, 0x00, 16, 16, clut);
++    upload(kTex8, 2, 0x13, 128, 64, tex8);
++    upload(kTex4, 2, 0x14, 128, 128, tex4);
++    const auto texState = [&](uint8_t psm, uint32_t tbp, uint8_t tbw, uint8_t tfx, bool linear)
++    {
++        GSDrawState st = baseState();
++        st.prim.tme = true;
++        st.context.tex0.tbp0 = tbp;
++        st.context.tex0.tbw = tbw;
++        st.context.tex0.psm = psm;
++        st.context.tex0.tw = 6;
++        st.context.tex0.th = 6;
++        st.context.tex0.tcc = 1;
++        st.context.tex0.tfx = tfx;
++        st.context.tex0.cbp = kClut;
++        st.context.tex0.cpsm = 0;
++        st.context.tex0.cld = 1;
++        st.textureWidth = 64;
++        st.textureHeight = 64;
++        st.linearFilter = linear;
++        st.context.tex1 = linear ? ((1ull << 5) | (1ull << 6)) : 0ull;
++        return st;
++    };
++    struct TexCase { const char *name; uint8_t psm; uint32_t tbp; uint8_t tbw; };
++    for (const TexCase &tc : {TexCase{"CT32", 0x00, kTex32, 1}, TexCase{"T8+clut", 0x13, kTex8, 2}, TexCase{"T4+clut", 0x14, kTex4, 2}})
++    {
++        for (int mode = 0; mode < 3; ++mode)
++        {
++            upload(kTex32, 1, 0x00, 64, 64, tex32);
++            upload(kClut, 1, 0x00, 16, 16, clut);
++            upload(kTex8, 2, 0x13, 128, 64, tex8);
++            upload(kTex4, 2, 0x14, 128, 128, tex4);
++            GSDrawState st = texState(tc.psm, tc.tbp, tc.tbw, mode == 0 ? 1 : 0, mode == 2);
++            if (tc.psm != 0x00)
++                loadClut(st.context.tex0);
++            std::string name = std::string(tc.name);
++            if (mode == 0)
++            {
++                st.prim.type = GS_PRIM_SPRITE;
++                st.prim.fst = true;
++                draw(st, {vtx(4, 4, 0, 0x80808080, 0, 0, 0, 0), vtx(59, 59, 0, 0x80808080, 0, 0, 56 * 16, 56 * 16)});
++                name += " sprite uv decal";
++            }
++            else
++            {
++                st.prim.iip = true;
++                draw(st, {vtx(4, 4, 0, 0x80FF8040, 0.f, 0.f), vtx(60, 10, 0, 0x8040FF80, 0.9f, 0.1f), vtx(20, 58, 0, 0x808040FF, 0.2f, 0.95f)});
++                name += mode == 2 ? " tri stq modulate linear" : " tri stq modulate";
++            }
++            check(name.c_str());
++        }
++    }
++    {
++        GSDrawState st = baseState();
++        st.prim.iip = true;
++        st.prim.fge = true;
++        st.fogR = 0x20; st.fogG = 0x80; st.fogB = 0xE0;
++        draw(st, {vtx(4, 4, 0, 0x800000FF, 0, 0, 0, 0, 0), vtx(60, 10, 0, 0x8000FF00, 0, 0, 0, 0, 128), vtx(20, 58, 0, 0x80FF0000, 0, 0, 0, 0, 255)});
++        check("fog");
++    }
++    {
++        // Presentation: the same 64x64 frame shown by circuit 1 (4x horizontal magnification, MMOD alpha 0xFF).
++        GSDrawState st = baseState();
++        st.prim.iip = true;
++        draw(st, {vtx(0, 0, 0, 0x800000FF), vtx(63, 0, 0, 0x8000FF00), vtx(0, 63, 0, 0x80FF0000)});
++        draw(st, {vtx(63, 0, 0, 0x8000FF00), vtx(63, 63, 0, 0x80FFFFFF), vtx(0, 63, 0, 0x80FF0000)});
++        cpu.Flush();
++        GSPresentationRequest rq{};
++        rq.pmode = 1ull | (1ull << 5) | (0xFFull << 8);
++        rq.dispfb1 = uint64_t(kFbp) | (1ull << 9);
++        rq.display1 = (3ull << 23) | (uint64_t(64 * 4 - 1) << 32) | (uint64_t(63) << 44);
++        rq.contextFrames[0].fbp = kFbp;
++        rq.contextFrames[0].fbw = 1u;
++        const PresentationFrame fc = cpu.Present(rq);
++        const PresentationFrame fg = Present(rq);
++        ++tests;
++        size_t diff = 0;
++        int maxDelta = 0;
++        const size_t n = std::min(fc.pixels.size(), fg.pixels.size());
++        for (size_t i = 0; i < n; ++i)
++            if ((i & 3u) != 3u && fc.pixels[i] != fg.pixels[i])
++            {
++                ++diff;
++                maxDelta = std::max(maxDelta, std::abs(int(fc.pixels[i]) - int(fg.pixels[i])));
++            }
++        uint32_t c0 = 0, g0 = 0, c1 = 0, g1 = 0;
++        if (n >= 4 * 70)
++        {
++            std::memcpy(&c0, &fc.pixels[4 * 5], 4); std::memcpy(&g0, &fg.pixels[4 * 5], 4);
++            std::memcpy(&c1, &fc.pixels[4 * 69], 4); std::memcpy(&g1, &fg.pixels[4 * 69], 4);
++        }
++        const bool ok = fc.width == fg.width && fc.height == fg.height && diff == 0 && n != 0;
++        if (!ok)
++            ++failed;
++        std::fprintf(stderr, "[gs-selftest] %-28s %s CPU %ux%u GPU %ux%u, %zu channel bytes differ (max delta %d); px5 GPU %08x CPU %08x, px69 GPU %08x CPU %08x\n",
++                     "present circuit1 mag4", ok ? "OK  " : "FAIL", fc.width, fc.height, fg.width, fg.height, diff, maxDelta, g0, c0, g1, c1);
++        std::fflush(stderr);
++        restore();
++    }
++    std::fprintf(stderr, "[gs-selftest] done: %d of %d failed\n", failed, tests);
++    std::fflush(stderr);
++    restore();
++    if (sh.haveState)
++    {
++        d.flushBatch();
++        d.writeClut(sh.state.clut);
++        d.clutCbp = sh.state.clutCbp;
++    }
++}
++
++void GSGpuBackend::shadowStart()
++{
++    Shadow &sh = *m_shadow;
++    sh.pending = false;
++    SnapshotVram(sh.memory);
++    if (sh.memory.empty())
++        return;
++    {
++        static const bool selftest = [] { const char *v = std::getenv("PS2X_GS_SELFTEST"); return !(v && *v == '0'); }();
++        if (selftest)
++            shadowSelfTest();
++    }
++    sh.cpu = std::make_unique<GSCpuBackend>();
++    sh.cpu->Initialize(sh.memory.data(), static_cast<uint32_t>(sh.memory.size()));
++    if (sh.haveState)
++        sh.cpu->ImportState(sh.state);
++    sh.active = true;
++    sh.run = 0u;
++    std::fprintf(stderr, "[gs-shadow] CPU shadow started from the GPU memory (%zu bytes)\n", sh.memory.size());
++    std::fflush(stderr);
++}
++
++void GSGpuBackend::shadowCheck(const char *reason)
++{
++    Shadow &sh = *m_shadow;
++    if (!sh.active)
++        return;
++    ++sh.checks;
++    sh.cpu->Flush();
++    sh.cpu->SnapshotVram(sh.ref);
++    SnapshotVram(sh.gpu);
++    const size_t n = std::min(sh.ref.size(), sh.gpu.size());
++    size_t bytes = 0u;
++    std::vector<uint32_t> pages;
++    for (size_t page = 0u; page * 8192u < n; ++page)
++    {
++        size_t pageBytes = 0u;
++        const size_t end = std::min(n, (page + 1u) * 8192u);
++        for (size_t i = page * 8192u; i < end; ++i)
++            pageBytes += sh.ref[i] != sh.gpu[i];
++        if (pageBytes)
++            pages.push_back(static_cast<uint32_t>(page));
++        bytes += pageBytes;
++    }
++    const uint32_t run = sh.run;
++    sh.run = 0u;
++    int maxDelta = 0;
++    for (uint32_t page : pages)
++        for (size_t i = static_cast<size_t>(page) * 8192u; i < std::min<size_t>(n, (static_cast<size_t>(page) + 1u) * 8192u); ++i)
++            maxDelta = std::max(maxDelta, std::abs(static_cast<int>(sh.ref[i]) - static_cast<int>(sh.gpu[i])));
++    if (bytes != 0u && maxDelta <= 2)
++    {
++        // Rounding (seen on every GPU, PC included): count it, resynchronize quietly.
++        static uint64_t rounding = 0u;
++        if ((++rounding % 200u) == 1u)
++            std::fprintf(stderr, "[gs-shadow] rounding-only divergences so far: %llu (+-1/2 per byte)\n", (unsigned long long)rounding);
++        Impl &d = *m_impl;
++        d.flushBatch();
++        d.gl().BindBuffer(kShaderStorageBuffer, d.vramBuffer);
++        d.gl().BufferSubData(kShaderStorageBuffer, 0, static_cast<GLsizeiptr>(std::min<size_t>(n, GSSwizzle::kMemorySize)), sh.ref.data());
++        d.clutKeyValid = false;
++        return;
++    }
++    if (bytes == 0u)
++    {
++        ++sh.clean;
++        if ((sh.clean % 500u) == 0u)
++            std::fprintf(stderr, "[gs-shadow] %llu checks, %llu clean\n", (unsigned long long)sh.checks, (unsigned long long)sh.clean);
++        return;
++    }
++    const GSDrawState &st = sh.last;
++    const GSContext &c = st.context;
++    std::string pageList;
++    for (size_t i = 0u; i < pages.size() && i < 12u; ++i)
++        pageList += (i ? "," : "") + std::to_string(pages[i]);
++    std::fprintf(stderr,
++                 "[gs-shadow] #%d after %s (run of %u prims): %zu bytes (max delta %d) in %zu pages [%s%s] | prim type=%d iip=%d tme=%d fge=%d abe=%d fst=%d "
++                 "| frame fbp=0x%x fbw=%u psm=0x%x fbmsk=0x%x | z zbp=0x%x psm=0x%x zmask=%d | tex tbp0=0x%x tbw=%u psm=0x%x tw=%u th=%u tcc=%u tfx=%u "
++                 "cbp=0x%x cpsm=0x%x linear=%d | alpha=0x%llx test=0x%llx clamp=0x%llx fba=0x%llx pabe=%d colclamp=0x%llx dthe=0x%llx\n",
++                 sh.reports + 1, reason, run, bytes, maxDelta, pages.size(), pageList.c_str(), pages.size() > 12u ? ",..." : "",
++                 (int)st.prim.type, st.prim.iip, st.prim.tme, st.prim.fge, st.prim.abe, st.prim.fst,
++                 c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk, c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask,
++                 c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, c.tex0.tw, c.tex0.th, c.tex0.tcc, c.tex0.tfx, c.tex0.cbp, c.tex0.cpsm, st.linearFilter,
++                 (unsigned long long)c.alpha, (unsigned long long)c.test, (unsigned long long)c.clamp, (unsigned long long)c.fba,
++                 st.pabe, (unsigned long long)st.colclamp, (unsigned long long)st.dthe);
++    // A few differing words of the first page: GPU value vs CPU value.
++    if (!pages.empty())
++    {
++        int shown = 0;
++        for (size_t i = pages[0] * 8192u; i + 3u < n && i < (pages[0] + 1u) * 8192u && shown < 4; i += 4u)
++            if (std::memcmp(&sh.ref[i], &sh.gpu[i], 4u) != 0)
++            {
++                uint32_t a = 0u, b = 0u;
++                std::memcpy(&a, &sh.gpu[i], 4u);
++                std::memcpy(&b, &sh.ref[i], 4u);
++                std::fprintf(stderr, "[gs-shadow]    byte 0x%zx: GPU %08x CPU %08x\n", i, a, b);
++                ++shown;
++            }
++    }
++    std::fflush(stderr);
++    // Put the CPU's memory into the GPU so the next divergences are independent of this one.
++    Impl &d = *m_impl;
++    d.flushBatch();
++    d.gl().BindBuffer(kShaderStorageBuffer, d.vramBuffer);
++    d.gl().BufferSubData(kShaderStorageBuffer, 0, static_cast<GLsizeiptr>(std::min<size_t>(n, GSSwizzle::kMemorySize)), sh.ref.data());
++    d.clutKeyValid = false;
++    if (++sh.reports >= 80)
++    {
++        sh.active = false;
++        std::fprintf(stderr, "[gs-shadow] stopped after %d divergences (%llu checks)\n", sh.reports, (unsigned long long)sh.checks);
++    }
++}
++
++GSGpuBackend::~GSGpuBackend() = default;
++
+ void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
+ {
+     Impl &d = *m_impl;
+@@ -3158,6 +3746,12 @@
+ 
+ void GSGpuBackend::Reset()
+ {
++    m_impl->rasterLeave(true);
++    if (GSRasterBackend *f = fallback())
++    {
++        f->Reset();
++        return;
++    }
+     Impl &d = *m_impl;
+     ++d.contentRevision;
+     d.flushBatch();
+@@ -3177,9 +3771,49 @@
+ 
+ void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
+ {
++    if (GSRasterBackend *f = fallback())
++    {
++        f->Submit(batch);
++        return;
++    }
++    if (m_shadow && m_shadow->pending && batch.vertexCount != 0u)
++        shadowStart();
++    if (shadowActive() && batch.vertexCount != 0u)
++    {
++        if (m_shadow->run != 0u && std::memcmp(&m_shadow->last, &batch.state, sizeof(GSDrawState)) != 0)
++            shadowCheck("draw-state change");
++        m_shadow->last = batch.state;
++        ++m_shadow->run;
++        m_shadow->cpu->Submit(batch);
++    }
+     Impl &d = *m_impl;
++    {   // R1 (diagnosis): PS2X_GS_FLUSH_ON_STATE=1 ends the GPU batch at every draw-state change.
++        static const bool flushOnState = [] { const char *v = std::getenv("PS2X_GS_FLUSH_ON_STATE"); return v && *v == '1'; }();
++        static GSDrawState lastState{};
++        static bool haveLast = false;
++        if (flushOnState && batch.vertexCount != 0u)
++        {
++            if (haveLast && std::memcmp(&lastState, &batch.state, sizeof(GSDrawState)) != 0)
++                d.flushBatch();
++            lastState = batch.state;
++            haveLast = true;
++        }
++    }
+     if (batch.vertexCount == 0u || !d.ensure())
+         return;
++    if (d.rasterReady)
++    {   // R2: GS tradicional para os estados cobertos; o resto vai para o compute (saindo do raster antes)
++        const int reason = shadowActive() ? 15 : d.rasterReason(batch);
++        if (reason < 0)
++        {
++            ++d.contentRevision;
++            if (d.rasterSubmit(batch))
++                return;
++        }
++        ++d.rstat.reasons[reason >= 0 ? reason : 15];
++        ++d.rstat.fallbackPrims;
++        d.rasterLeave(true);
++    }
+     ++d.contentRevision;
+     switch (batch.state.prim.type)
+     {
+@@ -3210,13 +3844,69 @@
+ 
+ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    if (m_impl->rasterReady && m_impl->rasterMode)
++    {   // R2: a carga da CLUT le a VRAM em CBP; escreve o alvo de volta so se ele cobre essas paginas
++        std::bitset<kPages> src;
++        markPages(src, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), 0, 0, 15, 15);
++        if ((src & m_impl->rtPages).any())
++            m_impl->rasterStore();
++        m_impl->rasterClutPending = true;
++    }
++    if (GSRasterBackend *f = fallback())
++    {
++        f->LoadClut(tex0, texclut);
++        return;
++    }
++    if (shadowActive())
++    {
++        if (m_shadow->run != 0u)
++            shadowCheck("LoadClut");
++        m_shadow->cpu->LoadClut(tex0, texclut);
++    }
+     Impl &d = *m_impl;
++    {   // R1 (diagnosis): PS2X_GS_FLUSH_ON_CLUT=1 ends the GPU batch before every CLUT load.
++        static const bool flushOnClut = [] { const char *v = std::getenv("PS2X_GS_FLUSH_ON_CLUT"); return v && *v == '1'; }();
++        if (flushOnClut && d.initialized)
++            d.flushBatch();
++    }
+     if (d.ensure())
+         d.loadClut(tex0, texclut);
+ }
+ 
+ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
+ {
++    if (m_impl->rasterReady && m_impl->rasterMode)
++    {   // R2: HOST->LOCAL fora dos alvos nao precisa sair do raster (as paginas de destino invalidam as texturas)
++        if (command.direction == 0u)
++        {
++            std::bitset<kPages> dst;
++            const int w = std::max<int>(command.trxreg.rrw, 1), h = std::max<int>(command.trxreg.rrh, 1);
++            markPages(dst, command.bitbltbuf.dpsm, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u), command.trxpos.dsax,
++                      command.trxpos.dsay, command.trxpos.dsax + w - 1, command.trxpos.dsay + h - 1);
++            if ((dst & m_impl->rtPages).any())
++                m_impl->rasterLeave(true);
++            else
++            {
++                for (uint32_t page = 0; page < kPages; ++page)
++                    if (dst.test(page))
++                        ++m_impl->pageGen[page];
++                m_impl->rasterClutPending = true; // o upload so roda no proximo flush do compute
++            }
++        }
++        else
++            m_impl->rasterLeave(command.direction == 2u);
++    }
++    if (GSRasterBackend *f = fallback())
++    {
++        f->BeginTransfer(command);
++        return;
++    }
++    if (shadowActive())
++    {
++        if (m_shadow->run != 0u)
++            shadowCheck("BeginTransfer");
++        m_shadow->cpu->BeginTransfer(command);
++    }
+     Impl &d = *m_impl;
+     if (command.direction == 2u)
+         ++d.contentRevision;
+@@ -3246,6 +3936,9 @@
+     {
+         const std::bitset<kPages> &destination = d.transferPages;
+         flush = (destination & d.writePages).any();
++        static const bool noCow = [] { const char *v = std::getenv("PS2X_GS_NO_COW"); return v && *v == '1'; }(); // R1 (diagnosis)
++        if (noCow)
++            flush = true;
+         if (!flush && !d.copyOnWrite(destination & (d.readPages | d.batchClutPages)))
+             flush = true;
+         if (d.prof.enabled && flush && d.primCount != 0u)
+@@ -3278,6 +3971,9 @@
+ 
+ bool GSGpuBackend::BeginDownloadAsync(const GSTransferCommand &command, std::function<void(std::vector<uint8_t> &&)> done)
+ {
++    m_impl->rasterLeave(false);
++    if (GSRasterBackend *f = fallback())
++        return false;
+     static const bool enabled = []
+     {
+         const char *setting = std::getenv("PS2X_GS_ASYNC_DOWNLOAD");
+@@ -3291,6 +3987,17 @@
+ 
+ void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ {
++    if (GSRasterBackend *f = fallback())
++    {
++        f->UploadImage(data, sizeBytes);
++        return;
++    }
++    if (shadowActive())
++    {
++        if (m_shadow->run != 0u)
++            shadowCheck("UploadImage");
++        m_shadow->cpu->UploadImage(data, sizeBytes);
++    }
+     Impl &d = *m_impl;
+     if (data && sizeBytes)
+         ++d.contentRevision;
+@@ -3301,15 +4008,33 @@
+ 
+ void GSGpuBackend::Flush()
+ {
++    if (m_impl->rasterReady && m_impl->rasterMode)
++        m_impl->rasterDraw();
++    if (GSRasterBackend *f = fallback())
++    {
++        f->Flush();
++        return;
++    }
+     m_impl->flushFor(4u);
+ }
+ 
+ void GSGpuBackend::TextureFlush()
+ {
++    if (GSRasterBackend *f = fallback())
++    {
++        f->TextureFlush();
++        return;
++    }
+ }
+ 
+ void GSGpuBackend::Sync(GSSyncReason reason)
+ {
++    m_impl->rasterLeave(false);
++    if (GSRasterBackend *f = fallback())
++    {
++        f->Sync(reason);
++        return;
++    }
+     Impl &d = *m_impl;
+     if (!d.hostVram || !d.hostVramSize || !d.ensure())
+         return;
+@@ -3320,6 +4045,10 @@
+ 
+ PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
+ {
++    m_impl->rasterLeave(false);
++    if (m_impl->rasterReady) m_impl->rasterReport();
++    if (GSRasterBackend *f = fallback())
++        return f->Present(request);
+     Impl &d = *m_impl;
+     PresentationFrame result{};
+     if (!d.ensure())
+@@ -3427,6 +4156,15 @@
+ 
+ bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+ {
++    m_impl->rasterLeave(true);
++    if (GSRasterBackend *f = fallback())
++        return f->ClearFramebuffer(context, rgba);
++    if (shadowActive())
++    {
++        if (m_shadow->run != 0u)
++            shadowCheck("ClearFramebuffer");
++        m_shadow->cpu->ClearFramebuffer(context, rgba);
++    }
+     Impl &d = *m_impl;
+     ++d.contentRevision;
+     if (!d.ensure() || context.frame.fbw == 0u)
+@@ -3470,6 +4208,9 @@
+ 
+ uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
++    m_impl->rasterLeave(false);
++    if (GSRasterBackend *f = fallback())
++        return f->ConsumeLocalToHostBytes(dst, maxBytes);
+     Impl &d = *m_impl;
+     if (!dst || maxBytes == 0u || d.localToHostReadPos >= d.localToHost.size())
+         return 0u;
+@@ -3482,6 +4223,9 @@
+ 
+ uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
++    m_impl->rasterLeave(false);
++    if (GSRasterBackend *f = fallback())
++        return f->ReadVram(psm, base, bw, x, y);
+     Impl &d = *m_impl;
+     if (!d.ensure())
+         return 0u;
+@@ -3500,6 +4244,18 @@
+ 
+ void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+ {
++    m_impl->rasterLeave(true);
++    if (GSRasterBackend *f = fallback())
++    {
++        f->WriteVram(psm, base, bw, x, y, value);
++        return;
++    }
++    if (shadowActive())
++    {
++        if (m_shadow->run != 0u)
++            shadowCheck("WriteVram");
++        m_shadow->cpu->WriteVram(psm, base, bw, x, y, value);
++    }
+     Impl &d = *m_impl;
+     ++d.contentRevision;
+     if (!d.ensure())
+@@ -3516,6 +4272,12 @@
+ 
+ void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
+ {
++    m_impl->rasterLeave(false);
++    if (GSRasterBackend *f = fallback())
++    {
++        f->SnapshotVram(out);
++        return;
++    }
+     Impl &d = *m_impl;
+     if (!d.ensure())
+     {
+@@ -3529,6 +4291,8 @@
+ 
+ GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
+ {
++    if (GSRasterBackend *f = fallback())
++        return f->GetTransferSnapshot();
+     const Impl &d = *m_impl;
+     GSTransferSnapshot result = d.transferState;
+     result.localToHostPendingBytes = d.localToHostReadPos < d.localToHost.size() ? d.localToHost.size() - d.localToHostReadPos : 0u;
+@@ -3537,6 +4301,9 @@
+ 
+ bool GSGpuBackend::ExportState(GSBackendState &out)
+ {
++    m_impl->rasterLeave(true);
++    if (GSRasterBackend *f = fallback())
++        { auto *a = dynamic_cast<GSBackendStateAccess *>(f); return a && a->ExportState(out); }
+     Impl &d = *m_impl;
+     if (!d.ensure())
+         return false;
+@@ -3554,6 +4321,18 @@
+ 
+ bool GSGpuBackend::ImportState(const GSBackendState &state)
+ {
++    m_impl->rasterLeave(true);
++    if (GSRasterBackend *f = fallback())
++        { auto *a = dynamic_cast<GSBackendStateAccess *>(f); return a && a->ImportState(state); }
++    if (shadowRequested())
++    {
++        if (!m_shadow)
++            m_shadow = std::make_unique<Shadow>();
++        m_shadow->state = state;
++        m_shadow->haveState = true;
++        m_shadow->pending = true;
++        m_shadow->active = false;
++    }
+     Impl &d = *m_impl;
+     if (!d.ensure())
+         return false;
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-28 14:02:33.624261513 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 00:53:13.080462875 +0000
+@@ -148,6 +148,28 @@
+         void (*Disable)(GLenum) = nullptr;
+         void (*MaxShaderCompilerThreads)(GLuint) = nullptr;
+         bool graphics = false;
++        // R2 (GS raster): pipeline grafico (opcionais; o raster so liga com todos presentes)
++        void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
++        GLenum (*CheckFramebufferStatus)(GLenum) = nullptr;
++        void (*BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
++        void (*BlendEquationSeparate)(GLenum, GLenum) = nullptr;
++        void (*BlendColor)(float, float, float, float) = nullptr;
++        void (*DepthFunc)(GLenum) = nullptr;
++        void (*DepthMask)(GLboolean) = nullptr;
++        void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
++        void (*Scissor)(GLint, GLint, GLsizei, GLsizei) = nullptr;
++        void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) = nullptr;
++        void (*VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void *) = nullptr;
++        void (*EnableVertexAttribArray)(GLuint) = nullptr;
++        void (*ActiveTexture)(GLenum) = nullptr;
++        void (*TexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
++        void (*Uniform1i)(GLint, GLint) = nullptr;
++        void (*Uniform2i)(GLint, GLint, GLint) = nullptr;
++        void (*Uniform4i)(GLint, GLint, GLint, GLint, GLint) = nullptr;
++        void (*Uniform1f)(GLint, float) = nullptr;
++        void (*Uniform2f)(GLint, float, float) = nullptr;
++        void (*Uniform4f)(GLint, float, float, float, float) = nullptr;
++        bool rasterGraphics = false;
+     };
+ 
+     class Context
+@@ -163,6 +185,7 @@
+         bool Valid() const { return m_context != nullptr; }
+         const Api &gl() const { return m_api; }
+         bool Shared() const { return m_shared; }
++        bool Gles() const { return m_gles; } // R1: OpenGL ES 3.2 through EGL (Linux)
+         void *CreateWorker() const;
+         bool MakeWorkerCurrent(void *worker) const;
+         static void DestroyWorker(void *worker);
+@@ -173,6 +196,8 @@
+         void *m_context = nullptr;
+         Api m_api;
+         bool m_shared = false;
++        bool m_gles = false;
++        void *m_surface = nullptr;
+     };
+ 
+     // blitProgram (optional): compute program that writes the frame from the buffer into the shared texture with
+@@ -181,5 +206,10 @@
+     bool PublishShared(const Api &gl, GLuint buffer, uint32_t width, uint32_t height, uint64_t renderSequence,
+                        GLuint hashProgram, GLint hashLocation, GLuint blitProgram = 0u, GLint blitLocation = -1);
+     bool SharedAvailable(const Api &gl);
++    // R1: true when a GPU context can be created here (Linux: EGL + OpenGL ES 3.2). The calling thread's current
++    // context is left as it was. False with the reason in why: the caller falls back to the CPU rasterizer.
++    bool ProbeAvailable(std::string &why);
++    // R1: true while the context must wait for the host window's EGL display (Linux, before raylib's InitWindow).
++    bool HostDisplayPending();
+     void DestroyShared(const Api &gl);
+ }
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-28 14:02:33.624088456 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 00:53:13.081646017 +0000
+@@ -7,6 +7,7 @@
+ #include <cstdio>
+ #include <mutex>
+ #include <string_view>
++#include <type_traits>
+ 
+ #if defined(_WIN32)
+ #ifndef NOMINMAX
+@@ -326,6 +327,9 @@
+         s_readingSlot = -1;
+     }
+ 
++    bool HostDisplayPending() { return false; }
++    bool ProbeAvailable(std::string &) { return true; } // Windows: unchanged (the context is created on first use)
++
+     Context::~Context()
+     {
+         Destroy();
+@@ -473,6 +477,30 @@
+             load(a.BindVertexArray, "glBindVertexArray", graphicsMissing);
+             load(a.Enable, "glEnable", graphicsMissing);
+             load(a.Disable, "glDisable", graphicsMissing);
++            {
++                std::string rasterMissing;
++                load(a.FramebufferTexture2D, "glFramebufferTexture2D", rasterMissing);
++                load(a.CheckFramebufferStatus, "glCheckFramebufferStatus", rasterMissing);
++                load(a.BlendFuncSeparate, "glBlendFuncSeparate", rasterMissing);
++                load(a.BlendEquationSeparate, "glBlendEquationSeparate", rasterMissing);
++                load(a.BlendColor, "glBlendColor", rasterMissing);
++                load(a.DepthFunc, "glDepthFunc", rasterMissing);
++                load(a.DepthMask, "glDepthMask", rasterMissing);
++                load(a.ColorMask, "glColorMask", rasterMissing);
++                load(a.Scissor, "glScissor", rasterMissing);
++                load(a.VertexAttribPointer, "glVertexAttribPointer", rasterMissing);
++                load(a.VertexAttribIPointer, "glVertexAttribIPointer", rasterMissing);
++                load(a.EnableVertexAttribArray, "glEnableVertexAttribArray", rasterMissing);
++                load(a.ActiveTexture, "glActiveTexture", rasterMissing);
++                load(a.TexStorage2D, "glTexStorage2D", rasterMissing);
++                load(a.Uniform1i, "glUniform1i", rasterMissing);
++                load(a.Uniform2i, "glUniform2i", rasterMissing);
++                load(a.Uniform4i, "glUniform4i", rasterMissing);
++                load(a.Uniform1f, "glUniform1f", rasterMissing);
++                load(a.Uniform2f, "glUniform2f", rasterMissing);
++                load(a.Uniform4f, "glUniform4f", rasterMissing);
++                a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
++            }
+             std::string imageMissing;
+             load(a.BindImageTexture, "glBindImageTexture", imageMissing);
+             std::string parallelMissing;
+@@ -538,33 +566,5 @@
+     }
+ }
+ #else
+-namespace GSGL
+-{
+-    bool PublishShared(const Api &, GLuint, uint32_t, uint32_t, uint64_t, GLuint, GLint, GLuint, GLint) { return false; }
+-    bool SharedAvailable(const Api &) { return false; }
+-    void DestroyShared(const Api &) {}
+-    Context::~Context() = default;
+-
+-    bool Context::Create(std::string &error)
+-    {
+-        error = "GPU GS backend is only implemented for Windows";
+-        return false;
+-    }
+-
+-    void *Context::CreateWorker() const { return nullptr; }
+-    bool Context::MakeWorkerCurrent(void *) const { return false; }
+-    void Context::DestroyWorker(void *) {}
+-
+-    void Context::Destroy()
+-    {
+-    }
+-}
+-namespace GSSharedPresent
+-{
+-    void CaptureHostContext() {}
+-    void RestoreHostContext() {}
+-    bool Active() { return false; }
+-    bool Acquire(Frame &) { return false; }
+-    void ShutdownHost() {}
+-}
++#include "gs_gl_egl.inc"
+ #endif
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	1970-01-01 00:00:00.000000000 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 00:53:13.081118961 +0000
+@@ -0,0 +1,906 @@
++// R1-A (R36H): GSGL::Context on Linux through EGL + OpenGL ES 3.2 (Mali-G31 on the R36H, Mesa on the PC).
++// Included by gs_gl.cpp outside Windows. The backend keeps calling the desktop names; what OpenGL ES lacks is
++// supplied here:
++//   - glGetBufferSubData  -> glMapBufferRange(READ) + memcpy
++//   - glClearBufferData   -> glBufferSubData of the repeated value
++//   - glBufferStorage     -> glBufferStorageEXT when the driver has it (else null: the backend uses plain buffers)
++//   - timer queries       -> the EXT_disjoint_timer_query entry points, or no-ops (profiling only)
++//   - GLSL 4.60 core      -> GLSL ES 3.20 (version line, precision, GS_GLES define), done in glShaderSource
++//   - SSBO binding points -> remapped per program when the driver has fewer than the 13 the shaders number
++//                            (PS2X_GS_SSBO_REMAP=1 forces it, for testing on the PC)
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstring>
++#include <map>
++#include <regex>
++#include <vector>
++
++namespace
++{
++    using EGLDisplay = void *;
++    using EGLConfig = void *;
++    using EGLContext = void *;
++    using EGLSurface = void *;
++    using EGLint = int32_t;
++    using EGLBoolean = unsigned int;
++    using EGLenum = unsigned int;
++
++    constexpr EGLint kEglNone = 0x3038;
++    constexpr EGLint kEglRenderableType = 0x3040;
++    constexpr EGLint kEglOpenglEs3Bit = 0x0040;
++    constexpr EGLint kEglSurfaceType = 0x3033;
++    constexpr EGLint kEglPbufferBit = 0x0001;
++    constexpr EGLint kEglWidth = 0x3057;
++    constexpr EGLint kEglHeight = 0x3056;
++    constexpr EGLenum kEglOpenglEsApi = 0x30A0;
++    constexpr EGLint kEglContextMajorVersion = 0x3098;
++    constexpr EGLint kEglContextMinorVersion = 0x30FB;
++    constexpr EGLint kEglExtensions = 0x3055;
++    constexpr EGLint kEglConfigId = 0x3028;
++    constexpr EGLenum kEglPlatformSurfacelessMesa = 0x31DD;
++
++    struct Egl
++    {
++        void *(*GetProcAddress)(const char *) = nullptr;
++        EGLDisplay (*GetDisplay)(void *) = nullptr;
++        EGLDisplay (*GetPlatformDisplay)(EGLenum, void *, const intptr_t *) = nullptr;
++        EGLDisplay (*GetPlatformDisplayEXT)(EGLenum, void *, const EGLint *) = nullptr;
++        EGLBoolean (*Initialize)(EGLDisplay, EGLint *, EGLint *) = nullptr;
++        EGLBoolean (*ChooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) = nullptr;
++        EGLBoolean (*GetConfigs)(EGLDisplay, EGLConfig *, EGLint, EGLint *) = nullptr;
++        EGLBoolean (*GetConfigAttrib)(EGLDisplay, EGLConfig, EGLint, EGLint *) = nullptr;
++        EGLBoolean (*BindAPI)(EGLenum) = nullptr;
++        EGLContext (*CreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *) = nullptr;
++        EGLBoolean (*DestroyContext)(EGLDisplay, EGLContext) = nullptr;
++        EGLSurface (*CreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *) = nullptr;
++        EGLBoolean (*DestroySurface)(EGLDisplay, EGLSurface) = nullptr;
++        EGLBoolean (*MakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = nullptr;
++        const char *(*QueryString)(EGLDisplay, EGLint) = nullptr;
++        EGLDisplay (*GetCurrentDisplay)() = nullptr;
++        EGLContext (*GetCurrentContext)() = nullptr;
++        EGLSurface (*GetCurrentSurface)(EGLint) = nullptr;
++        EGLBoolean (*QueryContext)(EGLDisplay, EGLContext, EGLint, EGLint *) = nullptr;
++        EGLint (*GetError)() = nullptr;
++        bool loaded = false;
++    };
++
++    Egl s_egl;
++    void *s_eglLib = nullptr;
++    void *s_glesLib = nullptr;
++    EGLDisplay s_hostDisplay = nullptr; // raylib's display (the DRM/GBM one on the R36H), captured on the main thread
++    EGLContext s_hostContext = nullptr;
++    EGLint s_hostConfigId = 0;
++    bool s_hostCaptured = false; // CaptureHostContext ran (window open), whether or not it found an EGL display
++    EGLDisplay s_display = nullptr;
++    EGLConfig s_config = nullptr;
++    bool s_surfaceless = false;
++
++    bool loadEgl()
++    {
++        if (s_egl.loaded)
++            return true;
++        s_eglLib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
++        if (!s_eglLib)
++            s_eglLib = dlopen("libEGL.so", RTLD_NOW | RTLD_GLOBAL);
++        if (!s_eglLib)
++            return false;
++        s_glesLib = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
++        if (!s_glesLib)
++            s_glesLib = dlopen("libGLESv2.so", RTLD_NOW | RTLD_GLOBAL);
++        const auto sym = [](auto &target, const char *name) { target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(dlsym(s_eglLib, name)); };
++        sym(s_egl.GetProcAddress, "eglGetProcAddress");
++        sym(s_egl.GetDisplay, "eglGetDisplay");
++        sym(s_egl.GetPlatformDisplay, "eglGetPlatformDisplay");
++        sym(s_egl.Initialize, "eglInitialize");
++        sym(s_egl.ChooseConfig, "eglChooseConfig");
++        sym(s_egl.GetConfigs, "eglGetConfigs");
++        sym(s_egl.GetConfigAttrib, "eglGetConfigAttrib");
++        sym(s_egl.BindAPI, "eglBindAPI");
++        sym(s_egl.CreateContext, "eglCreateContext");
++        sym(s_egl.DestroyContext, "eglDestroyContext");
++        sym(s_egl.CreatePbufferSurface, "eglCreatePbufferSurface");
++        sym(s_egl.DestroySurface, "eglDestroySurface");
++        sym(s_egl.MakeCurrent, "eglMakeCurrent");
++        sym(s_egl.QueryString, "eglQueryString");
++        sym(s_egl.GetCurrentDisplay, "eglGetCurrentDisplay");
++        sym(s_egl.GetCurrentContext, "eglGetCurrentContext");
++        sym(s_egl.GetCurrentSurface, "eglGetCurrentSurface");
++        sym(s_egl.QueryContext, "eglQueryContext");
++        sym(s_egl.GetError, "eglGetError");
++        if (s_egl.GetProcAddress)
++            s_egl.GetPlatformDisplayEXT = reinterpret_cast<decltype(s_egl.GetPlatformDisplayEXT)>(s_egl.GetProcAddress("eglGetPlatformDisplayEXT"));
++        s_egl.loaded = s_egl.GetProcAddress && s_egl.GetDisplay && s_egl.Initialize && s_egl.ChooseConfig && s_egl.BindAPI &&
++                       s_egl.CreateContext && s_egl.MakeCurrent && s_egl.DestroyContext && s_egl.QueryString;
++        return s_egl.loaded;
++    }
++
++    void *loadProc(const char *name)
++    {
++        void *proc = s_glesLib ? dlsym(s_glesLib, name) : nullptr;
++        if (!proc && s_egl.GetProcAddress)
++            proc = s_egl.GetProcAddress(name);
++        return proc;
++    }
++
++    template <typename T>
++    bool load(T &target, const char *name, std::string &missing)
++    {
++        target = reinterpret_cast<T>(loadProc(name));
++        if (!target)
++        {
++            missing += missing.empty() ? name : std::string(", ") + name;
++            return false;
++        }
++        return true;
++    }
++
++    bool hasExtension(const char *list, const char *name)
++    {
++        if (!list)
++            return false;
++        const size_t length = std::strlen(name);
++        for (const char *at = list; (at = std::strstr(at, name)) != nullptr; at += length)
++            if ((at == list || at[-1] == ' ') && (at[length] == ' ' || at[length] == '\0'))
++                return true;
++        return false;
++    }
++
++    // ---- desktop entry points supplied on OpenGL ES -------------------------------------------------------------
++    constexpr GSGL::GLenum kBufferSize = 0x8764;
++    constexpr GSGL::GLenum kMaxSsboBindings = 0x90DD;   // GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS
++    constexpr GSGL::GLenum kMaxComputeSsbo = 0x90DB;    // GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS
++    constexpr GSGL::GLenum kMaxSsboBlockSize = 0x90DE;
++
++    struct Real
++    {
++        void (*BindBuffer)(GSGL::GLenum, GSGL::GLuint) = nullptr;
++        void (*BindBufferBase)(GSGL::GLenum, GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*BindBufferRange)(GSGL::GLenum, GSGL::GLuint, GSGL::GLuint, GSGL::GLintptr, GSGL::GLsizeiptr) = nullptr;
++        void *(*MapBufferRange)(GSGL::GLenum, GSGL::GLintptr, GSGL::GLsizeiptr, GSGL::GLbitfield) = nullptr;
++        GSGL::GLboolean (*UnmapBuffer)(GSGL::GLenum) = nullptr;
++        void (*BufferSubData)(GSGL::GLenum, GSGL::GLintptr, GSGL::GLsizeiptr, const void *) = nullptr;
++        void (*GetBufferParameteri64v)(GSGL::GLenum, GSGL::GLenum, int64_t *) = nullptr;
++        void (*GetIntegerv)(GSGL::GLenum, GSGL::GLint *) = nullptr;
++        void (*ShaderSource)(GSGL::GLuint, GSGL::GLsizei, const GSGL::GLchar *const *, const GSGL::GLint *) = nullptr;
++        void (*AttachShader)(GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*LinkProgram)(GSGL::GLuint) = nullptr;
++        void (*UseProgram)(GSGL::GLuint) = nullptr;
++        void (*DeleteProgram)(GSGL::GLuint) = nullptr;
++        void (*DeleteShader)(GSGL::GLuint) = nullptr;
++        void (*DispatchCompute)(GSGL::GLuint, GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*DrawArrays)(GSGL::GLenum, GSGL::GLint, GSGL::GLsizei) = nullptr;
++        void (*ProgramBinary)(GSGL::GLuint, GSGL::GLenum, const void *, GSGL::GLsizei) = nullptr;
++        void (*GetProgramBinary)(GSGL::GLuint, GSGL::GLsizei, GSGL::GLsizei *, GSGL::GLenum *, void *) = nullptr;
++        void (*GetQueryObjectui64v)(GSGL::GLuint, GSGL::GLenum, GSGL::GLuint64 *) = nullptr;
++    };
++    Real s_real;
++
++    // SSBO binding remap (only when the driver has fewer binding points than the shaders number, or forced).
++    bool s_remap = false;
++    struct LogicalBinding
++    {
++        GSGL::GLuint buffer = 0;
++        GSGL::GLintptr offset = 0;
++        GSGL::GLsizeiptr size = 0; // 0: whole buffer
++    };
++    std::array<LogicalBinding, 32> s_logical{};
++    std::map<GSGL::GLuint, std::vector<uint8_t>> s_shaderMaps;  // shader -> logical binding of each physical slot
++    std::map<GSGL::GLuint, std::vector<uint8_t>> s_programMaps; // program -> the same, after linking
++    std::map<GSGL::GLuint, std::vector<GSGL::GLuint>> s_attached;
++    GSGL::GLuint s_currentProgram = 0;
++
++    std::string translateSource(const std::string &in, std::vector<uint8_t> *remap)
++    {
++        std::string out = in;
++        const std::string desktop = "#version 460 core";
++        const size_t at = out.find(desktop);
++        if (at != std::string::npos)
++        {
++            size_t lineEnd = out.find('\n', at);
++            lineEnd = lineEnd == std::string::npos ? out.size() : lineEnd + 1u;
++            // #extension lines must precede the precision statements.
++            size_t insertAt = lineEnd;
++            while (out.compare(insertAt, 10, "#extension") == 0)
++            {
++                const size_t next = out.find('\n', insertAt);
++                insertAt = next == std::string::npos ? out.size() : next + 1u;
++            }
++            {
++                static const bool fragStruct = [] { const char *v = std::getenv("PS2X_GS_FRAG_STRUCT"); return v && *v == '1'; }();
++                out.insert(insertAt, std::string("#define GS_GLES 1\n") + (fragStruct ? "#define GS_FRAG_STRUCT 1\n" : "") +
++                                         "precision highp float;\nprecision highp int;\nprecision highp image2D;\n");
++            }
++            out.replace(at, desktop.size(), "#version 320 es");
++            // Mali's compiler rejects passing an element of a readonly buffer straight to a function ("Function call
++            // discards 'readonly' access qualifier", S0001). readonly is only a hint: drop it from buffer blocks.
++            static const std::regex readonlyBuffer(R"(\)\s*readonly\s+buffer)");
++            out = std::regex_replace(out, readonlyBuffer, ") buffer");
++            // Mali-G31 allows at most 128 invocations per work group (local_size_x 256 and 16x16 are refused:
++            // S0059 / "Max number of total work group invocations exceeded"). Halve the group and run the original
++            // main twice per invocation, with the local/global ids of each half. Valid because these shaders use no
++            // barrier() or shared memory (checked: only the desktop image-hash shader does, and it is not built here).
++            static const std::regex wg1(R"(layout\s*\(\s*local_size_x\s*=\s*256\s*\)\s*in\s*;)");
++            static const std::regex wg2(R"(layout\s*\(\s*local_size_x\s*=\s*16\s*,\s*local_size_y\s*=\s*16\s*\)\s*in\s*;)");
++            int mode = 0;
++            if (std::regex_search(out, wg1))
++            {
++                mode = 1;
++                out = std::regex_replace(out, wg1, "layout(local_size_x = 128) in;");
++            }
++            else if (std::regex_search(out, wg2))
++            {
++                mode = 2;
++                out = std::regex_replace(out, wg2, "layout(local_size_x = 16, local_size_y = 8) in;");
++            }
++            if (mode != 0 && out.find("barrier()") == std::string::npos)
++            {
++                static const std::regex localId(R"(\bgl_LocalInvocationID\b)");
++                static const std::regex globalId(R"(\bgl_GlobalInvocationID\b)");
++                static const std::regex mainFn(R"(\bvoid\s+main\s*\(\s*\))");
++                out = std::regex_replace(out, localId, "gsLocal");
++                out = std::regex_replace(out, globalId, "gsGlobal");
++                out = std::regex_replace(out, mainFn, "void gsMain()");
++                const size_t declAt = out.find("precision highp image2D;\n");
++                if (declAt != std::string::npos)
++                    out.insert(declAt + std::strlen("precision highp image2D;\n"), "uvec3 gsLocal;\nuvec3 gsGlobal;\n");
++                if (mode == 1)
++                    out += "\nvoid main()\n{\n    for (uint r = 0u; r < 2u; ++r)\n    {\n"
++                           "        gsLocal = uvec3(gl_LocalInvocationID.x + r * 128u, gl_LocalInvocationID.yz);\n"
++                           "        gsGlobal = uvec3(gl_WorkGroupID.x * 256u + gsLocal.x, gl_GlobalInvocationID.yz);\n"
++                           "        gsMain();\n    }\n}\n";
++                else
++                    out += "\nvoid main()\n{\n    for (uint r = 0u; r < 2u; ++r)\n    {\n"
++                           "        gsLocal = uvec3(gl_LocalInvocationID.x, gl_LocalInvocationID.y + r * 8u, gl_LocalInvocationID.z);\n"
++                           "        gsGlobal = uvec3(gl_GlobalInvocationID.x, gl_WorkGroupID.y * 16u + gsLocal.y, gl_GlobalInvocationID.z);\n"
++                           "        gsMain();\n    }\n}\n";
++            }
++            else if (mode != 0)
++                std::fprintf(stderr, "[gs-gles] shader with barrier(): work group left at its size\n");
++        }
++        if (remap)
++        {
++            // "layout(std430, binding = N) ... buffer": number the blocks this shader declares 0, 1, 2... in the
++            // order of their logical binding.
++            static const std::regex blockRe(R"(layout\s*\(\s*std430\s*,\s*binding\s*=\s*(\d+)\s*\))");
++            std::vector<uint8_t> logical;
++            for (auto it = std::sregex_iterator(out.begin(), out.end(), blockRe); it != std::sregex_iterator(); ++it)
++                logical.push_back(static_cast<uint8_t>(std::stoi((*it)[1].str())));
++            std::sort(logical.begin(), logical.end());
++            logical.erase(std::unique(logical.begin(), logical.end()), logical.end());
++            std::string rewritten;
++            size_t last = 0u;
++            for (auto it = std::sregex_iterator(out.begin(), out.end(), blockRe); it != std::sregex_iterator(); ++it)
++            {
++                const uint8_t value = static_cast<uint8_t>(std::stoi((*it)[1].str()));
++                const size_t physical = static_cast<size_t>(std::find(logical.begin(), logical.end(), value) - logical.begin());
++                rewritten.append(out, last, static_cast<size_t>(it->position()) - last);
++                rewritten += "layout(std430, binding = " + std::to_string(physical) + ")";
++                last = static_cast<size_t>(it->position() + it->length());
++            }
++            rewritten.append(out, last, std::string::npos);
++            out.swap(rewritten);
++            *remap = std::move(logical);
++        }
++        return out;
++    }
++
++    void shimShaderSource(GSGL::GLuint shader, GSGL::GLsizei count, const GSGL::GLchar *const *strings, const GSGL::GLint *lengths)
++    {
++        std::string source;
++        for (GSGL::GLsizei i = 0; i < count; ++i)
++            source += lengths && lengths[i] >= 0 ? std::string(strings[i], static_cast<size_t>(lengths[i])) : std::string(strings[i]);
++        std::vector<uint8_t> map;
++        const std::string text = translateSource(source, s_remap ? &map : nullptr);
++        if (s_remap)
++            s_shaderMaps[shader] = std::move(map);
++        if (const char *dump = std::getenv("PS2X_GS_GLES_DUMP"))
++        {
++            static int index = 0;
++            const std::string path = std::string(dump) + "_" + std::to_string(index++) + ".glsl";
++            if (FILE *file = std::fopen(path.c_str(), "wb"))
++            {
++                std::fwrite(text.data(), 1, text.size(), file);
++                std::fclose(file);
++            }
++        }
++        const GSGL::GLchar *pointer = text.c_str();
++        s_real.ShaderSource(shader, 1, &pointer, nullptr);
++    }
++
++    void shimAttachShader(GSGL::GLuint program, GSGL::GLuint shader)
++    {
++        s_attached[program].push_back(shader);
++        s_real.AttachShader(program, shader);
++    }
++
++    void shimLinkProgram(GSGL::GLuint program)
++    {
++        if (s_remap)
++        {
++            std::vector<uint8_t> map;
++            for (GSGL::GLuint shader : s_attached[program])
++            {
++                const auto found = s_shaderMaps.find(shader);
++                if (found == s_shaderMaps.end())
++                    continue;
++                if (!map.empty() && map != found->second)
++                    std::fprintf(stderr, "[gs-gles] program %u: stages number their SSBOs differently\n", program);
++                if (map.empty())
++                    map = found->second;
++            }
++            s_programMaps[program] = std::move(map);
++        }
++        s_attached.erase(program);
++        s_real.LinkProgram(program);
++    }
++
++    void shimDeleteShader(GSGL::GLuint shader)
++    {
++        s_shaderMaps.erase(shader);
++        s_real.DeleteShader(shader);
++    }
++
++    void shimDeleteProgram(GSGL::GLuint program)
++    {
++        s_programMaps.erase(program);
++        if (s_currentProgram == program)
++            s_currentProgram = 0;
++        s_real.DeleteProgram(program);
++    }
++
++    void shimUseProgram(GSGL::GLuint program)
++    {
++        s_currentProgram = program;
++        s_real.UseProgram(program);
++    }
++
++    void applyBindings()
++    {
++        const auto found = s_programMaps.find(s_currentProgram);
++        if (found == s_programMaps.end())
++            return;
++        for (size_t physical = 0; physical < found->second.size(); ++physical)
++        {
++            const LogicalBinding &b = s_logical[found->second[physical]];
++            if (b.size > 0)
++                s_real.BindBufferRange(GSGL::kShaderStorageBuffer, static_cast<GSGL::GLuint>(physical), b.buffer, b.offset, b.size);
++            else
++                s_real.BindBufferBase(GSGL::kShaderStorageBuffer, static_cast<GSGL::GLuint>(physical), b.buffer);
++        }
++    }
++
++    void shimBindBufferBase(GSGL::GLenum target, GSGL::GLuint index, GSGL::GLuint buffer)
++    {
++        if (target != GSGL::kShaderStorageBuffer || index >= s_logical.size())
++            return s_real.BindBufferBase(target, index, buffer);
++        s_logical[index] = {buffer, 0, 0};
++        s_real.BindBuffer(target, buffer); // glBindBufferBase also binds the generic point
++    }
++
++    void shimBindBufferRange(GSGL::GLenum target, GSGL::GLuint index, GSGL::GLuint buffer, GSGL::GLintptr offset, GSGL::GLsizeiptr size)
++    {
++        if (target != GSGL::kShaderStorageBuffer || index >= s_logical.size())
++            return s_real.BindBufferRange(target, index, buffer, offset, size);
++        s_logical[index] = {buffer, offset, size};
++        s_real.BindBuffer(target, buffer);
++    }
++
++    void shimDispatchCompute(GSGL::GLuint x, GSGL::GLuint y, GSGL::GLuint z)
++    {
++        applyBindings();
++        s_real.DispatchCompute(x, y, z);
++    }
++
++    void shimDrawArrays(GSGL::GLenum mode, GSGL::GLint first, GSGL::GLsizei count)
++    {
++        applyBindings();
++        s_real.DrawArrays(mode, first, count);
++    }
++
++    // Program binaries cannot carry the remap table: with remapping on, the cache always misses (the backend compiles).
++    void shimProgramBinary(GSGL::GLuint, GSGL::GLenum, const void *, GSGL::GLsizei) {}
++    void shimGetProgramBinary(GSGL::GLuint, GSGL::GLsizei, GSGL::GLsizei *written, GSGL::GLenum *format, void *)
++    {
++        if (written)
++            *written = 0;
++        if (format)
++            *format = 0;
++    }
++
++    void shimGetBufferSubData(GSGL::GLenum target, GSGL::GLintptr offset, GSGL::GLsizeiptr size, void *data)
++    {
++        if (size <= 0)
++            return;
++        constexpr GSGL::GLbitfield kRead = GSGL::kMapReadBit;
++        if (const void *mapped = s_real.MapBufferRange(target, offset, size, kRead))
++        {
++            std::memcpy(data, mapped, static_cast<size_t>(size));
++            s_real.UnmapBuffer(target);
++        }
++        else
++            std::memset(data, 0, static_cast<size_t>(size));
++    }
++
++    void shimClearBufferData(GSGL::GLenum target, GSGL::GLenum, GSGL::GLenum, GSGL::GLenum, const void *data)
++    {
++        int64_t size = 0;
++        s_real.GetBufferParameteri64v(target, kBufferSize, &size);
++        if (size <= 0)
++            return;
++        uint32_t value = 0u;
++        if (data)
++            std::memcpy(&value, data, 4u);
++        std::vector<uint32_t> words(static_cast<size_t>((size + 3) / 4), value);
++        s_real.BufferSubData(target, 0, static_cast<GSGL::GLsizeiptr>(size), words.data());
++    }
++
++    // R1 (diagnosis, PS2X_GS_GL_CHECK=1): glGetError after the calls that matter, first 60 errors logged by name.
++    GSGL::GLenum (*s_getError)() = nullptr;
++    int s_glErrors = 0;
++    uint64_t s_glCalls = 0;
++    void glCheck(const char *name)
++    {
++        ++s_glCalls;
++        const GSGL::GLenum err = s_getError();
++        if (err != 0u && s_glErrors < 60)
++        {
++            ++s_glErrors;
++            std::fprintf(stderr, "[gs-glcheck] %s -> GL error 0x%x (call %llu)\n", name, err, (unsigned long long)s_glCalls);
++            std::fflush(stderr);
++        }
++    }
++    struct Checked
++    {
++        void (*DispatchCompute)(GSGL::GLuint, GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*BindBufferRange)(GSGL::GLenum, GSGL::GLuint, GSGL::GLuint, GSGL::GLintptr, GSGL::GLsizeiptr) = nullptr;
++        void (*BindBufferBase)(GSGL::GLenum, GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*BufferData)(GSGL::GLenum, GSGL::GLsizeiptr, const void *, GSGL::GLenum) = nullptr;
++        void (*BufferSubData)(GSGL::GLenum, GSGL::GLintptr, GSGL::GLsizeiptr, const void *) = nullptr;
++        void (*CopyBufferSubData)(GSGL::GLenum, GSGL::GLenum, GSGL::GLintptr, GSGL::GLintptr, GSGL::GLsizeiptr) = nullptr;
++        void (*UseProgram)(GSGL::GLuint) = nullptr;
++        void (*Uniform4ui)(GSGL::GLint, GSGL::GLuint, GSGL::GLuint, GSGL::GLuint, GSGL::GLuint) = nullptr;
++        void (*Uniform1uiv)(GSGL::GLint, GSGL::GLsizei, const GSGL::GLuint *) = nullptr;
++        void (*MemBarrier)(GSGL::GLbitfield) = nullptr;
++        void *(*MapBufferRange)(GSGL::GLenum, GSGL::GLintptr, GSGL::GLsizeiptr, GSGL::GLbitfield) = nullptr;
++        GSGL::GLsync (*FenceSync)(GSGL::GLenum, GSGL::GLbitfield) = nullptr;
++    };
++    Checked s_checked;
++    void ckDispatch(GSGL::GLuint x, GSGL::GLuint y, GSGL::GLuint z) { s_checked.DispatchCompute(x, y, z); glCheck(x > 65535u ? "glDispatchCompute(x>65535)" : "glDispatchCompute"); }
++    void ckBindRange(GSGL::GLenum t, GSGL::GLuint i, GSGL::GLuint b, GSGL::GLintptr o, GSGL::GLsizeiptr n)
++    {
++        s_checked.BindBufferRange(t, i, b, o, n);
++        ++s_glCalls;
++        const GSGL::GLenum err = s_getError();
++        if (err != 0u && s_glErrors < 60)
++        {
++            ++s_glErrors;
++            std::fprintf(stderr, "[gs-glcheck] glBindBufferRange(index %u, offset %lld, size %lld) -> GL error 0x%x\n", i, (long long)o, (long long)n, err);
++        }
++    }
++    void ckBindBase(GSGL::GLenum t, GSGL::GLuint i, GSGL::GLuint b) { s_checked.BindBufferBase(t, i, b); glCheck("glBindBufferBase"); }
++    void ckBufferData(GSGL::GLenum t, GSGL::GLsizeiptr n, const void *d, GSGL::GLenum u) { s_checked.BufferData(t, n, d, u); glCheck("glBufferData"); }
++    void ckBufferSubData(GSGL::GLenum t, GSGL::GLintptr o, GSGL::GLsizeiptr n, const void *d) { s_checked.BufferSubData(t, o, n, d); glCheck("glBufferSubData"); }
++    void ckCopy(GSGL::GLenum a, GSGL::GLenum b, GSGL::GLintptr o1, GSGL::GLintptr o2, GSGL::GLsizeiptr n) { s_checked.CopyBufferSubData(a, b, o1, o2, n); glCheck("glCopyBufferSubData"); }
++    void ckUse(GSGL::GLuint p) { s_checked.UseProgram(p); glCheck("glUseProgram"); }
++    void ckU4(GSGL::GLint l, GSGL::GLuint a, GSGL::GLuint b, GSGL::GLuint c, GSGL::GLuint d) { s_checked.Uniform4ui(l, a, b, c, d); glCheck("glUniform4ui"); }
++    void ckU1v(GSGL::GLint l, GSGL::GLsizei n, const GSGL::GLuint *v) { s_checked.Uniform1uiv(l, n, v); glCheck("glUniform1uiv"); }
++    void ckBarrier(GSGL::GLbitfield b) { s_checked.MemBarrier(b); glCheck("glMemoryBarrier"); }
++    void *ckMap(GSGL::GLenum t, GSGL::GLintptr o, GSGL::GLsizeiptr n, GSGL::GLbitfield f) { void *p = s_checked.MapBufferRange(t, o, n, f); glCheck(p ? "glMapBufferRange" : "glMapBufferRange(null)"); return p; }
++    GSGL::GLsync ckFence(GSGL::GLenum c, GSGL::GLbitfield f) { GSGL::GLsync s = s_checked.FenceSync(c, f); glCheck("glFenceSync"); return s; }
++
++    void shimQueryCounter(GSGL::GLuint, GSGL::GLenum) {}
++    void shimGetQueryObjectui64v(GSGL::GLuint query, GSGL::GLenum pname, GSGL::GLuint64 *value)
++    {
++        if (s_real.GetQueryObjectui64v)
++            return s_real.GetQueryObjectui64v(query, pname, value);
++        if (value)
++            *value = pname == GSGL::kQueryResultAvailable ? 1u : 0u;
++    }
++}
++
++namespace GSSharedPresent
++{
++    // Called on the main thread right after raylib's InitWindow: remember its EGL display (the DRM/GBM display on
++    // the R36H; a second display of our own would not be backed by the card), context and config.
++    void CaptureHostContext()
++    {
++        s_hostCaptured = true;
++        if (!loadEgl() || !s_egl.GetCurrentDisplay || !s_egl.GetCurrentContext)
++            return;
++        s_hostDisplay = s_egl.GetCurrentDisplay();
++        s_hostContext = s_egl.GetCurrentContext();
++        if (s_hostDisplay && s_hostContext && s_egl.QueryContext)
++            s_egl.QueryContext(s_hostDisplay, s_hostContext, kEglConfigId, &s_hostConfigId);
++        if (s_hostDisplay)
++            std::fprintf(stderr, "[gs-gles] host EGL display captured (config %d)\n", s_hostConfigId);
++    }
++    void RestoreHostContext() {}
++    bool Active() { return false; }
++    bool Acquire(Frame &) { return false; }
++    void ShutdownHost() {}
++}
++
++namespace GSGL
++{
++    bool PublishShared(const Api &, GLuint, uint32_t, uint32_t, uint64_t, GLuint, GLint, GLuint, GLint) { return false; }
++    bool SharedAvailable(const Api &) { return false; }
++    void DestroyShared(const Api &) {}
++
++    bool HostDisplayPending()
++    {
++        // Until the window opens (raylib's InitWindow captures its display) a DRM build has no usable display yet;
++        // after 10 s without a window (headless) Create tries a display of its own and a failure is final.
++        static const auto firstAsk = std::chrono::steady_clock::now();
++        return !s_hostCaptured && loadEgl() && std::chrono::steady_clock::now() - firstAsk < std::chrono::seconds(10);
++    }
++
++    bool ProbeAvailable(std::string &why)
++    {
++        if (!loadEgl())
++        {
++            why = "libEGL not available";
++            return false;
++        }
++        // Before the window opens there is nothing to probe on the R36H (no display yet): decide on first use, where a
++        // failure hands the work to the CPU rasterizer (GSGpuBackend::fallback).
++        if (!s_hostCaptured)
++            return true;
++        // Keep whatever is current on this thread (raylib's context on the main thread) and put it back afterwards.
++        EGLDisplay display = s_egl.GetCurrentDisplay ? s_egl.GetCurrentDisplay() : nullptr;
++        EGLContext context = s_egl.GetCurrentContext ? s_egl.GetCurrentContext() : nullptr;
++        EGLSurface draw = s_egl.GetCurrentSurface ? s_egl.GetCurrentSurface(0x3059) : nullptr; // EGL_DRAW
++        EGLSurface read = s_egl.GetCurrentSurface ? s_egl.GetCurrentSurface(0x305A) : nullptr; // EGL_READ
++        bool ok = false;
++        {
++            Context probe;
++            ok = probe.Create(why);
++        }
++        if (display && context)
++            s_egl.MakeCurrent(display, draw, read, context);
++        return ok;
++    }
++
++    Context::~Context()
++    {
++        Destroy();
++    }
++
++    bool Context::Create(std::string &error)
++    {
++        Destroy();
++        if (!loadEgl())
++        {
++            error = "libEGL not available";
++            return false;
++        }
++        EGLDisplay display = s_hostDisplay;
++        const char *origin = "host";
++        if (const char *hostOnly = std::getenv("PS2X_GS_EGL_HOST_ONLY"); !display && hostOnly && *hostOnly == '1')
++        {
++            error = "no host EGL display (PS2X_GS_EGL_HOST_ONLY=1, test of the R36H path)";
++            return false;
++        }
++        if (!display && !s_hostCaptured)
++        {
++            // The window is not open yet (R36H: raylib's DRM/GBM display does not exist yet). Wait up to 10 s for it
++            // before trying a display of our own (headless runs on the PC never open a window).
++            static const auto firstTry = std::chrono::steady_clock::now();
++            if (std::chrono::steady_clock::now() - firstTry < std::chrono::seconds(10))
++            {
++                error = "window not open yet";
++                return false;
++            }
++        }
++        if (!display)
++        {
++            // No raylib EGL display (desktop GLFW build, headless runs): Mesa's surfaceless platform, else the default.
++            if (s_egl.GetPlatformDisplay)
++                display = s_egl.GetPlatformDisplay(kEglPlatformSurfacelessMesa, nullptr, nullptr);
++            if (!display && s_egl.GetPlatformDisplayEXT)
++                display = s_egl.GetPlatformDisplayEXT(kEglPlatformSurfacelessMesa, nullptr, nullptr);
++            origin = "surfaceless";
++            if (!display)
++            {
++                display = s_egl.GetDisplay(nullptr);
++                origin = "default";
++            }
++            EGLint major = 0, minor = 0;
++            if (!display || !s_egl.Initialize(display, &major, &minor))
++            {
++                error = "eglInitialize failed";
++                return false;
++            }
++        }
++        const char *extensions = s_egl.QueryString(display, kEglExtensions);
++        s_surfaceless = hasExtension(extensions, "EGL_KHR_surfaceless_context");
++        if (const char *forcePbuffer = std::getenv("PS2X_GS_EGL_PBUFFER"); forcePbuffer && *forcePbuffer == '1')
++            s_surfaceless = false;
++        if (!s_egl.BindAPI(kEglOpenglEsApi))
++        {
++            error = "eglBindAPI(OpenGL ES) failed";
++            return false;
++        }
++        const EGLint configAttributes[] = {kEglRenderableType, kEglOpenglEs3Bit, kEglSurfaceType, s_surfaceless ? 0 : kEglPbufferBit, kEglNone};
++        EGLConfig config = nullptr;
++        EGLint count = 0;
++        if (!s_egl.ChooseConfig(display, configAttributes, &config, 1, &count) || count < 1)
++        {
++            error = "no OpenGL ES 3 EGL config";
++            return false;
++        }
++        // Share with raylib's context when it is on the same display (lets the frame be handed over as a texture later).
++        EGLContext shareWith = nullptr;
++        if (display == s_hostDisplay && s_hostContext)
++        {
++            const char *share = std::getenv("PS2X_GS_EGL_SHARE");
++            if (!(share && *share == '0'))
++                shareWith = s_hostContext;
++        }
++        const EGLint contextAttributes[] = {kEglContextMajorVersion, 3, kEglContextMinorVersion, 2, kEglNone};
++        EGLContext context = s_egl.CreateContext(display, config, shareWith, contextAttributes);
++        if (!context && shareWith)
++        {
++            std::fprintf(stderr, "[gs-gles] shared context refused (0x%x); creating an unshared one\n", s_egl.GetError ? s_egl.GetError() : 0);
++            shareWith = nullptr;
++            context = s_egl.CreateContext(display, config, nullptr, contextAttributes);
++        }
++        if (!context)
++        {
++            error = "OpenGL ES 3.2 context unavailable";
++            return false;
++        }
++        EGLSurface surface = nullptr;
++        if (!s_surfaceless)
++        {
++            const EGLint pbufferAttributes[] = {kEglWidth, 16, kEglHeight, 16, kEglNone};
++            surface = s_egl.CreatePbufferSurface ? s_egl.CreatePbufferSurface(display, config, pbufferAttributes) : nullptr;
++            if (!surface)
++            {
++                s_egl.DestroyContext(display, context);
++                error = "eglCreatePbufferSurface failed and no surfaceless contexts";
++                return false;
++            }
++        }
++        if (!s_egl.MakeCurrent(display, surface, surface, context))
++        {
++            if (surface)
++                s_egl.DestroySurface(display, surface);
++            s_egl.DestroyContext(display, context);
++            error = "eglMakeCurrent failed";
++            return false;
++        }
++        s_display = display;
++        s_config = config;
++        m_context = context;
++        m_surface = surface;
++        m_dc = display;
++        m_gles = true;
++        m_shared = false; // no shared-texture presentation yet: frames go through RAM
++
++        std::string missing;
++        Api &a = m_api;
++        load(a.GenBuffers, "glGenBuffers", missing);
++        load(a.DeleteBuffers, "glDeleteBuffers", missing);
++        load(a.BindBuffer, "glBindBuffer", missing);
++        load(a.BufferData, "glBufferData", missing);
++        load(a.BufferSubData, "glBufferSubData", missing);
++        load(a.BindBufferBase, "glBindBufferBase", missing);
++        load(a.BindBufferRange, "glBindBufferRange", missing);
++        load(a.CopyBufferSubData, "glCopyBufferSubData", missing);
++        load(a.MapBufferRange, "glMapBufferRange", missing);
++        load(a.UnmapBuffer, "glUnmapBuffer", missing);
++        load(a.GenQueries, "glGenQueries", missing);
++        load(a.DeleteQueries, "glDeleteQueries", missing);
++        load(a.BeginQuery, "glBeginQuery", missing);
++        load(a.EndQuery, "glEndQuery", missing);
++        load(a.CreateShader, "glCreateShader", missing);
++        load(a.ShaderSource, "glShaderSource", missing);
++        load(a.CompileShader, "glCompileShader", missing);
++        load(a.GetShaderiv, "glGetShaderiv", missing);
++        load(a.GetShaderInfoLog, "glGetShaderInfoLog", missing);
++        load(a.DeleteShader, "glDeleteShader", missing);
++        load(a.CreateProgram, "glCreateProgram", missing);
++        load(a.AttachShader, "glAttachShader", missing);
++        load(a.LinkProgram, "glLinkProgram", missing);
++        load(a.GetProgramiv, "glGetProgramiv", missing);
++        load(a.GetProgramInfoLog, "glGetProgramInfoLog", missing);
++        load(a.ProgramParameteri, "glProgramParameteri", missing);
++        load(a.GetProgramBinary, "glGetProgramBinary", missing);
++        load(a.ProgramBinary, "glProgramBinary", missing);
++        load(a.DeleteProgram, "glDeleteProgram", missing);
++        load(a.UseProgram, "glUseProgram", missing);
++        load(a.GetUniformLocation, "glGetUniformLocation", missing);
++        load(a.Uniform1ui, "glUniform1ui", missing);
++        load(a.Uniform4ui, "glUniform4ui", missing);
++        load(a.Uniform1uiv, "glUniform1uiv", missing);
++        load(a.DispatchCompute, "glDispatchCompute", missing);
++        load(a.MemBarrier, "glMemoryBarrier", missing);
++        load(a.FenceSync, "glFenceSync", missing);
++        load(a.ClientWaitSync, "glClientWaitSync", missing);
++        load(a.DeleteSync, "glDeleteSync", missing);
++        load(a.Finish, "glFinish", missing);
++        load(a.Flush, "glFlush", missing);
++        load(a.GetError, "glGetError", missing);
++        load(a.GetString, "glGetString", missing);
++        load(a.GetInteger64v, "glGetInteger64v", missing);
++        load(a.GenTextures, "glGenTextures", missing);
++        load(a.DeleteTextures, "glDeleteTextures", missing);
++        load(a.BindTexture, "glBindTexture", missing);
++        load(a.TexParameteri, "glTexParameteri", missing);
++        load(a.TexImage2D, "glTexImage2D", missing);
++        load(a.TexSubImage2D, "glTexSubImage2D", missing);
++        load(s_real.GetBufferParameteri64v, "glGetBufferParameteri64v", missing);
++        load(s_real.GetIntegerv, "glGetIntegerv", missing);
++        {
++            std::string optional;
++            load(a.BufferStorage, "glBufferStorageEXT", optional);
++            const char *storage = std::getenv("PS2X_GS_BUFFER_STORAGE");
++            if (storage && *storage == '0')
++                a.BufferStorage = nullptr;
++            load(a.BindImageTexture, "glBindImageTexture", optional);
++            load(s_real.GetQueryObjectui64v, "glGetQueryObjectui64vEXT", optional);
++            load(a.MaxShaderCompilerThreads, "glMaxShaderCompilerThreadsKHR", optional);
++            // The fragment-shader rasterizer needs GL_ARB_fragment_shader_interlock (desktop only): compute renderer.
++            load(a.GenFramebuffers, "glGenFramebuffers", optional);
++            load(a.DeleteFramebuffers, "glDeleteFramebuffers", optional);
++            load(a.BindFramebuffer, "glBindFramebuffer", optional);
++            load(a.FramebufferParameteri, "glFramebufferParameteri", optional);
++            load(a.Viewport, "glViewport", optional);
++            load(a.DrawArrays, "glDrawArrays", optional);
++            load(a.GenVertexArrays, "glGenVertexArrays", optional);
++            load(a.DeleteVertexArrays, "glDeleteVertexArrays", optional);
++            load(a.BindVertexArray, "glBindVertexArray", optional);
++            load(a.Enable, "glEnable", optional);
++            load(a.Disable, "glDisable", optional);
++            {
++                std::string rasterMissing;
++                load(a.FramebufferTexture2D, "glFramebufferTexture2D", rasterMissing);
++                load(a.CheckFramebufferStatus, "glCheckFramebufferStatus", rasterMissing);
++                load(a.BlendFuncSeparate, "glBlendFuncSeparate", rasterMissing);
++                load(a.BlendEquationSeparate, "glBlendEquationSeparate", rasterMissing);
++                load(a.BlendColor, "glBlendColor", rasterMissing);
++                load(a.DepthFunc, "glDepthFunc", rasterMissing);
++                load(a.DepthMask, "glDepthMask", rasterMissing);
++                load(a.ColorMask, "glColorMask", rasterMissing);
++                load(a.Scissor, "glScissor", rasterMissing);
++                load(a.VertexAttribPointer, "glVertexAttribPointer", rasterMissing);
++                load(a.VertexAttribIPointer, "glVertexAttribIPointer", rasterMissing);
++                load(a.EnableVertexAttribArray, "glEnableVertexAttribArray", rasterMissing);
++                load(a.ActiveTexture, "glActiveTexture", rasterMissing);
++                load(a.TexStorage2D, "glTexStorage2D", rasterMissing);
++                load(a.Uniform1i, "glUniform1i", rasterMissing);
++                load(a.Uniform2i, "glUniform2i", rasterMissing);
++                load(a.Uniform4i, "glUniform4i", rasterMissing);
++                load(a.Uniform1f, "glUniform1f", rasterMissing);
++                load(a.Uniform2f, "glUniform2f", rasterMissing);
++                load(a.Uniform4f, "glUniform4f", rasterMissing);
++                a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
++            }
++            a.graphics = false;
++        }
++        if (!missing.empty())
++        {
++            error = "missing OpenGL ES functions: " + missing;
++            Destroy();
++            return false;
++        }
++
++        // Desktop-only entry points, supplied.
++        s_real.BindBuffer = a.BindBuffer;
++        s_real.BindBufferBase = a.BindBufferBase;
++        s_real.BindBufferRange = a.BindBufferRange;
++        s_real.MapBufferRange = a.MapBufferRange;
++        s_real.UnmapBuffer = a.UnmapBuffer;
++        s_real.BufferSubData = a.BufferSubData;
++        s_real.ShaderSource = a.ShaderSource;
++        s_real.AttachShader = a.AttachShader;
++        s_real.LinkProgram = a.LinkProgram;
++        s_real.UseProgram = a.UseProgram;
++        s_real.DeleteProgram = a.DeleteProgram;
++        s_real.DeleteShader = a.DeleteShader;
++        s_real.DispatchCompute = a.DispatchCompute;
++        s_real.DrawArrays = a.DrawArrays;
++        s_real.ProgramBinary = a.ProgramBinary;
++        s_real.GetProgramBinary = a.GetProgramBinary;
++        a.GetBufferSubData = shimGetBufferSubData;
++        a.ClearBufferData = shimClearBufferData;
++        a.QueryCounter = shimQueryCounter;
++        a.GetQueryObjectui64v = shimGetQueryObjectui64v;
++        a.ShaderSource = shimShaderSource;
++        a.AttachShader = shimAttachShader;
++        a.LinkProgram = shimLinkProgram;
++
++        GLint bindings = 0, computeBlocks = 0, ssboAlign = 0;
++        s_real.GetIntegerv(0x90DF, &ssboAlign); // GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT
++        std::fprintf(stderr, "[gs-gles] SSBO offset alignment %d\n", ssboAlign);
++        s_real.GetIntegerv(kMaxSsboBindings, &bindings);
++        s_real.GetIntegerv(kMaxComputeSsbo, &computeBlocks);
++        int64_t blockSize = 0;
++        a.GetInteger64v(kMaxSsboBlockSize, &blockSize);
++        const char *forceRemap = std::getenv("PS2X_GS_SSBO_REMAP");
++        s_remap = bindings < 13 || (forceRemap && *forceRemap == '1');
++        if (forceRemap && *forceRemap == '0')
++            s_remap = false;
++        if (s_remap)
++        {
++            a.BindBufferBase = shimBindBufferBase;
++            a.BindBufferRange = shimBindBufferRange;
++            a.UseProgram = shimUseProgram;
++            a.DeleteProgram = shimDeleteProgram;
++            a.DeleteShader = shimDeleteShader;
++            a.DispatchCompute = shimDispatchCompute;
++            if (a.DrawArrays)
++                a.DrawArrays = shimDrawArrays;
++            a.ProgramBinary = shimProgramBinary;
++            a.GetProgramBinary = shimGetProgramBinary;
++        }
++        if (const char *check = std::getenv("PS2X_GS_GL_CHECK"); check && *check == '1')
++        {
++            s_getError = a.GetError;
++            s_checked.DispatchCompute = a.DispatchCompute; a.DispatchCompute = ckDispatch;
++            s_checked.BindBufferRange = a.BindBufferRange; a.BindBufferRange = ckBindRange;
++            s_checked.BindBufferBase = a.BindBufferBase; a.BindBufferBase = ckBindBase;
++            s_checked.BufferData = a.BufferData; a.BufferData = ckBufferData;
++            s_checked.BufferSubData = a.BufferSubData; a.BufferSubData = ckBufferSubData;
++            s_checked.CopyBufferSubData = a.CopyBufferSubData; a.CopyBufferSubData = ckCopy;
++            s_checked.UseProgram = a.UseProgram; a.UseProgram = ckUse;
++            s_checked.Uniform4ui = a.Uniform4ui; a.Uniform4ui = ckU4;
++            s_checked.Uniform1uiv = a.Uniform1uiv; a.Uniform1uiv = ckU1v;
++            s_checked.MemBarrier = a.MemBarrier; a.MemBarrier = ckBarrier;
++            s_checked.MapBufferRange = a.MapBufferRange; a.MapBufferRange = ckMap;
++            s_checked.FenceSync = a.FenceSync; a.FenceSync = ckFence;
++            GLint maxCount[3] = {0, 0, 0};
++            void (*getIndexed)(GLenum, GLuint, GLint *) = reinterpret_cast<void (*)(GLenum, GLuint, GLint *)>(loadProc("glGetIntegeri_v"));
++            if (getIndexed)
++                for (GLuint i = 0; i < 3; ++i)
++                    getIndexed(0x91BE, i, &maxCount[i]); // GL_MAX_COMPUTE_WORK_GROUP_COUNT
++            std::fprintf(stderr, "[gs-glcheck] GL error checking on; max work group count %d x %d x %d\n", maxCount[0], maxCount[1], maxCount[2]);
++        }
++        const char *glExtensions = reinterpret_cast<const char *>(a.GetString(0x1F03));
++        std::fprintf(stderr,
++                     "[gs-gles] %s display, %s context%s; SSBO bindings %d, compute SSBO blocks %d, max block %lld MB; "
++                     "buffer storage %s; SSBO remap %s; %s\n",
++                     origin, shareWith ? "shared" : "own", s_surfaceless ? " (surfaceless)" : " (pbuffer)", bindings, computeBlocks,
++                     static_cast<long long>(blockSize >> 20), a.BufferStorage ? "yes" : "no", s_remap ? "on" : "off",
++                     hasExtension(glExtensions, "GL_EXT_shader_framebuffer_fetch") ? "framebuffer fetch available" : "no framebuffer fetch");
++        return true;
++    }
++
++    void *Context::CreateWorker() const
++    {
++        if (!m_context || !s_display)
++            return nullptr;
++        const EGLint contextAttributes[] = {kEglContextMajorVersion, 3, kEglContextMinorVersion, 2, kEglNone};
++        return s_egl.CreateContext(s_display, s_config, m_context, contextAttributes);
++    }
++
++    bool Context::MakeWorkerCurrent(void *worker) const
++    {
++        return worker && s_display && s_surfaceless && s_egl.MakeCurrent(s_display, nullptr, nullptr, worker);
++    }
++
++    void Context::DestroyWorker(void *worker)
++    {
++        if (worker && s_display)
++            s_egl.DestroyContext(s_display, worker);
++    }
++
++    void Context::Destroy()
++    {
++        if (m_context && s_display)
++        {
++            s_egl.MakeCurrent(s_display, nullptr, nullptr, nullptr);
++            if (m_surface)
++                s_egl.DestroySurface(s_display, m_surface);
++            s_egl.DestroyContext(s_display, m_context);
++        }
++        m_context = nullptr;
++        m_surface = nullptr;
++        m_dc = nullptr;
++        m_api = {};
++        m_shared = false;
++        m_gles = false;
++    }
++}
 --- r0tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-28 14:02:33.700326587 +0000
 +++ r1tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 00:03:30.308271234 +0000
 @@ -425,6 +425,7 @@

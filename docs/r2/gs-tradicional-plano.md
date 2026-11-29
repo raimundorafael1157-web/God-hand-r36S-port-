@@ -95,3 +95,61 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
    compute em tudo o que ainda não estiver implementado. Assim o jogo continua certo o tempo todo.
 2. Implementar o passo 1 do plano (sem textura) e comparar.
 3. Seguir na ordem do plano, sempre comparando com o gabarito.
+
+
+## Etapa 2: raster desenhando de verdade (medido no PC, 29/11/2026)
+- **Implementação:**
+  - fica dentro do `GSGpuBackend` (`src/lib/gs/gpu/gs_gpu_raster.inc`), ligada por `PS2X_GS_RENDERER=raster`, que
+    chama `SetRasterMode`;
+  - patch em `patches/R2-gs-raster-WIP.patch`.
+- **Alvos:**
+  - a cor (FRAME PSMCT32) é uma textura RGBA8;
+  - a profundidade (ZBUF Z16/Z16S/Z24) é uma textura DEPTH32F, com o valor Z/2²⁴;
+  - os dois são carregados da VRAM (SSBO) e escritos de volta por shaders de compute que usam `readPixel` e
+    `writePixelRaw` do próprio compute;
+  - o Z chega à textura de profundidade por um triângulo de tela cheia com `gl_FragDepth`.
+- **Texturas:**
+  - PSMCT32/24/16/16S e PSMT8/T4 com CLUT (a versão vem do `clutSlot` do compute) são decodificadas para RGBA8 por um
+    shader de compute;
+  - um cache as guarda, invalidado por uma geração por página, que sobe a cada upload e a cada descarga do alvo.
+- **Desenho:**
+  - vértices em lotes, com um "run" por mudança de estado;
+  - shader de fragmento com TFX (MODULATE, DECAL, HIGHLIGHT, HIGHLIGHT2), alpha test, AFAIL FB_ONLY em duas passadas
+    e fog;
+  - blending fixo `(Cs−Cd)·As/128 + Cd` (`ALPHA=0x44`) e teste Z GEQUAL/GREATER/ALWAYS da GPU.
+- **Fora do raster, vai para o compute:**
+  - sprites com textura;
+  - FRAME diferente de PSMCT32 ou com máscara;
+  - DATE;
+  - outros ALPHA;
+  - REGION_CLAMP;
+  - Z32.
+- **Protocolo:** antes de qualquer operação do compute que leia a VRAM, o raster desenha o pendente e escreve de volta
+  o retângulo sujo. Se a operação pode escrever nos alvos, ele os descarta. Uploads fora dos alvos não fazem o raster
+  sair.
+- **Bug corrigido:** FBP e ZBP estão em páginas e as funções de VRAM em GLSL esperam blocos (×32). A primeira versão
+  lia e escrevia a VRAM no lugar errado.
+- **Equivalência:**
+  - Sem textura (`PS2X_GS_RASTER_NOTEX=1`): o field 4960 sai **idêntico** ao compute (0,00% de pixels diferentes).
+  - Com textura, 70 s de luta, 51 fields (4940–4990):
+    - **72,9% dos pixels diferem, com diferença média de 1,74** (em 0–255);
+    - só **0,110% passam de 16** (no máximo 0,180% num field);
+    - visualmente igual.
+  - **Classificação:** diferenças de arredondamento do filtro bilinear e da interpolação de cor e Z por hardware.
+    Não há área faltando nem trocada.
+- **Volume:**
+  - 1.269.471 primitivas pelo raster (89.545 runs, 159.304 desenhos) e 34.246 pelo compute;
+  - motivos de ir para o compute: 15.768 FRAME diferente, 10.108 ALPHA diferente, 7.634 sprite com textura,
+    736 formato de textura.
+- **Custos medidos no PC (llvmpipe, não representa o Mali), 70 s:**
+  - cargas de alvo: 1.443, 5,1 s;
+  - descargas: 1.454, 2,9 s;
+  - texturas decodificadas: 26.731, 6,5 s;
+  - conversão de primitivas (CPU): 42,7 s;
+  - desenho: 10,0 s.
+- **A melhorar:**
+  1. A conversão de primitivas na CPU é a maior parcela: uma chamada por primitiva, com vetor de floats. O próximo passo
+     é agrupar.
+  2. Reduzir as idas e voltas: as 1.443 cargas/descargas vêm da alternância com o compute, por FRAME e ALPHA
+     diferentes.
+  3. Re-decodificação de textura quando a CLUT muda.
