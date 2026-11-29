@@ -49,18 +49,63 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# ~5 min, só luta. R2: GS tradicional com o carregamento por PBO (sem imageStore), mais um diagnóstico:
-# (1) R: raster normal (120 s), autoteste de ida e volta da VRAM nas 3 primeiras cargas, cópia do field 4945;
-# (2) T: raster só para primitivas sem textura (90 s), mesmo autoteste.
-mkdir -p "$DIR/dump-R" "$DIR/dump-T" "$DIR/dump-L" "$DIR/dump-C" "$DIR/dump-Z" "$DIR/dump-B" "$DIR/dump-S" "$DIR/dump-N" "$DIR/dump-K"
-runone R 80 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-R"
-runone K 80 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_FIELDSKIP=2 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-K"
-runone S 80 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_FLUSHMODE=draw PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"
+# ~9 min, só luta, 6 rodadas de 75 s (o state carrega no field 4931; quadros 4945 e 4946 gravados):
+#   R : raster + texturas em SSBO + flush "break" (autoteste de ida e volta, RAM do EE 20 e 60 fields depois do state)
+#   K : R + pulo de quadros 1 de cada 2 (PS2X_GS_FIELDSKIP=2), RAM do EE
+#   K3: R + pulo de quadros 1 de cada 3, RAM do EE
+#   N : flush "break" sem SSBO (histograma dos estados que vão para o compute)
+#   S : base 58e8b41b (PS2X_GS_RASTER_FLUSHMODE=draw), RAM do EE
+#   L : SSBO + flush adiado (lotes maiores; ordem de 2 passadas aproximada): teto de velocidade, não é candidato
+B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
+for t in R K K3 N S L; do mkdir -p "$DIR/dump-$t"; done
+ram() { mkdir -p "$DIR/ram-$1"; mv "$DIR"/ramdump-*.bin "$DIR/ram-$1/" 2>/dev/null; }
+rm -rf "$DIR"/ram-* "$DIR"/ramdump-*.bin 2>/dev/null
+runone R 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_SELFTEST=1 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-R"; ram R
+runone K 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_FIELDSKIP=2 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-K"; ram K
+runone K3 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_FIELDSKIP=3 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-K3"; ram K3
+runone N 75 $B PS2X_GS_RASTER_WHY=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
+runone S 75 $B PS2X_GS_RASTER_FLUSHMODE=draw PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"; ram S
+runone L 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_FLUSHMODE=lazy PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-L"
+# lógica do jogo: RAM do EE comparada byte a byte (no aparelho, R x R costuma diferir em ~1-2 bytes do timer do jogo)
+{
+    echo "# bytes diferentes da RAM do EE (32 MB) entre rodadas, mesmo field depois do state; primeiros endereços"
+    for k in 20 60; do
+        for pair in "S R" "R K" "R K3" "S K"; do
+            a=${pair% *}; b=${pair#* }
+            fa="$DIR/ram-$a/ramdump-$k.bin"; fb="$DIR/ram-$b/ramdump-$k.bin"
+            if [ -f "$fa" ] && [ -f "$fb" ]; then
+                n=$(cmp -l "$fa" "$fb" 2>/dev/null | wc -l)
+                first=$(cmp -l "$fa" "$fb" 2>/dev/null | head -8 | awk '{printf "0x%x ", $1-1}')
+                echo "+$k $a x $b: $n bytes diferentes  $first"
+            else
+                echo "+$k $a x $b: FALTANDO ($fa ou $fb)"
+            fi
+        done
+    done
+} > "$DIR/r1-ram-comparacao.txt" 2>&1
+# sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
+{
+    echo "== meminfo"; head -20 /proc/meminfo
+    echo "== cpufreq time_in_state (cpu0)"; cat /sys/devices/system/cpu/cpu0/cpufreq/stats/time_in_state 2>/dev/null
+    echo "== gpu devfreq trans_stat"; cat /sys/class/devfreq/ff400000.gpu/trans_stat 2>/dev/null
+    echo "== dmc trans_stat"; cat /sys/class/devfreq/dmc/trans_stat 2>/dev/null
+    echo "== termica"; for z in /sys/class/thermal/thermal_zone*; do echo "$z $(cat $z/type 2>/dev/null) $(cat $z/temp 2>/dev/null)"; done
+    echo "== dmesg (mali, gpu, erros)"; dmesg 2>/dev/null | grep -iE "mali|gpu|error|fail|oom" | tail -40
+} > "$DIR/r1-sistema.txt" 2>&1
+# resumo: as linhas-chave de cada rodada num arquivo só
+{
+    for t in R K K3 N S L; do
+        echo "=================== $t"
+        grep -aE "State loaded|time limit|runtime exited|autoteste|gs-raster\] (raster [0-9]|decodificacoes|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gif-prof|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
+    done
+    echo "=================== extensoes GL"; grep -a -m1 "extensoes" "$DIR/r1-R.log" 2>/dev/null
+} > "$DIR/r1-resumo.txt" 2>&1
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
 (cd "$DIR" && tar czf - $(ls -d dump-* 2>/dev/null) 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
-cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
+cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/r1-ram-comparacao.txt "$DIR"/r1-sistema.txt "$DIR"/r1-resumo.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
+rm -rf "$DIR"/ram-* 2>/dev/null # 32 MB cada: só a comparação vai para o ENVIAR
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null

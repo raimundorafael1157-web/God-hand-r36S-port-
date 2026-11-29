@@ -334,3 +334,18 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
 - **Versão segura:** a27e2f56. Ela está em `patches/R2-arvore-segura-a27e2f56.patch` e
   `scripts/r2/run_r2-segura-a27e2f56.sh`, e o zip em `builds/seguras/` (local).
   - O pulo só liga com a variável, então esta build também é segura sem ela.
+
+## Pacote GodHand-R2-raster-32a6cab7-completo.zip (mesmo binário, teste ampliado a pedido do usuário)
+- **6 rodadas de 75 s (~9 min):**
+  - R: SSBO + break;
+  - K: R + pulo 1/2;
+  - K3: R + pulo 1/3;
+  - N: break sem SSBO, com `PS2X_GS_RASTER_WHY=1`;
+  - S: base 58e8b41b;
+  - L: SSBO + flush adiado, teto de velocidade.
+- **Dados novos no ENVIAR:**
+  - `r1-ram-comparacao.txt`: RAM do EE 20 e 60 fields depois do state, comparada byte a byte no próprio aparelho
+    (S×R, R×K, R×K3, S×K). Os dumps de 32 MB ficam no aparelho só durante o teste;
+  - `r1-sistema.txt`: meminfo, tempo em cada frequência de CPU/GPU/DMC, térmica, dmesg do Mali;
+  - `r1-resumo.txt`: linhas-chave de todas as rodadas e a lista de extensões GL.
+- São ~27 arquivos.

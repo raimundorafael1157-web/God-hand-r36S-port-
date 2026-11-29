@@ -12,7 +12,7 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
   GPU, mais o GS de compute como reserva para o que o raster não cobre.
 - **Melhor resultado medido com imagem certa: 1,674 fields/s** (build 58e8b41b, a base atual). O tempo real é
   59,94 fields/s. Nenhuma melhoria conhecida chega lá sozinha.
-- **Pendente:** o teste da build **32a6cab7** (R: SSBO + break, K: R + pulo de quadros, S: base). São 15 arquivos. Veja o fim de `docs/r2/gs-tradicional-plano.md`.
+- **Pendente:** o teste da build **32a6cab7**, pacote `-completo`: 6 rodadas (R, K, K3, N, S, L), ~27 arquivos. Inclui comparação da RAM do EE feita no aparelho. Veja o fim de `docs/r2/gs-tradicional-plano.md`.
 - **Versão segura guardada:** a27e2f56 (`patches/R2-arvore-segura-a27e2f56.patch`). O jogo desenha 1 quadro a cada 2 fields: 1,674 fields/s ≈ 0,84 quadro de jogo/s.
 
 ## 2. Resultados no aparelho (medido, quadro 4945 comparado com o PC)

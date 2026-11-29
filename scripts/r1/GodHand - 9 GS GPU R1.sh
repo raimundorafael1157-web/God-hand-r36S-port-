@@ -1,5 +1,5 @@
 #!/bin/bash
-# God Hand R36H - FASE R1-A: GS desenhado pela GPU Mali (OpenGL ES 3.2). ~5 minutos. Experimental.
+# God Hand R36H - FASE R1-A: GS desenhado pela GPU Mali (OpenGL ES 3.2). ~9 minutos. Experimental.
 # Pacote completo: o binário e o save da luta vêm em pedaços dentro de ports/godhand-r1 (não depende de outras pastas).
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PKG="$HERE/godhand-r1"
@@ -58,7 +58,7 @@ msg "Pasta de execução: $RUN (livre: $(df -m "$RUN" | awk 'NR==2 {print $4}') 
 cp "$PKG/run_r1.sh" "$PKG/monitor_r1.sh" "$RUN/" || fail "cópia dos scripts para $RUN falhou"
 mv -f "$PKG/godhand-R1" "$PKG/stage1.state" "$RUN/" 2>/dev/null || cp "$PKG/godhand-R1" "$PKG/stage1.state" "$RUN/" || fail "cópia para $RUN falhou (espaço?)"
 chmod +x "$RUN/godhand-R1" 2>/dev/null
-msg "R1: ~5 min no total. Não mexa até voltar ao menu."
+msg "R2: ~9 min no total (6 rodadas). Não mexa até voltar ao menu."
 (cd "$RUN" && R1_PKG="$PKG" $SUDO sh ./run_r1.sh "$ISO" > "$PKG/r1-atalho-saida.txt" 2>&1)
 CODE=$?
 mkdir -p "$PKG/ENVIAR"

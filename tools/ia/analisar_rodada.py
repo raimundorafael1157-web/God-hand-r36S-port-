@@ -278,6 +278,9 @@ def main():
                 res['faltando'].append(padrao)
         res['rodadas'][tag] = rod
 
+    for rc in achar('r1-ram-comparacao.txt'):
+        with open(rc, errors='replace') as f:
+            res['ram_comparacao'] = [l.rstrip()[:200] for l in f if l.startswith('+')]
     res['dumps'] = extrair_dumps(bruto, os.path.join(saida, 'dumps'))
     if res['dumps'].get('partes', 0) == 0:
         res['faltando'].append('r1-dumps.tar.gz.part-*')
@@ -354,6 +357,10 @@ def main():
             else:
                 L.append(f"- {rel} vs {base}: {'IDÊNTICO' if c['identico'] else ''} {c['pct_diferentes']:.2f}% dif., "
                          f"{c['pct_acima_limiar']:.3f}% > {c['limiar']}, média {c['media_diferenca']:.2f}, máx {c['max_diferenca']}")
+    if res.get('ram_comparacao'):
+        L.append('\n**RAM do EE entre rodadas (aparelho)**')
+        for l in res['ram_comparacao']:
+            L.append(f'- {l}')
     if res['dumps'].get('erro'):
         L.append(f"\n- dumps: ERRO {res['dumps']['erro']}")
     if res['faltando']:
