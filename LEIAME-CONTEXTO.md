@@ -1,5 +1,8 @@
 # LEIA-ME de contexto: port de God Hand para o R36S
 
+> **Atualizado em 29/11/2026:** o estado atual está em [`HANDOFF.md`](HANDOFF.md) e as regras em [`CLAUDE.md`](CLAUDE.md).
+> Este arquivo é o histórico até 28/11 e continua válido como contexto.
+
 Este arquivo existe para passar o projeto inteiro para outra conta ou outra sessão do Claude.
 **Para quem chega agora (outra IA ou pessoa): leia tudo antes de agir.** As regras da seção 2 foram combinadas com
 o dono do projeto ao longo de muitas sessões e continuam valendo.
