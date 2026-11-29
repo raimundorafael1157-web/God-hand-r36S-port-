@@ -52,14 +52,14 @@ note "== início (log desta execução: $RUNLOG)"
 # ~5 min, só luta. R2: GS tradicional com o carregamento por PBO (sem imageStore), mais um diagnóstico:
 # (1) R: raster normal (120 s), autoteste de ida e volta da VRAM nas 3 primeiras cargas, cópia do field 4945;
 # (2) T: raster só para primitivas sem textura (90 s), mesmo autoteste.
-mkdir -p "$DIR/dump-R" "$DIR/dump-T"
+mkdir -p "$DIR/dump-R" "$DIR/dump-T" "$DIR/dump-L" "$DIR/dump-C" "$DIR/dump-Z"
 runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
 runone L 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_LAZYFLUSH=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-L"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
-(cd "$DIR" && tar czf - dump-R dump-T 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
+(cd "$DIR" && tar czf - $(ls -d dump-* 2>/dev/null) 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
 cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null

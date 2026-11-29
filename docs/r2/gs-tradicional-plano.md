@@ -241,3 +241,13 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
 - R: 2,8x a velocidade do compute (C 85f280a0: 0,509). Comparado à 3d52490b R (1,354, imagem errada): +6%.
 - Flush do compute ao entrar no raster: 0,2 ms (R); stage->textura por desenho: 62 vezes em 70 ms no começo.
 - Custos restantes do R (CPU da GSThread, 49% de um núcleo): texturas decodificadas 24087 em 21,8 s; "conversao (so CPU)" 24,4 s; cargas 1174 em 5,5 s.
+
+## Teste no aparelho — build b7fad78e (CLUT por conteúdo, transferências repetidas, flush adiado opcional), 2026-11-29 (medido)
+| rodada | fields/s | ms/field | quadros/s | rasterDraw | desenho | flush do compute | quadro 4945 |
+|---|---|---|---|---|---|---|---|
+| R (padrão) | 1,603 | 623,8 | 0,477 | 37.733 | 26,0 s | 19,0 s | idêntico ao da c68f7302 R (certo) |
+| L (PS2X_GS_RASTER_LAZYFLUSH=1) | 1,913 | 522,9 | 0,574 | 10.815 | 9,0 s | 12,5 s | sem quadro (erro no script: dump-L não criado) |
+
+- R vs c68f7302 R (1,438): +11,5%. Decodificações 10.546 em ~120 s (antes 24.087), 9.976 ms (antes 21.827 ms).
+- L vs c68f7302 R: +33%. Menos chamadas de rasterDraw (-71%) -> desenho de 26,0 s para 9,0 s: confirma no Mali o custo das quebras da passada.
+- L ainda tem a diferença de 20 pixels vista no PC (causa não achada); não é padrão.
