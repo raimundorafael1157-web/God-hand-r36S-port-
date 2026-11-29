@@ -1,0 +1,179 @@
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 17:39:37.236620882 +0000
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 17:39:37.352620886 +0000
+@@ -254,6 +254,29 @@
+     uint64_t splitOverlapBreaks = 0u;
+     uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u, feedbackStores = 0u;
+     uint32_t texOrig[4]{}; // regiao da ultima textura devolvida
++    // R2: copia na escrita. Redecodificar uma textura que os runs pendentes usam vai para outro lugar (nova regiao do
++    // pool ou nova textura GL) em vez de desenhar o pendente antes; as texturas GL antigas sao apagadas depois do desenho.
++    // PS2X_GS_RASTER_COW=0 volta ao desenho antes da redecodificacao.
++    std::vector<GLuint> deferredDeletes;
++    uint64_t cowRedecodes = 0u;
++    static bool cowOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_COW"); return !(e && *e == '0'); }();
++        return v;
++    }
++    // PS2X_GS_RASTER_FEEDBACK=0 desliga a gravacao do alvo antes de textura que le o proprio alvo (diagnostico da S/N)
++    static bool feedbackOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_FEEDBACK"); return !(e && *e == '0'); }();
++        return v;
++    }
++    void rasterDeleteTex(GLuint tex)
++    {
++        if (cowOn() && !rasterRuns.empty())
++            deferredDeletes.push_back(tex); // runs pendentes ainda usam este nome GL
++        else
++            gl().DeleteTextures(1, &tex);
++    }
+     uint64_t rasterUse = 0u;
+     struct RasterRun
+     {
+@@ -835,7 +858,10 @@
+     void rasterStore()
+     {
+         if (!rtResident || !rtDirty)
++        {   // R2: runs pendentes sem area marcada ainda precisam ir para o alvo atual antes de ele mudar
++            rasterDraw();
+             return;
++        }
+         rasterApplyPending(); // uploads pendentes do compute antes de gravar o alvo (a gravacao nao passa pela fila)
+         rasterDraw();
+         const uint64_t t0 = rnow();
+@@ -1132,7 +1158,7 @@
+         key ^= clutTag * 0x9E3779B97F4A7C15ull;
+         // a textura le paginas do alvo com desenho pendente: grava o alvo antes (a geracao das paginas sobe e a textura
+         // e decodificada de novo). Antes isso so acontecia com primitivas que iam para o compute.
+-        if (rtResident && rtDirty)
++        if (rtResident && rtDirty && feedbackOn())
+         {
+             auto it = rasterTextures.find(key);
+             if (it != rasterTextures.end() && !it->second.pageList.empty() && (it->second.pages & rtPages).any())
+@@ -1163,7 +1189,7 @@
+             for (int i = 0; i < 4; ++i)
+                 e.orig[i] = org[i];
+             ++pageListBuilds;
+-            if (rtResident && rtDirty && (marked & rtPages).any())
++            if (rtResident && rtDirty && feedbackOn() && (marked & rtPages).any())
+             {
+                 ++feedbackStores;
+                 rasterStore();
+@@ -1186,7 +1212,7 @@
+             if (hitCheck && rasterClutPending && (e.pages & pendingPages).any())
+             {
+                 ++pendingHitFlushes;
+-                rasterApplyPending();
++                rasterApplyPending(1);
+             }
+             return lastTex = e.tex;
+         }
+@@ -1197,13 +1223,16 @@
+             baseSeen[baseKey] = clutTag;
+         }
+         static const bool noPreDraw = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOPREDRAW"); return v && *v == '1'; }();
+-        if (e.tex && e.w == w && e.h == h && !noPreDraw)
++        const bool cow = cowOn() && e.tex && !rasterRuns.empty();
++        if (e.tex && e.w == w && e.h == h && !noPreDraw && !cow)
+             rasterDraw(); // os runs pendentes podem usar o conteudo antigo desta textura
+-        rasterApplyPending();
++        rasterApplyPending(e.tex ? 2 : 4);
+         ++decodeWhy[!e.tex ? 0 : (e.w != w || e.h != h) ? 1 : e.genSum != gen ? 2 : e.clutTag != clutTag ? 3 : 4];
+         const uint64_t t0 = rnow();
+-        if (texSsbo() && (!e.tex || e.w != w || e.h != h))
++        if (texSsbo() && (!e.tex || e.w != w || e.h != h || cow))
+         {
++            if (cow)
++                ++cowRedecodes;
+             const uint32_t words = (e.orig[2] * e.orig[3] + 3u) & ~3u; // offset em bytes multiplo de 16
+             if (!rTexPool)
+             {
+@@ -1247,9 +1276,15 @@
+             rstat.decodeNs += rnow() - t0;
+             return lastTex = e.tex;
+         }
+-        if (!e.tex || e.w != w || e.h != h)
++        if (!e.tex || e.w != w || e.h != h || cow)
+         {
+-            if (e.tex)
++            if (e.tex && cowOn())
++            {
++                if (cow)
++                    ++cowRedecodes;
++                rasterDeleteTex(e.tex);
++            }
++            else if (e.tex)
+             {
+                 rasterDraw(); // runs pendentes podem usar esta textura: o nome GL apagado pode voltar para outra
+                 gl().DeleteTextures(1, &e.tex);
+@@ -1276,7 +1311,8 @@
+         rstat.decodeNs += rnow() - t0;
+         if (rasterTextures.size() > 512u)
+         {
+-            rasterDraw(); // os runs pendentes guardam o nome GL; apagar antes de desenhar trocava a textura deles
++            if (!cowOn())
++                rasterDraw(); // os runs pendentes guardam o nome GL; apagar antes de desenhar trocava a textura deles
+             // descarta as menos usadas
+             std::vector<std::pair<uint64_t, uint64_t>> uses;
+             for (auto &kv : rasterTextures)
+@@ -1287,7 +1323,7 @@
+                 auto it = rasterTextures.find(uses[i].second);
+                 if (it != rasterTextures.end() && it->second.tex != e.tex)
+                 {
+-                    gl().DeleteTextures(1, &it->second.tex);
++                    rasterDeleteTex(it->second.tex);
+                     rasterTextures.erase(it);
+                     ++evictions;
+                 }
+@@ -1599,14 +1635,28 @@
+ 
+     uint64_t rasterDrawCalls = 0u, pendingFlushes = 0u, pendingHitFlushes = 0u, runBreaks = 0u;
+     bool rasterRunBreak = false; // a proxima primitiva comeca um run novo
++    uint64_t pendingBreaks = 0u; // flushes da fila do compute que so fecharam o run, sem desenhar
+     std::bitset<kPages> pendingPages;
+-    void rasterApplyPending()
++    void rasterApplyPending(int who = 0)
+     {
+         if (!rasterClutPending)
+             return;
+         rasterClutPending = false;
+         pendingPages.reset();
+-        rasterDraw();
++        // R2: com a copia na escrita, a fila do compute (uploads fora do alvo e CLUT) nao muda nada que os runs pendentes
++        // leem (texturas GL ja decodificadas, alvo no FBO). Basta fechar o run atual, que mantem a mesma ordem do desenho.
++        // PS2X_GS_RASTER_PENDDRAW=1 volta a desenhar aqui.
++        static const bool pendDraw = [] { const char *v = std::getenv("PS2X_GS_RASTER_PENDDRAW"); return v && *v == '1'; }();
++        // quem ainda desenha antes da fila: 1 = textura do cache com pagina pendente, 2 = redecodificar textura existente,
++        // 4 = textura nova. Medido no PC: sem desenhar em 2 a imagem muda (0,33%); com 3 (padrao) fica identica.
++        static const int pendMask = [] { const char *v = std::getenv("PS2X_GS_RASTER_PENDMASK"); return v ? std::atoi(v) : 3; }();
++        if (pendDraw || !cowOn() || texSsbo() || who == 0 || (pendMask & who))
++            rasterDraw();
++        else if (!rasterRuns.empty())
++        {
++            rasterRunBreak = true;
++            ++pendingBreaks;
++        }
+         const uint64_t f0 = rnow();
+         flushFor(6u);
+         rstat.computeFlushNs += rnow() - f0;
+@@ -1660,6 +1710,11 @@
+         gl().MemBarrier(kAllBarriers);
+         rasterVerts.clear();
+         rasterRuns.clear();
++        if (!deferredDeletes.empty())
++        {
++            gl().DeleteTextures(static_cast<GLsizei>(deferredDeletes.size()), deferredDeletes.data());
++            deferredDeletes.clear();
++        }
+         rstat.drawNs += rnow() - t0;
+     }
+ 
+@@ -1695,6 +1750,8 @@
+         if (texSsbo())
+             std::fprintf(stderr, "[gs-raster] texturas em SSBO: %u de %u palavras em uso, %llu reinicios do pool\n", poolUsed, poolWords,
+                          (unsigned long long)poolResets);
++        std::fprintf(stderr, "[gs-raster] redecodificacoes por copia na escrita (sem desenhar antes): %llu (COW %s, feedback %s); pendencias sem desenho %llu\n",
++                     (unsigned long long)cowRedecodes, cowOn() ? "ligado" : "desligado", feedbackOn() ? "ligado" : "desligado", (unsigned long long)pendingBreaks);
+         std::fprintf(stderr, "[gs-raster] runs de duas passadas cortados por sobreposicao: %llu\n", (unsigned long long)splitOverlapBreaks);
+         std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache); runs fechados sem desenhar %llu\n",
+                      (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes,

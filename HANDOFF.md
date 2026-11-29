@@ -1,7 +1,26 @@
-# HANDOFF — estado do projeto em 29/11/2026
+# HANDOFF — estado do projeto em 29/11/2026 (atualizado no fim do dia)
 
 Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que fazer a seguir. O histórico até 28/11
-(Fase 0, R0, R1-A, decisões antigas) está em `LEIAME-CONTEXTO.md`.
+(Fase 0, R0, R1-A, decisões antigas) está em `LEIAME-CONTEXTO.md`. Os detalhes de cada rodada estão em
+`docs/r2/gs-tradicional-plano.md`.
+
+## 0. Para quem assume agora (outra sessão do Claude)
+- **Ambiente:** os dados do jogo não estão no git. Num contêiner novo, a ISO, `source/godhand-recomp`, o state e o
+  scratchpad **não existem**. Peça ao usuário a ISO (é o disco dele) e refaça a base pelos passos da seção 5.
+  - Sem a ISO, dá para ler código, revisar patches e escrever docs, mas não dá para compilar o jogo nem validar
+    imagem.
+- **Onde parei:** trabalho em andamento só no PC, descrito na seção 4.1. O código está em
+  `patches/R2-cow-pendencia-WIP.patch`. Nenhum pacote novo foi enviado ao aparelho depois da 32a6cab7.
+- **Pendências com o usuário:**
+  - perguntar se a tela parecia normal nas rodadas N e S da 32a6cab7;
+  - o pulo de quadros (`FIELDSKIP`) só vira padrão se ele aprovar visualmente;
+  - a Fase 2 (Skills) espera autorização.
+- **Última instrução do usuário:** "faça o que não precisa de mim", sobre esta lista:
+  1. descobrir por que S/N saíram com imagem errada;
+  2. tirar o SSBO de candidato (feito, ver 32a6cab7);
+  3. pulo de quadros (decisão dele);
+  4. atacar a espera da CLUT (em andamento);
+  5. AFAIL de uma passada com framebuffer fetch.
 
 ## 1. Resumo em 5 linhas
 - God Hand (PS2, SLUS-21503) recompilado estaticamente (PS2Recomp, base LasVola godhand-recomp @14e956a) para
@@ -10,10 +29,11 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 - O gargalo é o **GS**, a parte gráfica. EE, IOP e VU1 passam boa parte do tempo esperando por ele.
 - Caminho atual: **GS tradicional** em GLES 3.2 (`PS2X_GS_RENDERER=raster`), com vertex/fragment, blending e Z da
   GPU, mais o GS de compute como reserva para o que o raster não cobre.
-- **Melhor resultado medido com imagem certa: 1,674 fields/s** (build 58e8b41b, a base atual). O tempo real é
-  59,94 fields/s. Nenhuma melhoria conhecida chega lá sozinha.
-- **Pendente:** o teste da build **32a6cab7**, pacote `-completo`: 6 rodadas (R, K, K3, N, S, L), ~27 arquivos. Inclui comparação da RAM do EE feita no aparelho. Veja o fim de `docs/r2/gs-tradicional-plano.md`.
-- **Versão segura guardada:** a27e2f56 (`patches/R2-arvore-segura-a27e2f56.patch`). O jogo desenha 1 quadro a cada 2 fields: 1,674 fields/s ≈ 0,84 quadro de jogo/s.
+- **Melhor resultado com imagem certa, sem pulo: 1,674 fields/s** (build 58e8b41b, medido). Com pulo de quadros,
+  3,048 fields/s (K3, 32a6cab7). O tempo real é 59,94 fields/s.
+- **Última build testada no aparelho:** 32a6cab7-completo (resultados na seção 2).
+  - **Versão segura guardada:** a27e2f56 (`patches/R2-arvore-segura-a27e2f56.patch`).
+  - O jogo desenha 1 quadro a cada 2 fields: 1,674 fields/s ≈ 0,84 quadro de jogo/s.
 
 ## 2. Resultados no aparelho (medido, quadro 4945 comparado com o PC)
 | build | modo | fields/s | ms/field | imagem |
@@ -26,6 +46,22 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 | b7fad78e L | + flush adiado (`PS2X_GS_RASTER_FLUSHMODE=lazy`) | 1,913 | 522,9 | não verificada no aparelho; no PC, 20 pixels diferentes |
 | **58e8b41b** | novo padrão: fila do compute adiada, desenho nos pontos antigos, sem barreira no desenho | **1,674** | **597,2** | **certa** (idêntica à b7fad78e) |
 | 58e8b41b B | + barreira no desenho | 1,646 | 607,7 | certa |
+| 32a6cab7 R | SSBO de texturas + flush "break" | 1,567 | 638 | certa |
+| 32a6cab7 K | R + pulo 1/2 (`FIELDSKIP=2`) | 2,587 | 387 | quadros válidos |
+| 32a6cab7 K3 | R + pulo 1/3 | 3,048 | 328 | quadros válidos |
+| 32a6cab7 N | break sem SSBO + `WHY` | 2,041 | 490 | **errada** (= quadro errado antigo da 54c3a833) |
+| 32a6cab7 S | modo da 58e8b41b (`FLUSHMODE=draw`) | 2,044 | 489 | **errada** (idem) |
+| 32a6cab7 L | SSBO + lazy | 1,558 | 642 | certa |
+
+Na 32a6cab7 (medido):
+- RAM do EE: 0 bytes diferentes em S×R, R×K, R×K3 e S×K;
+- flush dominado pela CLUT (R: 21,9 s de 23,6 s em 75 s);
+- extensões ARM de framebuffer fetch presentes;
+- 2 falhas Mali 0x04 no dmesg;
+- até 81,5 °C.
+
+**Atenção:** S usa o mesmo modo da 58e8b41b, que tinha dado imagem certa e 1,674. Logo, algo mudado depois da
+58e8b41b quebrou o caminho sem SSBO no aparelho. No PC ele segue certo.
 
 Detalhes, tempos por etapa e cada decisão estão em `docs/r2/gs-tradicional-plano.md`. O que pode acelerar, com
 evidência e risco de cada item, está em `docs/r2/relatorio-melhorias-velocidade.md`.
@@ -38,23 +74,49 @@ evidência e risco de cada item, está em `docs/r2/relatorio-melhorias-velocidad
    - Imagem errada = dezenas de % acima de 16.
 3. Compare com a 58e8b41b R (1,674 fields/s) e registre em `docs/r2/gs-tradicional-plano.md`.
 
-## 4. Próximos passos (ordem do relatório de melhorias)
-1. **Reduzir as trocas de FBO entre decodificação e desenho** (hipótese da 58e8b41b: cada decodificação encerra a
-   passada do alvo no Mali). Ideias:
-   - decodificar várias texturas antes do lote;
-   - ler as texturas direto de um SSBO no fragment shader, sem FBO de stage.
-2. **Decodificar texturas direto num fragment shader**, sem compute, stage e barreiras. Hoje cada decodificação
-   custa ~0,8 ms no aparelho (medido) e são ~10 mil por 120 s.
-3. **Reaproveitar texturas e FBO** no cache, em vez de criar com `TexStorage` e reanexar a cada textura nova.
-4. **Menos quebras da passada de desenho no Mali.** Medido: chamadas de `rasterDraw` de 37,7 mil para 10,8 mil
-   tiraram 17 s de desenho.
-5. **Cobrir no raster o que ainda cai no compute:** ~5 mil primitivas e 1,2 mil cargas de alvo.
-6. **Ordem exata dos runs de duas passadas** (AFAIL=FB_ONLY com Z) sem explodir o número de runs. A versão exata
-   (`PS2X_GS_RASTER_SPLITORDER=1`) multiplica os runs por ~10.
-7. Opções mais arriscadas: pular o desenho dos fields não exibidos, GS em duas threads, driver Panfrost.
+## 4. Próximos passos (em ordem)
+### 4.1 Em andamento: cópia na escrita (COW) e pendência sem desenho (só PC)
+- **Código:** `patches/R2-cow-pendencia-WIP.patch`. É um diff de `gs_gpu_raster.inc` sobre a árvore montada com o
+  `R2-arvore-completa.patch` atual.
+  - Aplicar: depois de `r2.sh montar`, `cd builds/r2work/r1tree && patch -p1 < ../../../patches/R2-cow-pendencia-WIP.patch`.
+  - Ainda **não** está no patch cumulativo.
+- **Ideia:** o `rasterApplyPending` desenhava tudo antes de cada flush da fila do compute (CLUT/uploads). No PC isso
+  dá ~27 mil `rasterDraw` em 120 s; no Mali, cada desenho pode encerrar a passada (hipótese).
+- **Resultado no PC:**
+  - sem desenhar em nenhum ponto: 3,9 mil `rasterDraw` e +10% de primitivas, mas imagem errada;
+  - padrão atual do WIP (`PENDMASK=3`, desenha só antes de redecodificar textura existente e em textura do cache
+    com página pendente): 4,7 mil `rasterDraw`. A imagem do 4945 é idêntica com dump de 1 field, mas varia entre
+    rodadas com dump de 21 fields (até 73 níveis). **Não está pronto.**
+- **Próximo:** achar a corrida de quando uma **textura nova** é decodificada sem desenhar o pendente.
+  - Verificar o stage (`rtStage`, SSBO 14) e o `rasterStageDraw`.
+  - Verificar a fila do compute (`flushFor(6)`), que pode mexer em estado GL usado pelos runs.
+  - Validar com duas rodadas iguais de dump 4940–4960. A referência varia no máximo 2 níveis.
+- Se não achar a causa: deixe `PENDMASK=7` (equivale ao antigo) e mantenha só o COW, que é seguro e de ganho
+  pequeno.
 
-Também pendente, mas fora do GS: a Fase 2 da arquitetura de execução (skills), que **espera autorização**. As
-Fases 0 e 1 estão em `docs/ia/`.
+### 4.2 Imagem errada da S/N no aparelho (32a6cab7)
+- Precisa de pacote de bisseção, porque no PC a imagem está certa. Rodadas sugeridas, todas sem SSBO:
+  - `PS2X_GS_RASTER_FEEDBACK=0` (gravação do alvo antes de textura que lê o alvo);
+  - `FLUSHMODE=draw` e `break`;
+  - dumps 4935–4960 para ver se todo quadro sai velho.
+- Suspeitos desde a 58e8b41b (código):
+  - a gravação de retorno ("feedback store") no `rasterTextureImpl`;
+  - os diagnósticos do flush;
+  - os retornos antecipados do pulo de quadros, que só valem com a variável.
+  O ramdump está descartado, porque N não o usa.
+- Alternativa: comparar no aparelho o binário 58e8b41b e a 32a6cab7 S com o mesmo state.
+
+### 4.3 Outros, do relatório `docs/r2/relatorio-melhorias-velocidade.md`
+1. **Custo da CLUT:** `dispatchClutOps` (`gs_gpu_backend.cpp`, ~linha 1918) faz 1 dispatch e 1 barreira por flush.
+   Ideia: juntar as cargas de CLUT ou aplicá-las sem o flush completo.
+2. **AFAIL=FB_ONLY com Z em uma passada**, usando `GL_ARM_shader_framebuffer_fetch_depth_stencil` (existe no
+   aparelho). Não dá para validar no PC (llvmpipe não tem a extensão).
+3. **Menos trocas de FBO** entre decodificação e desenho; reaproveitar texturas e FBO no cache.
+4. Cobrir no raster o que ainda cai no compute (~5 mil primitivas, 1,2 mil cargas de alvo).
+5. Pulo de quadros (`FIELDSKIP`): já funciona; precisa do aval visual do usuário.
+6. Mais arriscados: GS em duas threads, driver Panfrost.
+
+Fora do GS: a Fase 2 da arquitetura de execução (skills) **espera autorização**. As Fases 0 e 1 estão em `docs/ia/`.
 
 ## 5. Como o código está organizado
 - **Base:** `source/godhand-recomp`, fora do git. Criada por `scripts/setup_base.sh` (base mais
@@ -94,6 +156,10 @@ Fases 0 e 1 estão em `docs/ia/`.
 | `PS2X_GS_RASTER_XFERDEDUP=0` | desliga a detecção de transferências repetidas |
 | `PS2X_GS_RASTER_STAGE=pbo` | carga por PBO (lenta no Mali; diagnóstico) |
 | `PS2X_GS_RASTER_NOTEX=1` | texturas ficam no compute (controle) |
+| `PS2X_GS_RASTER_COW=0` | (WIP) desliga a cópia na escrita das texturas |
+| `PS2X_GS_RASTER_FEEDBACK=0` | (WIP) desliga a gravação do alvo antes de textura que lê o próprio alvo |
+| `PS2X_GS_RASTER_PENDMASK=n` | (WIP) quem desenha antes da fila do compute: 1 cache, 2 redecodificação, 4 nova; padrão 3 |
+| `PS2X_GS_RASTER_PENDDRAW=1` | (WIP) sempre desenha antes da fila do compute (comportamento antigo) |
 
 O log imprime contadores a cada 10 s, nas linhas `[gs-raster]`: cargas, descargas, decodificações por motivo,
 `rasterDraw`, flush do compute, transferências repetidas e consultas de textura.
@@ -109,3 +175,11 @@ O log imprime contadores a cada 10 s, nas linhas `[gs-raster]`: cargas, descarga
   empacota `dump-*`.
 - **Não determinismo:** sobra ~0,01% de não determinismo antigo, sem explicação. Rode duas vezes antes de concluir.
 - **`perf` não funciona no contêiner.** Use os cronômetros manuais do log.
+- **Dump de vários fields muda os pontos de flush.** Compare só rodadas com o mesmo intervalo de dump, e rode
+  duas vezes.
+- **Teste no PC:** `tools/r1/run_pc.sh` usa caminhos do scratchpad e da ISO da sessão antiga
+  (`/tmp/claude-0/disc/...`). Ajuste-os numa sessão nova.
+  - O link do jogo precisa rodar dentro de `source/godhand-recomp/build-x64`. O `r2.sh build-pc` já faz isso.
+- **Código de saída 124** no fim da rodada do PC é normal: é o limite de tempo (`--time-limit`).
+- **SSBO de texturas no PC:** ~38,7% de pixels com diferença baixa (máx. 40) contra a referência, sempre igual. No
+  aparelho, a imagem da R saiu certa.

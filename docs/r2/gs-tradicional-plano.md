@@ -349,3 +349,59 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   - `r1-sistema.txt`: meminfo, tempo em cada frequência de CPU/GPU/DMC, térmica, dmesg do Mali;
   - `r1-resumo.txt`: linhas-chave de todas as rodadas e a lista de extensões GL.
 - São ~27 arquivos.
+
+### Resultado da 32a6cab7-completo no aparelho (medido, 26 arquivos, quadro 4945 comparado com o PC)
+| rodada | modo | fields/s | imagem |
+|---|---|---|---|
+| R | SSBO + break | 1,567 | certa |
+| K | R + pulo 1/2 | 2,587 | quadros válidos |
+| K3 | R + pulo 1/3 | 3,048 | quadros válidos |
+| N | break sem SSBO + WHY | 2,041 | **errada** |
+| S | base 58e8b41b (`FLUSHMODE=draw`) | 2,044 | **errada** |
+| L | SSBO + lazy | 1,558 | certa |
+- RAM do EE: 0 bytes diferentes em S×R, R×K, R×K3 e S×K (**medido**). O pulo não muda a lógica.
+- Os quadros de S e N são idênticos ao quadro errado antigo da 54c3a833 E. **Hipótese:** imagem da VRAM da carga do
+  state (o desenho não chega à VRAM no caminho sem SSBO). No PC o mesmo caminho dá imagem certa: precisa de bisseção
+  no aparelho.
+- Flush: dominado pela CLUT. Na R, 21,9 s dos 23,6 s de flush em 75 s (**medido**).
+- Extensões GL presentes: `GL_ARM_shader_framebuffer_fetch`, `GL_ARM_shader_framebuffer_fetch_depth_stencil` e
+  `GL_EXT_shader_pixel_local_storage`. dmesg: 2 falhas da GPU Mali 0x04. Térmica: até 81,5 °C.
+- **Decisão:** o SSBO de texturas fica **desligado por padrão**. Ele foi mais lento no aparelho (R 1,567 contra
+  58e8b41b 1,674).
+
+## Em andamento (29/11, só no PC, sem build nova para o aparelho): cópia na escrita e pendência sem desenho
+O código está em `patches/R2-cow-pendencia-WIP.patch`, um diff só de `gs_gpu_raster.inc` sobre a árvore da 32a6cab7.
+Ele **ainda não entrou** no `R2-arvore-completa.patch`.
+
+**O que foi feito (código):**
+- `PS2X_GS_RASTER_COW` (padrão ligado, `=0` desliga): redecodificar uma textura que os runs pendentes usam cria uma
+  textura GL nova (ou uma região nova do pool) em vez de desenhar antes. A textura antiga é apagada no fim do
+  próximo `rasterDraw` (`deferredDeletes`).
+- `PS2X_GS_RASTER_FEEDBACK=0`: desliga a gravação do alvo antes de textura que lê o próprio alvo. É um botão de
+  diagnóstico para a bisseção da S/N.
+- `rasterStore` agora desenha os runs pendentes mesmo quando o alvo não está sujo (antes retornava sem desenhar).
+- `rasterApplyPending(who)`: sem SSBO e com COW, em vez de desenhar só fecha o run atual (`rasterRunBreak`).
+  - `PS2X_GS_RASTER_PENDMASK` diz quem ainda desenha: 1 = textura do cache com página pendente, 2 = redecodificar
+    textura existente, 4 = textura nova. Padrão: 3.
+  - `PS2X_GS_RASTER_PENDDRAW=1` volta a desenhar sempre.
+- Novas linhas no log: "redecodificacoes por copia na escrita" e "pendencias sem desenho".
+
+**Medido no PC (llvmpipe, 120–150 s):**
+- **COW sozinho:** imagem do 4945 idêntica (cw = cw0), mas só ~300 `rasterDraw` a menos em ~20 mil. O ganho é
+  pequeno.
+- **Pendência sem desenho em todos os pontos (PENDMASK=0):** `rasterDraw` de 27 mil para 3,9 mil e +10% de
+  primitivas, mas a imagem muda (0,25–0,36% dos pixels, até 100 níveis). Não serve.
+- **Bisseção:**
+  - PENDMASK=1: imagem errada;
+  - PENDMASK=2: idêntica;
+  - PENDMASK=3: idêntica no 4945 com dump de 1 field, `rasterDraw` 4,7 mil;
+  - PENDMASK=5: idêntica (máx. 1).
+- **Problema:**
+  - com dump de 21 fields (4940–4960), duas rodadas de PENDMASK=3 diferem entre si em 19 quadros, até 73 níveis;
+  - a referência (PENDDRAW=1, COW=0) difere de si mesma em 13 quadros, mas no máximo 2 níveis;
+  - COW ligado com PENDDRAW=1 dá no máximo 1–2 níveis.
+  - Logo o COW está bom. O defeito é **intermitente** e aparece quando uma **textura nova** é decodificada sem
+    desenhar o pendente antes (bit 4). A causa ainda não foi achada (**hipótese:** alguma corrida entre a
+    decodificação/stage e os runs pendentes).
+- **Atenção:** dump de vários fields muda os pontos de flush. Compare sempre a mesma configuração de dump e rode duas
+  vezes.
