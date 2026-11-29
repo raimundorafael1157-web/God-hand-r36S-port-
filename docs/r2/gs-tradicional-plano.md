@@ -278,3 +278,16 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
     gravada e relida (cor + Z, 512x448) no próximo `rasterDraw`.
   - O ganho do L vinha de lotes maiores, não da barreira.
 - Base nova: 58e8b41b.
+
+## Build 75fc4990: texturas em SSBO (PS2X_GS_RASTER_TEXSSBO=1), 2026-11-29
+- **Ideia:** a decodificação (compute) escreve as texturas num pool SSBO de 24 MB (binding 15;
+  `PS2X_GS_RASTER_TEXPOOL_MB` muda o tamanho). O fragment shader lê os texels direto do pool, com filtro e repetição
+  feitos à mão (nearest/bilinear, repeat/clamp).
+  - Não há mais cópia stage→textura nem troca de FBO na decodificação.
+  - Quando o pool enche: desenha o pendente, zera o cache e reinicia.
+- **PC (medido):**
+  - quadro 4945 vs raster anterior: 38,7% dos pixels diferentes, mas 0,001% acima de 16 (média 1,18; é o
+    arredondamento do bilinear feito à mão);
+  - vs compute: 0,096% acima de 16, média 2,29 (raster com textura GL: 0,097% / 2,38);
+  - 8 reinícios do pool em 50 s.
+- **Pacote GodHand-R2-raster-75fc4990.zip:** R (TEXSSBO, 120 s) e S (base 58e8b41b, 90 s) na mesma sessão.

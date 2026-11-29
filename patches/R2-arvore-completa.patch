@@ -2462,8 +2462,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          return false;
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 04:48:56.798424183 +0000
-@@ -0,0 +1,1535 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 05:45:25.351464397 +0000
+@@ -0,0 +1,1621 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -2701,6 +2701,16 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        uint32_t listW = 0u, listH = 0u;
 +    };
 +    std::unordered_map<uint64_t, RasterTex> rasterTextures;
++    // R2: PS2X_GS_RASTER_TEXSSBO=1: texturas num SSBO (binding 15) lidas pelo fragment shader; a decodificacao escreve
++    // direto la (sem copia stage->textura e sem trocar de FBO, o que no Mali encerra a passada do alvo).
++    GLuint rTexPool = 0u;
++    uint32_t poolWords = 0u, poolUsed = 0u;
++    uint64_t poolResets = 0u;
++    static bool texSsbo()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_TEXSSBO"); return e && *e == '1'; }();
++        return v;
++    }
 +    int lastRunBox[4] = {0, 0, -1, -1}; // area coberta pelo ultimo run (so para runs de duas passadas)
 +    uint64_t splitOverlapBreaks = 0u;
 +    uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u;
@@ -2895,6 +2905,27 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +in vec3 vStq;
 +in float vFog;
 +uniform highp sampler2D uTex;
++layout(std430, binding = 15) readonly buffer TexPool { uint texPool[]; };
++uniform ivec4 uPool; // offset (palavras), largura, altura, ligado
++uniform ivec4 uSamp; // linear, clamp S, clamp T
++vec4 poolFetch(ivec2 c)
++{
++    c.x = uSamp.y != 0 ? clamp(c.x, 0, uPool.y - 1) : (c.x & (uPool.y - 1));
++    c.y = uSamp.z != 0 ? clamp(c.y, 0, uPool.z - 1) : (c.y & (uPool.z - 1));
++    return unpackUnorm4x8(texPool[uPool.x + c.y * uPool.y + c.x]);
++}
++vec4 sampleTex(vec2 uv)
++{
++    if (uPool.w == 0)
++        return texture(uTex, uv);
++    vec2 t = uv * vec2(uPool.yz);
++    if (uSamp.x == 0)
++        return poolFetch(ivec2(floor(t)));
++    t -= 0.5;
++    ivec2 i = ivec2(floor(t));
++    vec2 f = t - floor(t);
++    return mix(mix(poolFetch(i), poolFetch(i + ivec2(1, 0)), f.x), mix(poolFetch(i + ivec2(0, 1)), poolFetch(i + ivec2(1, 1)), f.x), f.y);
++}
 +uniform ivec4 uMode; // tme, tfx, tcc, fst
 +uniform ivec4 uTest; // ate, atst, aref, pass (0 todos, 1 so os que passam, 2 so os que falham)
 +uniform vec4 uFog;   // rgb (0..255), fge
@@ -2909,7 +2940,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    if (uMode.x != 0)
 +    {
 +        vec2 uv = uMode.w != 0 ? vStq.xy : vStq.xy / vStq.z;
-+        ivec4 t = ivec4(floor(texture(uTex, uv) * 255.0 + 0.5));
++        ivec4 t = ivec4(floor(sampleTex(uv) * 255.0 + 0.5));
 +        bool tcc = uMode.z != 0;
 +        if (uMode.y == 0)
 +            c = ivec4(c8((t.r * vc.r) >> 7), c8((t.g * vc.g) >> 7), c8((t.b * vc.b) >> 7), tcc ? c8((t.a * vc.a) >> 7) : vc.a);
@@ -3045,8 +3076,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            std::fprintf(stderr, "[gs-raster] shaders graficos nao compilaram: raster desligado\n");
 +            return false;
 +        }
-+        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend"};
-+        for (int i = 0; i < 6; ++i)
++        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend", "uPool", "uSamp"};
++        for (int i = 0; i < 8; ++i)
 +            rDrawLoc[i] = gl().GetUniformLocation(rDrawProgram, names[i]);
 +        rZWriteLoc[0] = gl().GetUniformLocation(rZWriteProgram, "uZ");
 +        rZWriteLoc[1] = gl().GetUniformLocation(rZWriteProgram, "uScale");
@@ -3578,6 +3609,50 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        rasterApplyPending();
 +        ++decodeWhy[!e.tex ? 0 : (e.w != w || e.h != h) ? 1 : e.genSum != gen ? 2 : e.clutTag != clutTag ? 3 : 4];
 +        const uint64_t t0 = rnow();
++        if (texSsbo() && (!e.tex || e.w != w || e.h != h))
++        {
++            const uint32_t words = (w * h + 3u) & ~3u; // offset em bytes multiplo de 16
++            if (!rTexPool)
++            {
++                const char *mb = std::getenv("PS2X_GS_RASTER_TEXPOOL_MB");
++                poolWords = static_cast<uint32_t>((mb ? std::max(4, std::atoi(mb)) : 24) * 1024 * 256);
++                gl().GenBuffers(1, &rTexPool);
++                gl().BindBuffer(kShaderStorageBuffer, rTexPool);
++                gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(poolWords) * 4, nullptr, kDynamicDraw);
++                std::fprintf(stderr, "[gs-raster] texturas em SSBO: %u MB\n", poolWords / (1024u * 256u));
++            }
++            if (poolUsed + words > poolWords)
++            {
++                rasterDraw(); // os runs pendentes leem o pool
++                rasterTextures.clear();
++                poolUsed = 0u;
++                ++poolResets;
++                lastTexKey = ~0ull;
++                lastTex = 0u;
++                return rasterTextureImpl(s, w, h);
++            }
++            e.tex = poolUsed + 1u; // identificador (offset + 1), nao e nome GL
++            poolUsed += words;
++            e.w = w;
++            e.h = h;
++        }
++        if (texSsbo())
++        {
++            gl().MemBarrier(kShaderStorageBarrierBit);
++            rasterBindBuffers();
++            gl().BindBufferRange(kShaderStorageBuffer, 14u, rTexPool, static_cast<GLintptr>(e.tex - 1u) * 4, static_cast<GLsizeiptr>(w) * h * 4);
++            gl().UseProgram(rDecode.id);
++            gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, w | (h << 16));
++            gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
++            gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
++            gl().DispatchCompute((w + 7u) / 8u, (h + 7u) / 8u, 1u);
++            gl().MemBarrier(kShaderStorageBarrierBit);
++            e.genSum = gen;
++            e.clutTag = clutTag;
++            ++rstat.decodes;
++            rstat.decodeNs += rnow() - t0;
++            return lastTex = e.tex;
++        }
 +        if (!e.tex || e.w != w || e.h != h)
 +        {
 +            if (e.tex)
@@ -3881,8 +3956,14 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        else
 +            gl().Disable(kDepthTest);
 +        gl().Scissor(r.sx0, r.sy0, r.sx1 - r.sx0 + 1, r.sy1 - r.sy0 + 1);
-+        if (r.mode[0])
++        if (r.mode[0] && texSsbo())
 +        {
++            gl().Uniform4i(rDrawLoc[6], static_cast<GLint>(r.tex - 1u), static_cast<GLint>(r.texW), static_cast<GLint>(r.texH), 1);
++            gl().Uniform4i(rDrawLoc[7], r.linear ? 1 : 0, r.wrapS ? 1 : 0, r.wrapT ? 1 : 0, 0);
++        }
++        else if (r.mode[0])
++        {
++            gl().Uniform4i(rDrawLoc[6], 0, 1, 1, 0);
 +            gl().ActiveTexture(kTexture0);
 +            gl().BindTexture(kTexture2D, r.tex);
 +            const GLenum filter = r.linear ? kLinear : kNearest;
@@ -3936,6 +4017,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        gl().Disable(kDither);
 +        gl().Enable(kScissorTest);
 +        gl().UseProgram(rDrawProgram);
++        if (rTexPool)
++            gl().BindBufferBase(kShaderStorageBuffer, 15u, rTexPool);
 +        gl().Uniform2f(rDrawLoc[0], static_cast<float>(rtW), static_cast<float>(rtH));
 +        gl().Uniform1i(rDrawLoc[1], 0);
 +        gl().BindVertexArray(rtVao);
@@ -3988,6 +4071,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        std::fprintf(stderr, "[gs-raster] novas: paleta diferente %llu, despejada %llu, inedita %llu | invalidacao total %llu, CLUT desconhecida %llu, despejos %llu, cache %zu\n",
 +                     (unsigned long long)novaWhy[0], (unsigned long long)novaWhy[1], (unsigned long long)novaWhy[2], (unsigned long long)touchAllCount,
 +                     (unsigned long long)clutUnknownCount, (unsigned long long)evictions, rasterTextures.size());
++        if (texSsbo())
++            std::fprintf(stderr, "[gs-raster] texturas em SSBO: %u de %u palavras em uso, %llu reinicios do pool\n", poolUsed, poolWords,
++                         (unsigned long long)poolResets);
 +        std::fprintf(stderr, "[gs-raster] runs de duas passadas cortados por sobreposicao: %llu\n", (unsigned long long)splitOverlapBreaks);
 +        std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache)\n",
 +                     (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes);
