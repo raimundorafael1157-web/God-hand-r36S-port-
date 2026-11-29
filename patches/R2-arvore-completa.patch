@@ -368,8 +368,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  }
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 00:53:13.081118961 +0000
-@@ -0,0 +1,906 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 06:01:02.203026999 +0000
+@@ -0,0 +1,907 @@
 +// R1-A (R36H): GSGL::Context on Linux through EGL + OpenGL ES 3.2 (Mali-G31 on the R36H, Mesa on the PC).
 +// Included by gs_gl.cpp outside Windows. The backend keeps calling the desktop names; what OpenGL ES lacks is
 +// supplied here:
@@ -1231,6 +1231,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            std::fprintf(stderr, "[gs-glcheck] GL error checking on; max work group count %d x %d x %d\n", maxCount[0], maxCount[1], maxCount[2]);
 +        }
 +        const char *glExtensions = reinterpret_cast<const char *>(a.GetString(0x1F03));
++        std::fprintf(stderr, "[gs-gles] extensoes: %s\n", glExtensions ? glExtensions : "(nenhuma)");
 +        std::fprintf(stderr,
 +                     "[gs-gles] %s display, %s context%s; SSBO bindings %d, compute SSBO blocks %d, max block %lld MB; "
 +                     "buffer storage %s; SSBO remap %s; %s\n",
@@ -1278,7 +1279,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +}
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-28 14:02:33.624261513 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 04:48:56.799769223 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 06:07:35.735583584 +0000
 @@ -1,4 +1,5 @@
  #include "runtime/gs/gs_gpu_backend.h"
 +#include "runtime/gs/gs_cpu_backend.h"
@@ -1312,7 +1313,22 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      uint32_t ringChunk = 0u;
      size_t ringOffset = 0u;
      std::array<GLsync, kRingChunks> ringFences{};
-@@ -750,8 +755,15 @@
+@@ -471,7 +476,14 @@
+     {
+         if (prof.enabled && primCount != 0u)
+             ++prof.reasons[reason];
++        const auto f0 = std::chrono::steady_clock::now();
++        const bool empty = primCount == 0u && clutOps.empty();
+         flushBatch();
++        const uint32_t r = reason < 8u ? reason : 7u;
++        ++flushByReason[r];
++        if (empty)
++            ++flushEmptyByReason[r];
++        flushMsByReason[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f0).count();
+     }
+ 
+     GLuint profQuery()
+@@ -750,8 +762,15 @@
      {
          const size_t payloadSize = size;
          size = std::max<size_t>(size, 16u);
@@ -1329,7 +1345,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          ringOffset = (ringOffset + kRingAlign - 1u) & ~(kRingAlign - 1u);
          if (ringOffset + size > kRingChunk)
          {
-@@ -768,7 +780,17 @@
+@@ -768,7 +787,17 @@
              ringOffset = 0u;
          }
          const size_t offset = static_cast<size_t>(ringChunk) * kRingChunk + ringOffset;
@@ -1348,7 +1364,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          {
              std::memcpy(ring + offset, data, payloadSize);
              if (payloadSize < size)
-@@ -911,6 +933,36 @@
+@@ -911,6 +940,36 @@
              std::string log(static_cast<size_t>(std::max(length, 1)), '\0');
              gl().GetShaderInfoLog(shader, length, nullptr, log.data());
              std::fprintf(stderr, "[gs-gpu] shader compile failed:\n%s\n", log.c_str());
@@ -1385,7 +1401,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
              std::fflush(stderr);
              gl().DeleteShader(shader);
              return false;
-@@ -1487,6 +1539,16 @@
+@@ -1487,6 +1546,16 @@
          std::string error;
          if (!context.Create(error))
          {
@@ -1402,7 +1418,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
              std::fprintf(stderr, "[gs-gpu] %s\n", error.c_str());
              std::fflush(stderr);
              failed = true;
-@@ -1494,6 +1556,7 @@
+@@ -1494,6 +1563,7 @@
          }
          std::fprintf(stderr, "[gs-gpu] %s / %s\n", reinterpret_cast<const char *>(gl().GetString(kRenderer)),
                       reinterpret_cast<const char *>(gl().GetString(kVersion)));
@@ -1410,7 +1426,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          std::fflush(stderr);
  
          GSSwizzle::GetFormat(0u);
-@@ -1544,28 +1607,75 @@
+@@ -1544,28 +1614,75 @@
          clutOpBuffer = makeBuffer(16u, nullptr, 8u);
          pageMapBuffer = makeBuffer(16u, nullptr, 9u);
          dataCapacity = 16u;
@@ -1502,7 +1518,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          const char *hashValue = std::getenv("PS2X_FRAME_HASH");
          if (context.Shared() && hashValue && *hashValue == '1')
          {
-@@ -1590,6 +1700,9 @@
+@@ -1590,6 +1707,9 @@
              }
          }
          initialized = true;
@@ -1512,7 +1528,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          if (hostVram)
              uploadHostVram();
          return true;
-@@ -1598,6 +1711,11 @@
+@@ -1598,6 +1718,11 @@
      void barrier()
      {
          gl().MemBarrier(kAllBarrierBits);
@@ -1524,7 +1540,46 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      }
  
      void uploadHostVram()
-@@ -2447,7 +2565,7 @@
+@@ -1849,8 +1974,25 @@
+         } flushLog{flushStart, flushPrims, fallback, hwRingWaitMs, hwVariantMs};
+         hwRingWaitMs = 0.0;
+         hwVariantMs = 0.0;
++        // R2 (diagnostico): onde o flush gasta o tempo
++        struct FlushParts
++        {
++            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++            double &total, &ringTotal;
++            double &ring;
++            ~FlushParts()
++            {
++                total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++                ringTotal += ring;
++            }
++        } flushParts{std::chrono::steady_clock::now(), flushMsTotal, flushRingMsTotal, hwRingWaitMs};
++        ++flushCount;
+         if (initialized)
++        {
++            const auto x0 = std::chrono::steady_clock::now();
+             executeTransfers();
++            flushXferMsTotal += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - x0).count();
++        }
+         if (!initialized || (primCount == 0u && clutOps.empty()))
+         {
+             resetBatch();
+@@ -1859,7 +2001,11 @@
+         const Api &g = gl();
+         if (epoch != 0u)
+             bindUpload(9u, pageMapBuffer, pageMaps.data(), static_cast<size_t>(epoch) * kPages * sizeof(uint32_t));
+-        dispatchClutOps();
++        {
++            const auto c0 = std::chrono::steady_clock::now();
++            dispatchClutOps();
++            flushClutMsTotal += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
++        }
+         if (scale > 1u && primCount != 0u)
+             uploadHiresPages();
+         bool drawn = false;
+@@ -2447,7 +2593,7 @@
          std::memcpy(p + 11, &v0.z, 8u);
          std::memcpy(p + 13, &v1.z, 8u);
          std::memcpy(p + 15, &v2.z, 8u);
@@ -1533,7 +1588,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          {
              p[33] = static_cast<uint32_t>(std::clamp(std::floor(v0.z + 0.5), 0.0, 4294967295.0));
              p[34] = fbits(static_cast<float>(v1.z - v0.z));
-@@ -2606,6 +2724,8 @@
+@@ -2606,6 +2752,8 @@
          op.cov = texclut.cov;
          op.epoch = epoch;
          clutOps.push_back(op);
@@ -1542,7 +1597,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          ++batchClutLoads;
          batchClutPages |= source;
      }
-@@ -2820,6 +2940,8 @@
+@@ -2820,6 +2968,8 @@
              return false;
          flushFor(3u);
          const size_t bytes = static_cast<size_t>(total) * 4u;
@@ -1551,7 +1606,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          if (slot->capacity < bytes)
          {
              if (slot->buffer)
-@@ -2959,7 +3081,13 @@
+@@ -2959,7 +3109,13 @@
          lastFrame.sourceFbp = slot.displayFbp;
          lastFrame.usedPreferred = false;
          lastFrame.pixels.resize(static_cast<size_t>(slot.width) * slot.height * 4u);
@@ -1566,7 +1621,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      }
  
      PresentationFrame presentAsync(uint32_t width, uint32_t height, uint32_t displayFbp)
-@@ -2986,8 +3114,16 @@
+@@ -2986,8 +3142,16 @@
              gl().GenBuffers(1, &slot.buffer);
              gl().BindBuffer(kCopyWriteBuffer, slot.buffer);
              const GLbitfield flags = kMapReadBit | kMapPersistentBit | kMapCoherentBit;
@@ -1585,7 +1640,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
              slot.capacity = bytes;
          }
          barrier();
-@@ -3078,6 +3214,7 @@
+@@ -3078,6 +3242,7 @@
      void writeClut(const std::array<uint16_t, 512> &values)
      {
          clutKeyValid = false;
@@ -1593,7 +1648,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          std::array<uint32_t, 256> words{};
          for (uint32_t i = 0; i < 256u; ++i)
              words[i] = static_cast<uint32_t>(values[i * 2u]) | (static_cast<uint32_t>(values[i * 2u + 1u]) << 16u);
-@@ -3097,6 +3234,8 @@
+@@ -3097,6 +3262,8 @@
              values[i * 2u + 1u] = static_cast<uint16_t>(words[i] >> 16u);
          }
      }
@@ -1602,7 +1657,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  };
  
  // PS2X_GS_ASYNC_PRESENT: 0 = synchronous readback of the displayed image; 1 = asynchronous, shows the newest readback
-@@ -3128,7 +3267,6 @@
+@@ -3128,7 +3295,6 @@
      m_impl->fastTriangleSetup = !setting || std::string_view(setting) != "0";
  }
  
@@ -1610,7 +1665,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  
  void GSGpuBackend::SetTexturePageCacheEnabled(bool enabled)
  {
-@@ -3140,11 +3278,463 @@
+@@ -3140,11 +3306,463 @@
      m_impl->fastTriangleSetup = enabled;
  }
  
@@ -2074,7 +2129,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
  {
      Impl &d = *m_impl;
-@@ -3158,6 +3748,13 @@
+@@ -3158,6 +3776,13 @@
  
  void GSGpuBackend::Reset()
  {
@@ -2088,7 +2143,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      ++d.contentRevision;
      d.flushBatch();
-@@ -3177,9 +3774,73 @@
+@@ -3177,9 +3802,73 @@
  
  void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
@@ -2146,7 +2201,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +                              static_cast<unsigned long long>(c.alpha), batch.state.prim.tme ? 1 : 0, c.tex0.psm, static_cast<unsigned long long>(c.clamp),
 +                              static_cast<int>((c.test >> 16) & 1u), c.zbuf.psm, static_cast<int>((c.test >> 14) & 1u));
 +                ++hist[key];
-+                if ((++seen % 20000u) == 0u)
++                if ((++seen % 2000u) == 0u)
 +                {
 +                    std::vector<std::pair<uint64_t, std::string>> v;
 +                    for (auto &kv : hist) v.push_back({kv.second, kv.first});
@@ -2162,7 +2217,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      ++d.contentRevision;
      switch (batch.state.prim.type)
      {
-@@ -3210,13 +3871,102 @@
+@@ -3210,13 +3899,102 @@
  
  void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
  {
@@ -2265,7 +2320,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (command.direction == 2u)
          ++d.contentRevision;
-@@ -3246,6 +3996,9 @@
+@@ -3246,6 +4024,9 @@
      {
          const std::bitset<kPages> &destination = d.transferPages;
          flush = (destination & d.writePages).any();
@@ -2275,7 +2330,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          if (!flush && !d.copyOnWrite(destination & (d.readPages | d.batchClutPages)))
              flush = true;
          if (d.prof.enabled && flush && d.primCount != 0u)
-@@ -3278,6 +4031,9 @@
+@@ -3278,6 +4059,9 @@
  
  bool GSGpuBackend::BeginDownloadAsync(const GSTransferCommand &command, std::function<void(std::vector<uint8_t> &&)> done)
  {
@@ -2285,7 +2340,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      static const bool enabled = []
      {
          const char *setting = std::getenv("PS2X_GS_ASYNC_DOWNLOAD");
-@@ -3291,7 +4047,20 @@
+@@ -3291,7 +4075,20 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -2306,7 +2361,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      if (data && sizeBytes)
          ++d.contentRevision;
      if (!d.ensure())
-@@ -3301,15 +4070,33 @@
+@@ -3301,15 +4098,33 @@
  
  void GSGpuBackend::Flush()
  {
@@ -2340,7 +2395,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (!d.hostVram || !d.hostVramSize || !d.ensure())
          return;
-@@ -3320,6 +4107,10 @@
+@@ -3320,6 +4135,10 @@
  
  PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
  {
@@ -2351,7 +2406,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      PresentationFrame result{};
      if (!d.ensure())
-@@ -3427,6 +4218,16 @@
+@@ -3427,6 +4246,16 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -2368,7 +2423,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure() || context.frame.fbw == 0u)
-@@ -3470,6 +4271,9 @@
+@@ -3470,6 +4299,9 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -2378,7 +2433,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (!dst || maxBytes == 0u || d.localToHostReadPos >= d.localToHost.size())
          return 0u;
-@@ -3482,6 +4286,9 @@
+@@ -3482,6 +4314,9 @@
  
  uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -2388,7 +2443,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (!d.ensure())
          return 0u;
-@@ -3500,6 +4307,19 @@
+@@ -3500,6 +4335,19 @@
  
  void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
  {
@@ -2408,7 +2463,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure())
-@@ -3516,6 +4336,12 @@
+@@ -3516,6 +4364,12 @@
  
  void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
  {
@@ -2421,7 +2476,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (!d.ensure())
      {
-@@ -3529,6 +4355,8 @@
+@@ -3529,6 +4383,8 @@
  
  GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
  {
@@ -2430,7 +2485,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      const Impl &d = *m_impl;
      GSTransferSnapshot result = d.transferState;
      result.localToHostPendingBytes = d.localToHostReadPos < d.localToHost.size() ? d.localToHost.size() - d.localToHostReadPos : 0u;
-@@ -3537,6 +4365,9 @@
+@@ -3537,6 +4393,9 @@
  
  bool GSGpuBackend::ExportState(GSBackendState &out)
  {
@@ -2440,7 +2495,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Impl &d = *m_impl;
      if (!d.ensure())
          return false;
-@@ -3554,6 +4385,19 @@
+@@ -3554,6 +4413,19 @@
  
  bool GSGpuBackend::ImportState(const GSBackendState &state)
  {
@@ -2462,8 +2517,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          return false;
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 05:45:25.351464397 +0000
-@@ -0,0 +1,1621 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 06:10:51.431553048 +0000
+@@ -0,0 +1,1709 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -2476,6 +2531,10 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    //   - qualquer operacao do compute que leia ou escreva a VRAM chama rasterLeave(): desenha o pendente, escreve de
 +    //     volta na VRAM o retangulo sujo (cor e Z) e, se a operacao pode escrever a VRAM, descarta os alvos.
 +    // ===============================================================================================================
++    double flushMsTotal = 0.0, flushXferMsTotal = 0.0, flushClutMsTotal = 0.0, flushRingMsTotal = 0.0;
++    uint64_t flushCount = 0u;
++    uint64_t flushByReason[8]{}, flushEmptyByReason[8]{};
++    double flushMsByReason[8]{};
 +    bool rasterRequested = false;
 +    bool rasterReady = false;
 +    bool rasterFailed = false;
@@ -2698,6 +2757,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        uint64_t lastUse = 0u;
 +        std::bitset<kPages> pages;
 +        std::vector<uint16_t> pageList; // paginas lidas (dependem so da chave): calculadas uma vez
++        uint32_t orig[4]{};
 +        uint32_t listW = 0u, listH = 0u;
 +    };
 +    std::unordered_map<uint64_t, RasterTex> rasterTextures;
@@ -2713,7 +2773,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    }
 +    int lastRunBox[4] = {0, 0, -1, -1}; // area coberta pelo ultimo run (so para runs de duas passadas)
 +    uint64_t splitOverlapBreaks = 0u;
-+    uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u;
++    uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u, feedbackStores = 0u;
++    uint32_t texOrig[4]{}; // regiao da ultima textura devolvida
 +    uint64_t rasterUse = 0u;
 +    struct RasterRun
 +    {
@@ -2731,6 +2792,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        bool zwrite = false;
 +        bool linear = false;
 +        uint32_t wrapS = 0u, wrapT = 0u;
++        int32_t reg[4]{};  // MINU, MAXU, MINV, MAXV (REGION_CLAMP/REPEAT)
++        int32_t orig[4]{}; // regiao guardada no pool: u0, v0, largura, altura
 +        int32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
 +    };
 +    std::vector<float> rasterVerts;
@@ -2855,7 +2918,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    uint w = uTex.w & 0xFFFFu, h = uTex.w >> 16u;
 +    if (p.x >= w || p.y >= h) return;
 +    uint psm = uTex.z;
-+    uint raw = readPixel(psm, uTex.x, uTex.y, p.x, p.y);
++    uint raw = readPixel(psm, uTex.x, uTex.y, p.x + (uTexa.w & 0xFFFFu), p.y + (uTexa.w >> 16u)); // origem da regiao
 +    uint texel;
 +    if (rIsFour(psm) || rIsEight(psm)) texel = rClut(psm, raw);
 +    else if (psm == 1u || psm == 0x31u) texel = rTexa(1u, raw & 0x00FFFFFFu);
@@ -2907,12 +2970,22 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +uniform highp sampler2D uTex;
 +layout(std430, binding = 15) readonly buffer TexPool { uint texPool[]; };
 +uniform ivec4 uPool; // offset (palavras), largura, altura, ligado
-+uniform ivec4 uSamp; // linear, clamp S, clamp T
++uniform ivec4 uSamp;   // linear, modo S, modo T (0 repeat, 1 clamp, 2 region clamp, 3 region repeat)
++uniform ivec4 uRegion; // MINU, MAXU, MINV, MAXV
++uniform ivec4 uOrig;   // regiao guardada no pool: u0, v0, largura, altura
++int wrapCoord(int c, int mode, int size, int mn, int mx)
++{
++    if (mode == 0) return c & (size - 1);
++    if (mode == 1) return clamp(c, 0, size - 1);
++    if (mode == 2) return clamp(c, mn, mx);
++    return ((c & mn) | mx) & (size - 1);
++}
 +vec4 poolFetch(ivec2 c)
 +{
-+    c.x = uSamp.y != 0 ? clamp(c.x, 0, uPool.y - 1) : (c.x & (uPool.y - 1));
-+    c.y = uSamp.z != 0 ? clamp(c.y, 0, uPool.z - 1) : (c.y & (uPool.z - 1));
-+    return unpackUnorm4x8(texPool[uPool.x + c.y * uPool.y + c.x]);
++    c.x = wrapCoord(c.x, uSamp.y, uPool.y, uRegion.x, uRegion.y);
++    c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
++    c = clamp(c - uOrig.xy, ivec2(0), uOrig.zw - 1);
++    return unpackUnorm4x8(texPool[uPool.x + c.y * uOrig.z + c.x]);
 +}
 +vec4 sampleTex(vec2 uv)
 +{
@@ -3076,8 +3149,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            std::fprintf(stderr, "[gs-raster] shaders graficos nao compilaram: raster desligado\n");
 +            return false;
 +        }
-+        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend", "uPool", "uSamp"};
-+        for (int i = 0; i < 8; ++i)
++        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend", "uPool", "uSamp", "uRegion", "uOrig"};
++        for (int i = 0; i < 10; ++i)
 +            rDrawLoc[i] = gl().GetUniformLocation(rDrawProgram, names[i]);
 +        rZWriteLoc[0] = gl().GetUniformLocation(rZWriteProgram, "uZ");
 +        rZWriteLoc[1] = gl().GetUniformLocation(rZWriteProgram, "uScale");
@@ -3164,8 +3237,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            }
 +            if (c.tex0.tw > 10u || c.tex0.th > 10u)
 +                return 7;
-+            if ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u)
-+                return 8; // REGION_CLAMP/REPEAT
++            if (!texSsbo() && ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u))
++                return 8; // REGION_CLAMP/REPEAT (o modo SSBO faz no shader)
 +        }
 +        return -1;
 +    }
@@ -3556,8 +3629,39 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            const auto &texa = s.texa;
 +            key ^= (static_cast<uint64_t>(texa.ta0) << 40) ^ (static_cast<uint64_t>(texa.ta1) << 48) ^ (static_cast<uint64_t>(texa.aem ? 1u : 0u) << 56);
 +        }
++        // regiao guardada (modo SSBO): REGION_CLAMP em um eixo guarda so [MIN, MAX] desse eixo
++        uint32_t org[4] = {0u, 0u, w, h};
++        if (texSsbo())
++        {
++            const uint64_t cl = s.context.clamp;
++            const uint32_t minu = static_cast<uint32_t>((cl >> 4) & 0x3FFu), maxu = static_cast<uint32_t>((cl >> 14) & 0x3FFu);
++            const uint32_t minv = static_cast<uint32_t>((cl >> 24) & 0x3FFu), maxv = static_cast<uint32_t>((cl >> 34) & 0x3FFu);
++            if ((cl & 3u) == 2u && minu <= maxu && minu < w)
++            {
++                org[0] = minu;
++                org[2] = std::min(maxu, w - 1u) - minu + 1u;
++            }
++            if (((cl >> 2) & 3u) == 2u && minv <= maxv && minv < h)
++            {
++                org[1] = minv;
++                org[3] = std::min(maxv, h - 1u) - minv + 1u;
++            }
++            if (org[2] != w || org[3] != h)
++                key = mix64(key, (static_cast<uint64_t>(org[0]) << 48) | (static_cast<uint64_t>(org[1]) << 32) | (org[2] << 16) | org[3]);
++        }
 +        const uint64_t baseKey = key;
 +        key ^= clutTag * 0x9E3779B97F4A7C15ull;
++        // a textura le paginas do alvo com desenho pendente: grava o alvo antes (a geracao das paginas sobe e a textura
++        // e decodificada de novo). Antes isso so acontecia com primitivas que iam para o compute.
++        if (rtResident && rtDirty)
++        {
++            auto it = rasterTextures.find(key);
++            if (it != rasterTextures.end() && !it->second.pageList.empty() && (it->second.pages & rtPages).any())
++            {
++                ++feedbackStores;
++                rasterStore();
++            }
++        }
 +        if (key == lastTexKey && pageGenAll == lastTexGenAll && lastTex)
 +        {
 +            w = lastTexW;
@@ -3568,7 +3672,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        if (e.pageList.empty() || e.listW != w || e.listH != h)
 +        {
 +            std::bitset<kPages> marked;
-+            markPages(marked, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), 0, 0, static_cast<int>(w) - 1, static_cast<int>(h) - 1);
++            markPages(marked, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), static_cast<int>(org[0]), static_cast<int>(org[1]),
++                      static_cast<int>(org[0] + org[2]) - 1, static_cast<int>(org[1] + org[3]) - 1);
 +            e.pageList.clear();
 +            for (uint32_t page = 0; page < kPages; ++page)
 +                if (marked.test(page))
@@ -3576,8 +3681,17 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            e.pages = marked;
 +            e.listW = w;
 +            e.listH = h;
++            for (int i = 0; i < 4; ++i)
++                e.orig[i] = org[i];
 +            ++pageListBuilds;
++            if (rtResident && rtDirty && (marked & rtPages).any())
++            {
++                ++feedbackStores;
++                rasterStore();
++            }
 +        }
++        for (int i = 0; i < 4; ++i)
++            texOrig[i] = e.orig[i];
 +        const std::bitset<kPages> &pages = e.pages;
 +        uint64_t gen = 0u;
 +        for (uint16_t page : e.pageList)
@@ -3611,7 +3725,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        const uint64_t t0 = rnow();
 +        if (texSsbo() && (!e.tex || e.w != w || e.h != h))
 +        {
-+            const uint32_t words = (w * h + 3u) & ~3u; // offset em bytes multiplo de 16
++            const uint32_t words = (e.orig[2] * e.orig[3] + 3u) & ~3u; // offset em bytes multiplo de 16
 +            if (!rTexPool)
 +            {
 +                const char *mb = std::getenv("PS2X_GS_RASTER_TEXPOOL_MB");
@@ -3640,12 +3754,13 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        {
 +            gl().MemBarrier(kShaderStorageBarrierBit);
 +            rasterBindBuffers();
-+            gl().BindBufferRange(kShaderStorageBuffer, 14u, rTexPool, static_cast<GLintptr>(e.tex - 1u) * 4, static_cast<GLsizeiptr>(w) * h * 4);
++            const uint32_t rw = e.orig[2], rh = e.orig[3];
++            gl().BindBufferRange(kShaderStorageBuffer, 14u, rTexPool, static_cast<GLintptr>(e.tex - 1u) * 4, static_cast<GLsizeiptr>(rw) * rh * 4);
 +            gl().UseProgram(rDecode.id);
-+            gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, w | (h << 16));
++            gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, rw | (rh << 16));
 +            gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
-+            gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
-+            gl().DispatchCompute((w + 7u) / 8u, (h + 7u) / 8u, 1u);
++            gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, e.orig[0] | (e.orig[1] << 16));
++            gl().DispatchCompute((rw + 7u) / 8u, (rh + 7u) / 8u, 1u);
 +            gl().MemBarrier(kShaderStorageBarrierBit);
 +            e.genSum = gen;
 +            e.clutTag = clutTag;
@@ -3728,14 +3843,22 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        // lazy = so antes de ler a VRAM (muda a ordem dos runs de duas passadas: 20 pixels diferentes no PC);
 +        // padrao = lazy + desenha o pendente nos pontos antigos (mesma imagem do eager, sem esperar a fila do compute).
 +        static const int flushMode = [] { const char *v = std::getenv("PS2X_GS_RASTER_FLUSHMODE"); const char *l = std::getenv("PS2X_GS_RASTER_LAZYFLUSH");
-+            if (v && std::strcmp(v, "eager") == 0) return 0; if ((v && std::strcmp(v, "lazy") == 0) || (l && *l == '1')) return 1; return 2; }();
++            if (v && std::strcmp(v, "eager") == 0) return 0; if ((v && std::strcmp(v, "lazy") == 0) || (l && *l == '1')) return 1;
++            if (v && std::strcmp(v, "draw") == 0) return 2; return 3; }();
++        // 3 (padrao, "break"): em vez de desenhar o pendente nos pontos antigos, so fecha o run atual. Os runs ficam iguais
++        // aos do modo "draw" (mesma ordem das duas passadas, mesma imagem), mas vao para a GPU num rasterDraw so.
 +        const bool eagerFlush = flushMode == 0;
 +        static const int lazyProbe0 = [] { const char *v = std::getenv("PS2X_GS_RASTER_LAZYPROBE"); return v ? std::atoi(v) : 0; }();
-+        const int lazyProbe = flushMode == 2 ? 1 : lazyProbe0;
++        const int lazyProbe = flushMode >= 2 ? 1 : lazyProbe0;
 +        if (!eagerFlush && lazyProbe && rasterClutPending && s.prim.tme && pendingDrawnEpoch != pendingEpoch)
 +        {
 +            pendingDrawnEpoch = pendingEpoch; // como o antigo: uma vez por nova pendencia   // diagnostico: no modo adiado, faz so parte do que o flush antigo fazia (1 = desenho, 2 = fila do compute)
-+            if (lazyProbe & 1)
++            if ((lazyProbe & 1) && flushMode == 3)
++            {
++                rasterRunBreak = true;
++                ++runBreaks;
++            }
++            else if (lazyProbe & 1)
 +                rasterDraw();
 +            if (lazyProbe & 2)
 +            {
@@ -3766,6 +3889,11 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            run.mode[3] = (s.prim.fst || s.prim.type == GS_PRIM_SPRITE) ? 1 : 0; // sprite: coordenadas ja normalizadas, q = 1
 +            run.linear = s.linearFilter;
 +            run.wrapS = static_cast<uint32_t>(c.clamp & 3u);
++            run.reg[0] = static_cast<int32_t>((c.clamp >> 4) & 0x3FFu); run.reg[1] = static_cast<int32_t>((c.clamp >> 14) & 0x3FFu);
++            run.reg[2] = static_cast<int32_t>((c.clamp >> 24) & 0x3FFu); run.reg[3] = static_cast<int32_t>((c.clamp >> 34) & 0x3FFu);
++            if (texSsbo())
++                for (int i = 0; i < 4; ++i)
++                    run.orig[i] = static_cast<int32_t>(texOrig[i]);
 +            run.wrapT = static_cast<uint32_t>((c.clamp >> 2) & 3u);
 +        }
 +        const uint64_t test = c.test;
@@ -3872,7 +4000,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            probe.first = last.first;
 +            probe.count = last.count;
 +            const bool overlap = splitOrder && splitRun && pb[0] <= lastRunBox[2] && lastRunBox[0] <= pb[2] && pb[1] <= lastRunBox[3] && lastRunBox[1] <= pb[3];
-+            if (overlap && std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
++            if (rasterRunBreak)
++                ; // fecha o run (ponto de pendencia): mesma divisao do modo que desenhava aqui
++            else if (overlap && std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
 +                ++splitOverlapBreaks;
 +            else if (std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
 +            {
@@ -3887,6 +4017,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        run.first = static_cast<uint32_t>(before);
 +        run.count = added;
 +        rasterRuns.push_back(run);
++        rasterRunBreak = false;
 +        lastRunBox[0] = pb[0]; lastRunBox[1] = pb[1]; lastRunBox[2] = pb[2]; lastRunBox[3] = pb[3];
 +        ++rstat.runs;
 +        ++rstat.prims;
@@ -3959,7 +4090,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        if (r.mode[0] && texSsbo())
 +        {
 +            gl().Uniform4i(rDrawLoc[6], static_cast<GLint>(r.tex - 1u), static_cast<GLint>(r.texW), static_cast<GLint>(r.texH), 1);
-+            gl().Uniform4i(rDrawLoc[7], r.linear ? 1 : 0, r.wrapS ? 1 : 0, r.wrapT ? 1 : 0, 0);
++            gl().Uniform4i(rDrawLoc[7], r.linear ? 1 : 0, static_cast<GLint>(r.wrapS), static_cast<GLint>(r.wrapT), 0);
++            gl().Uniform4i(rDrawLoc[8], r.reg[0], r.reg[1], r.reg[2], r.reg[3]);
++            gl().Uniform4i(rDrawLoc[9], r.orig[0], r.orig[1], r.orig[2], r.orig[3]);
 +        }
 +        else if (r.mode[0])
 +        {
@@ -3985,7 +4118,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        }
 +    }
 +
-+    uint64_t rasterDrawCalls = 0u, pendingFlushes = 0u, pendingHitFlushes = 0u;
++    uint64_t rasterDrawCalls = 0u, pendingFlushes = 0u, pendingHitFlushes = 0u, runBreaks = 0u;
++    bool rasterRunBreak = false; // a proxima primitiva comeca um run novo
 +    std::bitset<kPages> pendingPages;
 +    void rasterApplyPending()
 +    {
@@ -4071,12 +4205,21 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        std::fprintf(stderr, "[gs-raster] novas: paleta diferente %llu, despejada %llu, inedita %llu | invalidacao total %llu, CLUT desconhecida %llu, despejos %llu, cache %zu\n",
 +                     (unsigned long long)novaWhy[0], (unsigned long long)novaWhy[1], (unsigned long long)novaWhy[2], (unsigned long long)touchAllCount,
 +                     (unsigned long long)clutUnknownCount, (unsigned long long)evictions, rasterTextures.size());
++        std::fprintf(stderr, "[gs-raster] flush do compute (todos): %llu vezes, %.1f ms; transferencias %.1f ms, CLUT %.1f ms, espera do anel %.1f ms\n",
++                     (unsigned long long)flushCount, flushMsTotal, flushXferMsTotal, flushClutMsTotal, flushRingMsTotal);
++        std::fprintf(stderr, "[gs-raster] flush por motivo (vezes/vazios/ms):");
++        for (int i = 0; i < 8; ++i)
++            if (flushByReason[i])
++                std::fprintf(stderr, " %d=%llu/%llu/%.0f", i, (unsigned long long)flushByReason[i], (unsigned long long)flushEmptyByReason[i], flushMsByReason[i]);
++        std::fprintf(stderr, "\n");
++        std::fprintf(stderr, "[gs-raster] alvo gravado antes de textura que le o proprio alvo: %llu vezes\n", (unsigned long long)feedbackStores);
 +        if (texSsbo())
 +            std::fprintf(stderr, "[gs-raster] texturas em SSBO: %u de %u palavras em uso, %llu reinicios do pool\n", poolUsed, poolWords,
 +                         (unsigned long long)poolResets);
 +        std::fprintf(stderr, "[gs-raster] runs de duas passadas cortados por sobreposicao: %llu\n", (unsigned long long)splitOverlapBreaks);
-+        std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache)\n",
-+                     (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes);
++        std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache); runs fechados sem desenhar %llu\n",
++                     (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes,
++                     (unsigned long long)runBreaks);
 +        std::fprintf(stderr, "[gs-raster] consulta de textura (sem decodificar): %llu vezes, %.1f ms; listas de paginas montadas %llu\n",
 +                     (unsigned long long)texLookups, texLookupNs / 1e6, (unsigned long long)pageListBuilds);
 +        std::fprintf(stderr, "[gs-raster] transferencias repetidas sem invalidar: %llu de %llu%s\n", (unsigned long long)xferSkipped,

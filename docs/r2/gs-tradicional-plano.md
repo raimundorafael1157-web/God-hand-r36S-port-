@@ -291,3 +291,26 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   - vs compute: 0,096% acima de 16, média 2,29 (raster com textura GL: 0,097% / 2,38);
   - 8 reinícios do pool em 50 s.
 - **Pacote GodHand-R2-raster-75fc4990.zip:** R (TEXSSBO, 120 s) e S (base 58e8b41b, 90 s) na mesma sessão.
+
+## Build a27e2f56 (noite de 29/11): três melhorias e diagnóstico, para testar no aparelho
+1. **Novo padrão de flush "break"** (`PS2X_GS_RASTER_FLUSHMODE` sem valor; `draw` = 58e8b41b).
+   - Nos pontos em que a 58e8b41b desenhava o pendente, agora só fecha o run. A divisão dos runs e a imagem ficam
+     iguais (PC: máx. 1 contra o raster anterior).
+   - Tudo vai para a GPU em menos `rasterDraw`: no PC, 1,2% das primitivas em vez de 3,5%.
+   - O modo adiado (L), com menos `rasterDraw`, foi o mais rápido no aparelho.
+2. **Texturas em SSBO (`PS2X_GS_RASTER_TEXSSBO=1`) com REGION_CLAMP/REPEAT no shader** e decodificação só da região usada.
+   - As primitivas que iam para o compute por REGION_CLAMP (motivo 8: sprites de pós-processamento lendo o próprio
+     alvo) passam a ir para o raster.
+   - PC: primitivas no compute de 4.080 para 368 em 50 s; o flush de motivo 1 (conflito de textura no compute,
+     8,3 s de 12,5 s de flush no PC) sumiu.
+   - Imagem contra o compute: 0,094% acima de 16 (raster anterior: 0,097%).
+3. **Correção: leitura do próprio alvo.** Se uma textura lê páginas do alvo com desenho pendente, o alvo é gravado
+   antes de decodificar. Antes, só o compute tratava esse caso. No modo padrão, a imagem ficou idêntica (63 vezes em 50 s).
+4. **Diagnóstico no log:**
+   - lista de extensões GL (`[gs-gles] extensoes:`), para saber se existe *framebuffer fetch* de profundidade;
+   - flush do compute dividido em transferências, CLUT e anel, com número de vezes e tempo por motivo.
+- **Pacote GodHand-R2-raster-a27e2f56.zip, três rodadas:**
+  - R: SSBO + break, 90 s;
+  - N: só break, 80 s;
+  - S: base 58e8b41b, 80 s.
+  São 14 arquivos na pasta ENVIAR.
