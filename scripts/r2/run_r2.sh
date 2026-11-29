@@ -54,7 +54,7 @@ note "== início (log desta execução: $RUNLOG)"
 # (2) T: raster só para primitivas sem textura (90 s), mesmo autoteste.
 mkdir -p "$DIR/dump-R" "$DIR/dump-T"
 runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
-runone T 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOTEX=1 PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-T"
+runone L 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_LAZYFLUSH=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-L"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"

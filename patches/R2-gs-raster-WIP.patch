@@ -317,8 +317,8 @@
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 02:55:56.406819879 +0000
-@@ -0,0 +1,1208 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 04:21:48.680097389 +0000
+@@ -0,0 +1,1492 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -352,7 +352,193 @@
 +    GLint rDrawLoc[12]{};
 +    GLint rZWriteLoc[2]{};
 +    uint64_t clutOpsTotal = 0u;
++    // R2: identidade do conteudo de cada bloco de 16 entradas (16 bits) da CLUT; a chave das texturas indexadas usa
++    // so os blocos que a textura le, em vez de um contador que sobe a cada carga (que redecodificava tudo).
++    std::array<uint64_t, 32> clutBlockId{};
++    uint64_t clutUnique = 1u;
++    uint64_t decodeWhy[5]{}; // nova, tamanho, paginas, clut, outra
++    uint64_t novaWhy[3]{};   // paleta diferente, despejada do cache, inedita
++    uint64_t touchAllCount = 0u, clutUnknownCount = 0u, evictions = 0u;
++    std::unordered_map<uint64_t, uint64_t> baseSeen; // chave sem a CLUT -> ultima clutTag
++    // R2: transferencia HOST->LOCAL que reenvia os mesmos bytes para o mesmo lugar nao muda a VRAM: nao invalida as
++    // texturas (o jogo reenvia paletas e texturas a cada quadro). A decisao sai na primeira consulta depois dos dados.
++    bool xferTrack = false, xferDecided = true;
++    uint64_t xferKey = 0u, xferHash = 0u, xferBytes = 0u, xferSkipped = 0u, xferTotal = 0u;
++    std::bitset<kPages> xferPages;
++    struct XferRec { uint64_t hash = 0u, genSig = 0u; };
++    std::unordered_map<uint64_t, XferRec> xferLast;
++    static bool xferDedupOff()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_XFERDEDUP"); return e && *e == '0'; }();
++        return v;
++    }
++    uint64_t pagesGenSig(const std::bitset<kPages> &pages) const
++    {
++        uint64_t h = 0x9Bu;
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (pages.test(page))
++                h = mix64(h, (static_cast<uint64_t>(page) << 32) | pageGen[page]);
++        return h;
++    }
++    std::bitset<kBlocks> xferBlocks;
++    bool xferBlocksValid = false;
++    void bumpPages(const std::bitset<kPages> &pages)
++    {
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (pages.test(page))
++            {
++                ++pageGen[page];
++                if (xferBlocksValid)
++                {
++                    for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
++                        if (xferBlocks.test(b))
++                            ++blockGen[b];
++                }
++                else
++                    ++pageGenCoarse[page];
++            }
++        ++pageGenAll;
++    }
++    void rasterXferDecide()
++    {
++        if (!xferTrack || xferDecided)
++            return;
++        xferDecided = true;
++        ++xferTotal;
++        const uint64_t h = mix64(xferHash, xferBytes);
++        auto it = xferLast.find(xferKey);
++        if (it != xferLast.end() && it->second.hash == h && it->second.genSig == pagesGenSig(xferPages))
++            ++xferSkipped;
++        else
++            bumpPages(xferPages);
++        if (xferLast.size() > 4096u)
++            xferLast.clear();
++        xferLast[xferKey] = {h, pagesGenSig(xferPages)};
++    }
++    void rasterXferBegin(const GSTransferCommand &command, const std::bitset<kPages> &dst)
++    {
++        rasterXferDecide();
++        if (xferDedupOff())
++        {
++            xferTrack = false;
++            xferBlocksValid = false;
++            bumpPages(dst);
++            return;
++        }
++        const auto &b = command.bitbltbuf;
++        xferKey = mix64(mix64(mix64(0x3Fu, b.dbp | (static_cast<uint64_t>(b.dbw) << 16) | (static_cast<uint64_t>(b.dpsm) << 24)),
++                              command.trxpos.dsax | (static_cast<uint64_t>(command.trxpos.dsay) << 16)),
++                        command.trxreg.rrw | (static_cast<uint64_t>(command.trxreg.rrh) << 16));
++        xferHash = 0xCBF29CE484222325ull;
++        xferBytes = 0u;
++        xferPages = dst;
++        xferBlocks.reset();
++        {
++            const int x0 = static_cast<int>(command.trxpos.dsax), y0 = static_cast<int>(command.trxpos.dsay);
++            xferBlocksValid = markBlocks(xferBlocks, b.dpsm, b.dbp, std::max<uint32_t>(b.dbw, 1u), x0, y0,
++                                         x0 + std::max<int>(command.trxreg.rrw, 1) - 1, y0 + std::max<int>(command.trxreg.rrh, 1) - 1);
++        }
++        xferTrack = true;
++        xferDecided = false;
++    }
++    void rasterXferData(const uint8_t *data, uint32_t size)
++    {
++        if (!xferTrack)
++            return;
++        if (xferDecided)
++        {   // dados depois da decisao: conservador, invalida
++            bumpPages(xferPages);
++            xferLast.erase(xferKey);
++            return;
++        }
++        uint64_t h = xferHash;
++        uint32_t i = 0u;
++        for (; i + 8u <= size; i += 8u)
++        {
++            uint64_t v;
++            std::memcpy(&v, data + i, 8u);
++            h = (h ^ v) * 0x100000001B3ull;
++            h ^= h >> 29;
++        }
++        for (; i < size; ++i)
++            h = (h ^ data[i]) * 0x100000001B3ull;
++        xferHash = h;
++        xferBytes += size;
++    }
++    static uint64_t mix64(uint64_t h, uint64_t v)
++    {
++        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++        h *= 0xBF58476D1CE4E5B9ull;
++        return h ^ (h >> 31);
++    }
++    static bool clutTagOld()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_CLUTKEY"); return e && std::strcmp(e, "old") == 0; }();
++        return v;
++    }
++    // blocos da CLUT escritos por uma carga com este TEX0 (= lidos por uma textura com este TEX0); mesma conta de clutWriters
++    static uint32_t clutBlockMask(uint32_t psm, uint32_t cpsm, uint32_t csm, uint32_t csa)
++    {
++        const bool sixteenBit = cpsm == 0x02u || cpsm == 0x0Au;
++        const bool fourBit = psm == 0x14u || psm == 0x24u || psm == 0x2Cu;
++        const uint32_t count = fourBit ? 16u : 256u;
++        const uint32_t destinationBase = (csa & (sixteenBit ? 0x1Fu : 0x0Fu)) << 4u;
++        const bool suffix = csm == 0u && !sixteenBit && !fourBit;
++        uint32_t mask = 0u;
++        for (uint32_t entry = suffix ? destinationBase : 0u; entry < count; entry += 16u)
++        {
++            if (sixteenBit)
++                mask |= 1u << (((destinationBase + entry) & 0x1FFu) >> 4u);
++            else
++            {
++                const uint32_t block = ((suffix ? entry : destinationBase + entry) & 0xFFu) >> 4u;
++                mask |= (1u << block) | (1u << (block + 16u));
++            }
++        }
++        return mask;
++    }
++    void rasterClutLoaded(uint32_t psm, uint32_t cpsm, uint32_t csm, uint32_t csa, uint32_t cbp, uint32_t cbw, uint32_t cou, uint32_t cov,
++                          const std::bitset<kPages> &source)
++    {
++        rasterXferDecide();
++        uint64_t id = mix64(mix64(mix64(0x51u, cbp), cpsm | (csm << 8) | (csa << 16) | (static_cast<uint64_t>(psm) << 24)), cbw | (cou << 8) | (cov << 16));
++        std::bitset<kBlocks> blocks;
++        bool exact = false;
++        if (!xferDedupOff())
++        {
++            if (csm == 0u)
++                exact = markBlocks(blocks, cpsm, cbp, 1u, 0, 0, 15, 15);
++            else
++                exact = markBlocks(blocks, cpsm, cbp, cbw != 0u ? cbw : 1u, static_cast<int>(cou) * 16, static_cast<int>(cov),
++                                   static_cast<int>(cou) * 16 + 255, static_cast<int>(cov));
++        }
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (source.test(page))
++            {
++                if (!exact)
++                {
++                    id = mix64(id, (static_cast<uint64_t>(page) << 32) | pageGen[page]);
++                    continue;
++                }
++                id = mix64(id, (static_cast<uint64_t>(page) << 32) | pageGenCoarse[page]);
++                for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
++                    if (blocks.test(b))
++                        id = mix64(id, (static_cast<uint64_t>(b) << 32) | blockGen[b]);
++            }
++        const uint32_t mask = clutBlockMask(psm, cpsm, csm, csa);
++        for (uint32_t b = 0; b < 32u; ++b)
++            if (mask & (1u << b))
++                clutBlockId[b] = mix64(id, b);
++    }
++    void rasterClutUnknown()
++    {
++        ++clutUnknownCount;
++        for (auto &b : clutBlockId)
++            b = mix64(0xC1u, ++clutUnique);
++    }
 +    std::array<uint32_t, kPages> pageGen{};
++    std::array<uint32_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
++    std::vector<uint32_t> blockGen = std::vector<uint32_t>(kBlocks, 0u); // escritas de transferencia, por bloco de 256 bytes
 +    uint64_t pageGenAll = 0u; // sobe a cada mudanca em pageGen (atalho do cache de texturas)
 +    uint64_t lastTexKey = ~0ull, lastTexGenAll = ~0ull;
 +    GLuint lastTex = 0u;
@@ -365,8 +551,11 @@
 +        uint64_t clutTag = 0u;
 +        uint64_t lastUse = 0u;
 +        std::bitset<kPages> pages;
++        std::vector<uint16_t> pageList; // paginas lidas (dependem so da chave): calculadas uma vez
++        uint32_t listW = 0u, listH = 0u;
 +    };
 +    std::unordered_map<uint64_t, RasterTex> rasterTextures;
++    uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u;
 +    uint64_t rasterUse = 0u;
 +    struct RasterRun
 +    {
@@ -916,6 +1105,7 @@
 +    {
 +        if (!rtResident || !rtDirty)
 +            return;
++        rasterApplyPending(); // uploads pendentes do compute antes de gravar o alvo (a gravacao nao passa pela fila)
 +        rasterDraw();
 +        const uint64_t t0 = rnow();
 +        const int x0 = std::max(rtDirtyX0, 0), y0 = std::max(rtDirtyY0, 0);
@@ -957,7 +1147,10 @@
 +            gl().MemBarrier(kAllBarriers);
 +            for (uint32_t page = 0; page < kPages; ++page)
 +                if (rtPages.test(page))
++                {
 +                    ++pageGen[page];
++                    ++pageGenCoarse[page];
++                }
 +            ++pageGenAll;
 +        }
 +        clutKeyValid = false;
@@ -970,9 +1163,10 @@
 +    // O compute vai escrever nessas paginas: as texturas do raster que as usam ficam invalidas.
 +    void rasterTouchPages(const std::bitset<kPages> &pages)
 +    {
++        rasterXferDecide();
 +        bool any = false;
 +        for (uint32_t page = 0; page < kPages; ++page)
-+            if (pages.test(page)) { ++pageGen[page]; any = true; }
++            if (pages.test(page)) { ++pageGen[page]; ++pageGenCoarse[page]; any = true; }
 +        if (any)
 +            ++pageGenAll;
 +    }
@@ -990,9 +1184,16 @@
 +
 +    void rasterTouchAll()
 +    {
++        rasterXferDecide();
++        xferTrack = false;
++        xferLast.clear();
++        ++touchAllCount;
 +        for (auto &g : pageGen)
 +            ++g;
++        for (auto &g : pageGenCoarse)
++            ++g;
 +        ++pageGenAll;
++        rasterClutUnknown();
 +    }
 +
 +    // Sai do modo raster antes de uma operacao do compute. writes: a operacao pode escrever a VRAM nos alvos.
@@ -1020,6 +1221,7 @@
 +                          (!zte || (rtHasDepth && rtZbp == c.zbuf.zbp && rtZpsm == (c.zbuf.psm & 0xFu)));
 +        if (same)
 +            return true;
++        rasterApplyPending(); // como antes: uploads pendentes entram na VRAM antes do store do alvo
 +        rasterStore();
 +        const uint64_t t0 = rnow();
 +        const uint32_t newH = std::max(h, rtResident && rtFbp == c.frame.fbp ? rtH : 0u);
@@ -1143,6 +1345,16 @@
 +    // ---- texturas ----
 +    GLuint rasterTexture(const GSDrawState &s, uint32_t &w, uint32_t &h)
 +    {
++        const uint64_t t0 = rnow(), d0 = rstat.decodeNs;
++        ++texLookups;
++        const GLuint tex = rasterTextureImpl(s, w, h);
++        texLookupNs += (rnow() - t0) - (rstat.decodeNs - d0);
++        return tex;
++    }
++
++    GLuint rasterTextureImpl(const GSDrawState &s, uint32_t &w, uint32_t &h)
++    {
++        rasterXferDecide();
 +        const auto &t = s.context.tex0;
 +        w = 1u << t.tw;
 +        h = 1u << t.th;
@@ -1150,13 +1362,22 @@
 +        uint64_t key = static_cast<uint64_t>(t.tbp0) | (static_cast<uint64_t>(t.tbw) << 14) | (static_cast<uint64_t>(t.psm) << 20) |
 +                       (static_cast<uint64_t>(t.tw) << 26) | (static_cast<uint64_t>(t.th) << 30) | (static_cast<uint64_t>(t.tcc) << 34);
 +        uint64_t clutTag = 0u;
-+        if (indexed)
++        if (indexed && !clutTagOld())
++        {
++            clutTag = mix64(0x7Au, static_cast<uint64_t>(t.cpsm) | (static_cast<uint64_t>(t.csm) << 6) | (static_cast<uint64_t>(t.csa) << 8));
++            const uint32_t mask = clutBlockMask(t.psm, t.cpsm, t.csm, t.csa);
++            for (uint32_t b = 0; b < 32u; ++b)
++                if (mask & (1u << b))
++                    clutTag = mix64(clutTag, clutBlockId[b]);
++        }
++        else if (indexed)
 +            clutTag = (clutOpsTotal << 16) ^ (static_cast<uint64_t>(t.cpsm) | (static_cast<uint64_t>(t.csm) << 6) | (static_cast<uint64_t>(t.csa) << 8));
 +        if (t.psm != 0u && t.psm != 0x30u)
 +        {
 +            const auto &texa = s.texa;
 +            key ^= (static_cast<uint64_t>(texa.ta0) << 40) ^ (static_cast<uint64_t>(texa.ta1) << 48) ^ (static_cast<uint64_t>(texa.aem ? 1u : 0u) << 56);
 +        }
++        const uint64_t baseKey = key;
 +        key ^= clutTag * 0x9E3779B97F4A7C15ull;
 +        if (key == lastTexKey && pageGenAll == lastTexGenAll && lastTex)
 +        {
@@ -1165,19 +1386,49 @@
 +            return lastTex;
 +        }
 +        RasterTex &e = rasterTextures[key];
-+        std::bitset<kPages> pages;
-+        markPages(pages, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), 0, 0, static_cast<int>(w) - 1, static_cast<int>(h) - 1);
++        if (e.pageList.empty() || e.listW != w || e.listH != h)
++        {
++            std::bitset<kPages> marked;
++            markPages(marked, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), 0, 0, static_cast<int>(w) - 1, static_cast<int>(h) - 1);
++            e.pageList.clear();
++            for (uint32_t page = 0; page < kPages; ++page)
++                if (marked.test(page))
++                    e.pageList.push_back(static_cast<uint16_t>(page));
++            e.pages = marked;
++            e.listW = w;
++            e.listH = h;
++            ++pageListBuilds;
++        }
++        const std::bitset<kPages> &pages = e.pages;
 +        uint64_t gen = 0u;
-+        for (uint32_t page = 0; page < kPages; ++page)
-+            if (pages.test(page))
-+                gen += pageGen[page] * (page + 1u);
++        for (uint16_t page : e.pageList)
++            gen += pageGen[page] * (page + 1u);
 +        e.lastUse = ++rasterUse;
 +        lastTexKey = key;
 +        lastTexGenAll = pageGenAll;
 +        lastTexW = w;
 +        lastTexH = h;
 +        if (e.tex && e.w == w && e.h == h && e.genSum == gen && e.clutTag == clutTag)
++        {
++            static const bool hitCheck = [] { const char *v = std::getenv("PS2X_GS_RASTER_HITCHECK"); return !(v && *v == '0'); }();
++            if (hitCheck && rasterClutPending && (e.pages & pendingPages).any())
++            {
++                ++pendingHitFlushes;
++                rasterApplyPending();
++            }
 +            return lastTex = e.tex;
++        }
++        if (!e.tex)
++        {
++            auto it = baseSeen.find(baseKey);
++            ++novaWhy[it == baseSeen.end() ? 2 : it->second != clutTag ? 0 : 1];
++            baseSeen[baseKey] = clutTag;
++        }
++        static const bool noPreDraw = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOPREDRAW"); return v && *v == '1'; }();
++        if (e.tex && e.w == w && e.h == h && !noPreDraw)
++            rasterDraw(); // os runs pendentes podem usar o conteudo antigo desta textura
++        rasterApplyPending();
++        ++decodeWhy[!e.tex ? 0 : (e.w != w || e.h != h) ? 1 : e.genSum != gen ? 2 : e.clutTag != clutTag ? 3 : 4];
 +        const uint64_t t0 = rnow();
 +        if (!e.tex || e.w != w || e.h != h)
 +        {
@@ -1216,6 +1467,7 @@
 +                {
 +                    gl().DeleteTextures(1, &it->second.tex);
 +                    rasterTextures.erase(it);
++                    ++evictions;
 +                }
 +            }
 +            return lastTex = rasterTextures[key].tex;
@@ -1240,15 +1492,19 @@
 +            flushFor(6u); // VRAM canonica (primitivas, CLUT e uploads pendentes do compute)
 +            rstat.computeFlushNs += rnow() - f0;
 +            rasterMode = true;
++            rasterClutPending = false;
 +        }
-+        else if (rasterClutPending && s.prim.tme)
++        // padrao: flush antigo (toda primitiva com textura depois de uma pendencia). PS2X_GS_RASTER_LAZYFLUSH=1 so aplica
++        // antes de uma leitura da VRAM: mais rapido, mas muda 20 pixels do field 4945 no PC (causa ainda nao achada).
++        static const bool eagerFlush = [] { const char *v = std::getenv("PS2X_GS_RASTER_LAZYFLUSH"); return !(v && *v == '1'); }();
++        if (eagerFlush)
 +        {
-+            rasterDraw();
-+            const uint64_t f0 = rnow();
-+            flushFor(6u);
-+            rstat.computeFlushNs += rnow() - f0;
++            if (rasterClutPending && s.prim.tme)
++                rasterApplyPending();
++            rasterClutPending = false;
 +        }
-+        rasterClutPending = false;
++        // R2: uploads/CLUT pendentes do compute so precisam ser aplicados antes de uma leitura da VRAM (decodificar uma
++        // textura ou carregar um alvo); antes, toda primitiva com textura depois de uma transferencia esperava o compute.
 +        if (!rasterEnsureTargets(s))
 +            return false;
 +        RasterRun run;
@@ -1465,10 +1721,26 @@
 +        }
 +    }
 +
++    uint64_t rasterDrawCalls = 0u, pendingFlushes = 0u, pendingHitFlushes = 0u;
++    std::bitset<kPages> pendingPages;
++    void rasterApplyPending()
++    {
++        if (!rasterClutPending)
++            return;
++        rasterClutPending = false;
++        pendingPages.reset();
++        rasterDraw();
++        const uint64_t f0 = rnow();
++        flushFor(6u);
++        rstat.computeFlushNs += rnow() - f0;
++        ++pendingFlushes;
++    }
++
 +    void rasterDraw()
 +    {
 +        if (rasterRuns.empty())
 +            return;
++        ++rasterDrawCalls;
 +        const uint64_t t0 = rnow();
 +        gl().MemBarrier(kAllBarriers);
 +        gl().BindFramebuffer(kFramebuffer, rtFbo);
@@ -1523,12 +1795,24 @@
 +                     (rstat.convertNs - std::min(rstat.convertNs, rstat.loadNs + rstat.storeNs + rstat.decodeNs + rstat.computeFlushNs)) / 1e6, rstat.drawNs / 1e6);
 +        std::fprintf(stderr, "[gs-raster] flush do compute ao entrar no raster: %.1f ms | stage->textura (%s) %llu vezes, %.1f ms\n", rstat.computeFlushNs / 1e6,
 +                     rStageFrag ? "desenho" : "PBO", (unsigned long long)rstat.stageDraws, rstat.stageNs / 1e6);
++        std::fprintf(stderr, "[gs-raster] decodificacoes por motivo: nova %llu, tamanho %llu, paginas %llu, clut %llu, outra %llu (chave da CLUT: %s)\n",
++                     (unsigned long long)decodeWhy[0], (unsigned long long)decodeWhy[1], (unsigned long long)decodeWhy[2], (unsigned long long)decodeWhy[3],
++                     (unsigned long long)decodeWhy[4], clutTagOld() ? "contador (antiga)" : "conteudo");
++        std::fprintf(stderr, "[gs-raster] novas: paleta diferente %llu, despejada %llu, inedita %llu | invalidacao total %llu, CLUT desconhecida %llu, despejos %llu, cache %zu\n",
++                     (unsigned long long)novaWhy[0], (unsigned long long)novaWhy[1], (unsigned long long)novaWhy[2], (unsigned long long)touchAllCount,
++                     (unsigned long long)clutUnknownCount, (unsigned long long)evictions, rasterTextures.size());
++        std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache)\n",
++                     (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes);
++        std::fprintf(stderr, "[gs-raster] consulta de textura (sem decodificar): %llu vezes, %.1f ms; listas de paginas montadas %llu\n",
++                     (unsigned long long)texLookups, texLookupNs / 1e6, (unsigned long long)pageListBuilds);
++        std::fprintf(stderr, "[gs-raster] transferencias repetidas sem invalidar: %llu de %llu%s\n", (unsigned long long)xferSkipped,
++                     (unsigned long long)xferTotal, xferDedupOff() ? " (desligado: PS2X_GS_RASTER_XFERDEDUP=0)" : "");
 +        for (int i = 0; i < 10; ++i)
 +            std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
 +        std::fprintf(stderr, "\n");
 +    }
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 01:26:24.434679327 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 04:18:51.889997509 +0000
 @@ -1,4 +1,5 @@
  #include "runtime/gs/gs_gpu_backend.h"
 +#include "runtime/gs/gs_cpu_backend.h"
@@ -1783,15 +2067,16 @@
          {
              p[33] = static_cast<uint32_t>(std::clamp(std::floor(v0.z + 0.5), 0.0, 4294967295.0));
              p[34] = fbits(static_cast<float>(v1.z - v0.z));
-@@ -2606,6 +2724,7 @@
+@@ -2606,6 +2724,8 @@
          op.cov = texclut.cov;
          op.epoch = epoch;
          clutOps.push_back(op);
 +        ++clutOpsTotal;
++        rasterClutLoaded(tex0.psm, tex0.cpsm, tex0.csm, tex0.csa, tex0.cbp, texclut.cbw, texclut.cou, texclut.cov, source);
          ++batchClutLoads;
          batchClutPages |= source;
      }
-@@ -2820,6 +2939,8 @@
+@@ -2820,6 +2940,8 @@
              return false;
          flushFor(3u);
          const size_t bytes = static_cast<size_t>(total) * 4u;
@@ -1800,7 +2085,7 @@
          if (slot->capacity < bytes)
          {
              if (slot->buffer)
-@@ -2959,7 +3080,13 @@
+@@ -2959,7 +3081,13 @@
          lastFrame.sourceFbp = slot.displayFbp;
          lastFrame.usedPreferred = false;
          lastFrame.pixels.resize(static_cast<size_t>(slot.width) * slot.height * 4u);
@@ -1815,7 +2100,7 @@
      }
  
      PresentationFrame presentAsync(uint32_t width, uint32_t height, uint32_t displayFbp)
-@@ -2986,8 +3113,16 @@
+@@ -2986,8 +3114,16 @@
              gl().GenBuffers(1, &slot.buffer);
              gl().BindBuffer(kCopyWriteBuffer, slot.buffer);
              const GLbitfield flags = kMapReadBit | kMapPersistentBit | kMapCoherentBit;
@@ -1834,7 +2119,15 @@
              slot.capacity = bytes;
          }
          barrier();
-@@ -3097,6 +3232,8 @@
+@@ -3078,6 +3214,7 @@
+     void writeClut(const std::array<uint16_t, 512> &values)
+     {
+         clutKeyValid = false;
++        rasterClutUnknown();
+         std::array<uint32_t, 256> words{};
+         for (uint32_t i = 0; i < 256u; ++i)
+             words[i] = static_cast<uint32_t>(values[i * 2u]) | (static_cast<uint32_t>(values[i * 2u + 1u]) << 16u);
+@@ -3097,6 +3234,8 @@
              values[i * 2u + 1u] = static_cast<uint16_t>(words[i] >> 16u);
          }
      }
@@ -1843,7 +2136,7 @@
  };
  
  // PS2X_GS_ASYNC_PRESENT: 0 = synchronous readback of the displayed image; 1 = asynchronous, shows the newest readback
-@@ -3128,7 +3265,6 @@
+@@ -3128,7 +3267,6 @@
      m_impl->fastTriangleSetup = !setting || std::string_view(setting) != "0";
  }
  
@@ -1851,7 +2144,7 @@
  
  void GSGpuBackend::SetTexturePageCacheEnabled(bool enabled)
  {
-@@ -3140,11 +3276,463 @@
+@@ -3140,11 +3278,463 @@
      m_impl->fastTriangleSetup = enabled;
  }
  
@@ -2315,7 +2608,7 @@
  void GSGpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
  {
      Impl &d = *m_impl;
-@@ -3158,6 +3746,13 @@
+@@ -3158,6 +3748,13 @@
  
  void GSGpuBackend::Reset()
  {
@@ -2329,7 +2622,7 @@
      Impl &d = *m_impl;
      ++d.contentRevision;
      d.flushBatch();
-@@ -3177,9 +3772,73 @@
+@@ -3177,9 +3774,73 @@
  
  void GSGpuBackend::Submit(const GSPrimitiveBatch &batch)
  {
@@ -2403,7 +2696,7 @@
      ++d.contentRevision;
      switch (batch.state.prim.type)
      {
-@@ -3210,13 +3869,90 @@
+@@ -3210,13 +3871,100 @@
  
  void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
  {
@@ -2414,6 +2707,7 @@
 +        if ((src & m_impl->rtPages).any())
 +            m_impl->rasterStore();
 +        m_impl->rasterClutPending = true;
++        m_impl->pendingPages |= src;
 +    }
 +    if (GSRasterBackend *f = fallback())
 +    {
@@ -2438,6 +2732,11 @@
  
  void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
  {
++    if (m_impl->rasterReady)
++    {
++        m_impl->rasterXferDecide();
++        m_impl->xferTrack = false;
++    }
 +    if (m_impl->rasterReady && m_impl->rasterMode)
 +    {   // R2: HOST->LOCAL fora dos alvos nao precisa sair do raster (as paginas de destino invalidam as texturas)
 +        if (command.direction == 0u)
@@ -2450,11 +2749,9 @@
 +                m_impl->rasterLeave(true);
 +            else
 +            {
-+                for (uint32_t page = 0; page < kPages; ++page)
-+                    if (dst.test(page))
-+                        ++m_impl->pageGen[page];
-+                ++m_impl->pageGenAll;
++                m_impl->rasterXferBegin(command, dst); // invalida as paginas so se os bytes mudarem
 +                m_impl->rasterClutPending = true; // o upload so roda no proximo flush do compute
++                m_impl->pendingPages |= dst;
 +            }
 +        }
 +        else
@@ -2476,9 +2773,15 @@
 +        const int w = std::max<int>(command.trxreg.rrw, 1), h = std::max<int>(command.trxreg.rrh, 1);
 +        markPages(dst, command.bitbltbuf.dpsm, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u), command.trxpos.dsax,
 +                  command.trxpos.dsay, command.trxpos.dsax + w - 1, command.trxpos.dsay + h - 1);
-+        m_impl->rasterTouchPages(dst);
 +        if ((dst & m_impl->rtPages).any())
++        {
++            m_impl->rasterTouchPages(dst);
 +            m_impl->rtResident = false;
++        }
++        else if (command.direction == 0u)
++            m_impl->rasterXferBegin(command, dst);
++        else
++            m_impl->rasterTouchPages(dst);
 +    }
 +    if (GSRasterBackend *f = fallback())
 +    {
@@ -2494,7 +2797,7 @@
      Impl &d = *m_impl;
      if (command.direction == 2u)
          ++d.contentRevision;
-@@ -3246,6 +3982,9 @@
+@@ -3246,6 +3994,9 @@
      {
          const std::bitset<kPages> &destination = d.transferPages;
          flush = (destination & d.writePages).any();
@@ -2504,7 +2807,7 @@
          if (!flush && !d.copyOnWrite(destination & (d.readPages | d.batchClutPages)))
              flush = true;
          if (d.prof.enabled && flush && d.primCount != 0u)
-@@ -3278,6 +4017,9 @@
+@@ -3278,6 +4029,9 @@
  
  bool GSGpuBackend::BeginDownloadAsync(const GSTransferCommand &command, std::function<void(std::vector<uint8_t> &&)> done)
  {
@@ -2514,7 +2817,7 @@
      static const bool enabled = []
      {
          const char *setting = std::getenv("PS2X_GS_ASYNC_DOWNLOAD");
-@@ -3291,6 +4033,17 @@
+@@ -3291,7 +4045,20 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -2530,9 +2833,12 @@
 +        m_shadow->cpu->UploadImage(data, sizeBytes);
 +    }
      Impl &d = *m_impl;
++    if (d.rasterReady && data && sizeBytes)
++        d.rasterXferData(data, sizeBytes);
      if (data && sizeBytes)
          ++d.contentRevision;
-@@ -3301,15 +4054,33 @@
+     if (!d.ensure())
+@@ -3301,15 +4068,33 @@
  
  void GSGpuBackend::Flush()
  {
@@ -2566,7 +2872,7 @@
      Impl &d = *m_impl;
      if (!d.hostVram || !d.hostVramSize || !d.ensure())
          return;
-@@ -3320,6 +4091,10 @@
+@@ -3320,6 +4105,10 @@
  
  PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
  {
@@ -2577,7 +2883,7 @@
      Impl &d = *m_impl;
      PresentationFrame result{};
      if (!d.ensure())
-@@ -3427,6 +4202,16 @@
+@@ -3427,6 +4216,16 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -2594,7 +2900,7 @@
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure() || context.frame.fbw == 0u)
-@@ -3470,6 +4255,9 @@
+@@ -3470,6 +4269,9 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -2604,7 +2910,7 @@
      Impl &d = *m_impl;
      if (!dst || maxBytes == 0u || d.localToHostReadPos >= d.localToHost.size())
          return 0u;
-@@ -3482,6 +4270,9 @@
+@@ -3482,6 +4284,9 @@
  
  uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -2614,7 +2920,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
          return 0u;
-@@ -3500,6 +4291,19 @@
+@@ -3500,6 +4305,19 @@
  
  void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
  {
@@ -2634,7 +2940,7 @@
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure())
-@@ -3516,6 +4320,12 @@
+@@ -3516,6 +4334,12 @@
  
  void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
  {
@@ -2647,7 +2953,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
      {
-@@ -3529,6 +4339,8 @@
+@@ -3529,6 +4353,8 @@
  
  GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
  {
@@ -2656,7 +2962,7 @@
      const Impl &d = *m_impl;
      GSTransferSnapshot result = d.transferState;
      result.localToHostPendingBytes = d.localToHostReadPos < d.localToHost.size() ? d.localToHost.size() - d.localToHostReadPos : 0u;
-@@ -3537,6 +4349,9 @@
+@@ -3537,6 +4363,9 @@
  
  bool GSGpuBackend::ExportState(GSBackendState &out)
  {
@@ -2666,7 +2972,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
          return false;
-@@ -3554,6 +4369,19 @@
+@@ -3554,6 +4383,19 @@
  
  bool GSGpuBackend::ImportState(const GSBackendState &state)
  {
