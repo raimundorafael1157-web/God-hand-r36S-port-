@@ -153,3 +153,23 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   2. Reduzir as idas e voltas: as 1.443 cargas/descargas vêm da alternância com o compute, por FRAME e ALPHA
      diferentes.
   3. Re-decodificação de textura quando a CLUT muda.
+
+## Etapa 3: mais estados no raster (medido no PC, 29/11/2026)
+- **Novos no raster:**
+  - sprites com textura;
+  - ALPHA 0x68 (Cs·FIX+Cd), 0x29 (Cd·FIX+Cs), 0x48 e 0x64, com FIX ≤ 128, por `BlendColor`;
+  - máscara do FRAME só na cor (`0xFF000000`) ou só no alpha (`0x00FFFFFF`), por `ColorMask`;
+  - texturas T8H, T4HL e T4HH, e Z como textura.
+- **Correções:**
+  - estado dos lotes zerado antes de comparar;
+  - invalidação de texturas quando o compute desenha ou copia em páginas que viram textura.
+- **Luta, 70 s, 51 fields (4940–4990):**
+  - diferença média de 2,31 níveis;
+  - **0,112% dos pixels acima de 16** (no máximo 0,180%);
+  - visualmente igual.
+- **Primitivas pelo compute:** de 34.246 para 10.080. O raster desenhou 1.786.668 no mesmo tempo, contra 1.297.102
+  antes: a luta andou ~38% mais longe no PC.
+- **Não-determinismo:** duas rodadas iguais diferem em ~0,01% dos pixels de alguns fields (diferença média de 1 a 7).
+  Causa ainda não achada.
+- **Pacote para o R36H:** `GodHand-R2-raster.zip`, build `85f280a0`. Roteiro em `scripts/r2/run_r2.sh`: C = compute,
+  R = raster, os dois com o VU1 nativo.

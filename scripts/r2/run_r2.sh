@@ -45,23 +45,21 @@ runone() { # tag segundos extras...
     [ -n "$GPID" ] && sh "$DIR/monitor_r1.sh" "$GPID" "$DIR/r1-$TAG-monitor.txt" &
     wait $WRAP
     note "   saiu: $(tail -1 "$DIR/r1-$TAG.log" | cut -c1-120)"
-    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|vu1-native\] .*troca|so a conta|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
+    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|vu1-native\] .*troca|so a conta|gs-raster|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# ~5 min, só luta. R2: VU1 nativo (4dfe/2cfd entrada 0x520) e medição de onde está o tempo:
-# (1) N: normal (referência), com contador por programa do VU1 e cópia da VRAM no field 4945;
-# (2) V: mesma coisa com a troca nativa do VU1 ligada (deve sair idêntico ao N);
-# (3) G: GS nulo (não desenha) com a troca nativa: mostra o custo sem o desenho.
-mkdir -p "$DIR/dump-N" "$DIR/dump-V"
-runone N 80 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_PROGSTATS=1 PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-N" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-N"
-runone V 80 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_PROGSTATS=1 PS2X_VU1_NATIVE=replace PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-V" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-V"
-runone G 60 PS2X_GS_NULL=1 PS2X_VU1_PROGSTATS=1 PS2X_VU1_NATIVE=replace
+# ~5 min, só luta. R2: GS tradicional (raster) contra o GS de compute, ambos com o VU1 nativo:
+# (1) C: GS de compute (referência), cópia da VRAM e do field 4945;
+# (2) R: GS tradicional (PS2X_GS_RENDERER=raster), mesma cena; deve sair visualmente igual e mais rápido.
+mkdir -p "$DIR/dump-C" "$DIR/dump-R"
+runone C 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-C" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-C"
+runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-R" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
-(cd "$DIR" && tar czf - dump-N dump-V 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
+(cd "$DIR" && tar czf - dump-C dump-R 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
 cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null
