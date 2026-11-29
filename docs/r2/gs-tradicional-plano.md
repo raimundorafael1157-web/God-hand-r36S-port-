@@ -230,3 +230,14 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS > 0, senão PBO. `PS2X_GS_RASTER_STAGE=pbo` força o PBO. O log mostra o modo e
   "stage->textura (...) N vezes, X ms".
 - PC (llvmpipe, medido): quadro 4945 vs raster anterior do PC: 0,00% dif., máx 1. Pacote: `GodHand-R2-raster-c68f7302.zip` (R 120 s + T 90 s).
+
+## Teste no aparelho — build c68f7302 (stage->textura por desenho), 2026-11-29 (medido)
+| rodada | fields/s | ms/field | quadros/s | quadro 4945 |
+|---|---|---|---|---|
+| R (raster) | 1,4379 | 695,5 | 0,419 | vs PC compute: 91,32% dif., 0,079% > 16, média 2,27 (mesmo perfil do raster no PC: 92,46% / 0,097% / 2,38); vs raster do PC: 0,021% > 16 |
+| T (raster sem textura) | 0,5959 | 1678,2 | 0,224 | = PC compute (máx 1) |
+
+- Imagem do raster certa no aparelho pela primeira vez (antes: 3d52490b R 98,31% / 91,3% > 16).
+- R: 2,8x a velocidade do compute (C 85f280a0: 0,509). Comparado à 3d52490b R (1,354, imagem errada): +6%.
+- Flush do compute ao entrar no raster: 0,2 ms (R); stage->textura por desenho: 62 vezes em 70 ms no começo.
+- Custos restantes do R (CPU da GSThread, 49% de um núcleo): texturas decodificadas 24087 em 21,8 s; "conversao (so CPU)" 24,4 s; cargas 1174 em 5,5 s.
