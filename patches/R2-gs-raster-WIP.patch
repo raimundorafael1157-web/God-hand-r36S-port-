@@ -317,8 +317,8 @@
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 04:21:48.680097389 +0000
-@@ -0,0 +1,1492 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 04:48:56.798424183 +0000
+@@ -0,0 +1,1535 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -339,6 +339,7 @@
 +    bool rtDirty = false;
 +    bool rtHasDepth = false;
 +    bool rasterClutPending = false;
++    uint64_t pendingEpoch = 0u, pendingDrawnEpoch = 0u; // cada nova pendencia (upload/CLUT) sobe a epoca
 +    uint32_t rtFbp = 0u, rtFbw = 0u, rtW = 0u, rtH = 0u, rtZbp = 0u, rtZpsm = 0u;
 +    int rtDirtyX0 = 0, rtDirtyY0 = 0, rtDirtyX1 = -1, rtDirtyY1 = -1;
 +    GLuint rtColor = 0u, rtDepth = 0u, rtZStage = 0u, rtFbo = 0u, rtVao = 0u, rtVbo = 0u, rtStage = 0u;
@@ -555,6 +556,8 @@
 +        uint32_t listW = 0u, listH = 0u;
 +    };
 +    std::unordered_map<uint64_t, RasterTex> rasterTextures;
++    int lastRunBox[4] = {0, 0, -1, -1}; // area coberta pelo ultimo run (so para runs de duas passadas)
++    uint64_t splitOverlapBreaks = 0u;
 +    uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u;
 +    uint64_t rasterUse = 0u;
 +    struct RasterRun
@@ -1432,7 +1435,11 @@
 +        const uint64_t t0 = rnow();
 +        if (!e.tex || e.w != w || e.h != h)
 +        {
-+            if (e.tex) gl().DeleteTextures(1, &e.tex);
++            if (e.tex)
++            {
++                rasterDraw(); // runs pendentes podem usar esta textura: o nome GL apagado pode voltar para outra
++                gl().DeleteTextures(1, &e.tex);
++            }
 +            gl().GenTextures(1, &e.tex);
 +            gl().BindTexture(kTexture2D, e.tex);
 +            gl().TexStorage2D(kTexture2D, 1, kRgba8, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
@@ -1455,6 +1462,7 @@
 +        rstat.decodeNs += rnow() - t0;
 +        if (rasterTextures.size() > 512u)
 +        {
++            rasterDraw(); // os runs pendentes guardam o nome GL; apagar antes de desenhar trocava a textura deles
 +            // descarta as menos usadas
 +            std::vector<std::pair<uint64_t, uint64_t>> uses;
 +            for (auto &kv : rasterTextures)
@@ -1496,7 +1504,26 @@
 +        }
 +        // padrao: flush antigo (toda primitiva com textura depois de uma pendencia). PS2X_GS_RASTER_LAZYFLUSH=1 so aplica
 +        // antes de uma leitura da VRAM: mais rapido, mas muda 20 pixels do field 4945 no PC (causa ainda nao achada).
-+        static const bool eagerFlush = [] { const char *v = std::getenv("PS2X_GS_RASTER_LAZYFLUSH"); return !(v && *v == '1'); }();
++        // PS2X_GS_RASTER_FLUSHMODE: eager = antigo (fila do compute em toda primitiva com textura depois de uma pendencia);
++        // lazy = so antes de ler a VRAM (muda a ordem dos runs de duas passadas: 20 pixels diferentes no PC);
++        // padrao = lazy + desenha o pendente nos pontos antigos (mesma imagem do eager, sem esperar a fila do compute).
++        static const int flushMode = [] { const char *v = std::getenv("PS2X_GS_RASTER_FLUSHMODE"); const char *l = std::getenv("PS2X_GS_RASTER_LAZYFLUSH");
++            if (v && std::strcmp(v, "eager") == 0) return 0; if ((v && std::strcmp(v, "lazy") == 0) || (l && *l == '1')) return 1; return 2; }();
++        const bool eagerFlush = flushMode == 0;
++        static const int lazyProbe0 = [] { const char *v = std::getenv("PS2X_GS_RASTER_LAZYPROBE"); return v ? std::atoi(v) : 0; }();
++        const int lazyProbe = flushMode == 2 ? 1 : lazyProbe0;
++        if (!eagerFlush && lazyProbe && rasterClutPending && s.prim.tme && pendingDrawnEpoch != pendingEpoch)
++        {
++            pendingDrawnEpoch = pendingEpoch; // como o antigo: uma vez por nova pendencia   // diagnostico: no modo adiado, faz so parte do que o flush antigo fazia (1 = desenho, 2 = fila do compute)
++            if (lazyProbe & 1)
++                rasterDraw();
++            if (lazyProbe & 2)
++            {
++                const uint64_t f0 = rnow();
++                flushFor(6u);
++                rstat.computeFlushNs += rnow() - f0;
++            }
++        }
 +        if (eagerFlush)
 +        {
 +            if (rasterClutPending && s.prim.tme)
@@ -1613,14 +1640,24 @@
 +        }
 +        const uint32_t added = static_cast<uint32_t>(rasterVerts.size() / 11u - before);
 +        // junta com o run anterior se o estado for o mesmo
++        // AFAIL FB_ONLY com Z desenha o run em duas passadas (passa / falha); primitivas que se sobrepoem dentro do mesmo
++        // run saem fora de ordem. Uma primitiva que sobrepoe a area do run comeca um run novo.
++        static const bool splitOrder = [] { const char *v = std::getenv("PS2X_GS_RASTER_SPLITORDER"); return v && *v == '1'; }(); // exato e caro (diagnostico)
++        const bool splitRun = run.test[0] && run.test[3] == 1 && run.zfunc && run.zwrite;
++        const int pb[4] = {bx0, by0, bx1, by1};
 +        if (!rasterRuns.empty())
 +        {
 +            RasterRun &last = rasterRuns.back();
 +            RasterRun probe = run;
 +            probe.first = last.first;
 +            probe.count = last.count;
-+            if (std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
++            const bool overlap = splitOrder && splitRun && pb[0] <= lastRunBox[2] && lastRunBox[0] <= pb[2] && pb[1] <= lastRunBox[3] && lastRunBox[1] <= pb[3];
++            if (overlap && std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
++                ++splitOverlapBreaks;
++            else if (std::memcmp(&probe, &last, sizeof(RasterRun)) == 0)
 +            {
++                lastRunBox[0] = std::min(lastRunBox[0], pb[0]); lastRunBox[1] = std::min(lastRunBox[1], pb[1]);
++                lastRunBox[2] = std::max(lastRunBox[2], pb[2]); lastRunBox[3] = std::max(lastRunBox[3], pb[3]);
 +                last.count += added;
 +                ++rstat.prims;
 +                rstat.convertNs += rnow() - t0;
@@ -1630,6 +1667,7 @@
 +        run.first = static_cast<uint32_t>(before);
 +        run.count = added;
 +        rasterRuns.push_back(run);
++        lastRunBox[0] = pb[0]; lastRunBox[1] = pb[1]; lastRunBox[2] = pb[2]; lastRunBox[3] = pb[3];
 +        ++rstat.runs;
 +        ++rstat.prims;
 +        rstat.convertNs += rnow() - t0;
@@ -1742,7 +1780,11 @@
 +            return;
 +        ++rasterDrawCalls;
 +        const uint64_t t0 = rnow();
-+        gl().MemBarrier(kAllBarriers);
++        // o desenho so le texturas (preenchidas por desenho) e o VBO: a barreira geral nao e necessaria e, no Mali,
++        // pode encerrar a passada de desenho. PS2X_GS_RASTER_DRAWBARRIER=1 volta a usa-la.
++        static const bool drawBarrier = [] { const char *v = std::getenv("PS2X_GS_RASTER_DRAWBARRIER"); return v && *v == '1'; }();
++        if (drawBarrier)
++            gl().MemBarrier(kAllBarriers);
 +        gl().BindFramebuffer(kFramebuffer, rtFbo);
 +        gl().Viewport(0, 0, static_cast<GLsizei>(rtW), static_cast<GLsizei>(rtH));
 +        gl().Disable(kCullFace);
@@ -1801,6 +1843,7 @@
 +        std::fprintf(stderr, "[gs-raster] novas: paleta diferente %llu, despejada %llu, inedita %llu | invalidacao total %llu, CLUT desconhecida %llu, despejos %llu, cache %zu\n",
 +                     (unsigned long long)novaWhy[0], (unsigned long long)novaWhy[1], (unsigned long long)novaWhy[2], (unsigned long long)touchAllCount,
 +                     (unsigned long long)clutUnknownCount, (unsigned long long)evictions, rasterTextures.size());
++        std::fprintf(stderr, "[gs-raster] runs de duas passadas cortados por sobreposicao: %llu\n", (unsigned long long)splitOverlapBreaks);
 +        std::fprintf(stderr, "[gs-raster] rasterDraw %llu vezes; flush do compute por pendencia %llu vezes (%llu em texturas do cache)\n",
 +                     (unsigned long long)rasterDrawCalls, (unsigned long long)pendingFlushes, (unsigned long long)pendingHitFlushes);
 +        std::fprintf(stderr, "[gs-raster] consulta de textura (sem decodificar): %llu vezes, %.1f ms; listas de paginas montadas %llu\n",
@@ -1812,7 +1855,7 @@
 +        std::fprintf(stderr, "\n");
 +    }
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 04:18:51.889997509 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 04:48:56.799769223 +0000
 @@ -1,4 +1,5 @@
  #include "runtime/gs/gs_gpu_backend.h"
 +#include "runtime/gs/gs_cpu_backend.h"
@@ -2696,7 +2739,7 @@
      ++d.contentRevision;
      switch (batch.state.prim.type)
      {
-@@ -3210,13 +3871,100 @@
+@@ -3210,13 +3871,102 @@
  
  void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
  {
@@ -2707,6 +2750,7 @@
 +        if ((src & m_impl->rtPages).any())
 +            m_impl->rasterStore();
 +        m_impl->rasterClutPending = true;
++        ++m_impl->pendingEpoch;
 +        m_impl->pendingPages |= src;
 +    }
 +    if (GSRasterBackend *f = fallback())
@@ -2751,6 +2795,7 @@
 +            {
 +                m_impl->rasterXferBegin(command, dst); // invalida as paginas so se os bytes mudarem
 +                m_impl->rasterClutPending = true; // o upload so roda no proximo flush do compute
++                ++m_impl->pendingEpoch;
 +                m_impl->pendingPages |= dst;
 +            }
 +        }
@@ -2797,7 +2842,7 @@
      Impl &d = *m_impl;
      if (command.direction == 2u)
          ++d.contentRevision;
-@@ -3246,6 +3994,9 @@
+@@ -3246,6 +3996,9 @@
      {
          const std::bitset<kPages> &destination = d.transferPages;
          flush = (destination & d.writePages).any();
@@ -2807,7 +2852,7 @@
          if (!flush && !d.copyOnWrite(destination & (d.readPages | d.batchClutPages)))
              flush = true;
          if (d.prof.enabled && flush && d.primCount != 0u)
-@@ -3278,6 +4029,9 @@
+@@ -3278,6 +4031,9 @@
  
  bool GSGpuBackend::BeginDownloadAsync(const GSTransferCommand &command, std::function<void(std::vector<uint8_t> &&)> done)
  {
@@ -2817,7 +2862,7 @@
      static const bool enabled = []
      {
          const char *setting = std::getenv("PS2X_GS_ASYNC_DOWNLOAD");
-@@ -3291,7 +4045,20 @@
+@@ -3291,7 +4047,20 @@
  
  void GSGpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -2838,7 +2883,7 @@
      if (data && sizeBytes)
          ++d.contentRevision;
      if (!d.ensure())
-@@ -3301,15 +4068,33 @@
+@@ -3301,15 +4070,33 @@
  
  void GSGpuBackend::Flush()
  {
@@ -2872,7 +2917,7 @@
      Impl &d = *m_impl;
      if (!d.hostVram || !d.hostVramSize || !d.ensure())
          return;
-@@ -3320,6 +4105,10 @@
+@@ -3320,6 +4107,10 @@
  
  PresentationFrame GSGpuBackend::Present(const GSPresentationRequest &request)
  {
@@ -2883,7 +2928,7 @@
      Impl &d = *m_impl;
      PresentationFrame result{};
      if (!d.ensure())
-@@ -3427,6 +4216,16 @@
+@@ -3427,6 +4218,16 @@
  
  bool GSGpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
  {
@@ -2900,7 +2945,7 @@
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure() || context.frame.fbw == 0u)
-@@ -3470,6 +4269,9 @@
+@@ -3470,6 +4271,9 @@
  
  uint32_t GSGpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
  {
@@ -2910,7 +2955,7 @@
      Impl &d = *m_impl;
      if (!dst || maxBytes == 0u || d.localToHostReadPos >= d.localToHost.size())
          return 0u;
-@@ -3482,6 +4284,9 @@
+@@ -3482,6 +4286,9 @@
  
  uint32_t GSGpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -2920,7 +2965,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
          return 0u;
-@@ -3500,6 +4305,19 @@
+@@ -3500,6 +4307,19 @@
  
  void GSGpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
  {
@@ -2940,7 +2985,7 @@
      Impl &d = *m_impl;
      ++d.contentRevision;
      if (!d.ensure())
-@@ -3516,6 +4334,12 @@
+@@ -3516,6 +4336,12 @@
  
  void GSGpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
  {
@@ -2953,7 +2998,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
      {
-@@ -3529,6 +4353,8 @@
+@@ -3529,6 +4355,8 @@
  
  GSTransferSnapshot GSGpuBackend::GetTransferSnapshot() const
  {
@@ -2962,7 +3007,7 @@
      const Impl &d = *m_impl;
      GSTransferSnapshot result = d.transferState;
      result.localToHostPendingBytes = d.localToHostReadPos < d.localToHost.size() ? d.localToHost.size() - d.localToHostReadPos : 0u;
-@@ -3537,6 +4363,9 @@
+@@ -3537,6 +4365,9 @@
  
  bool GSGpuBackend::ExportState(GSBackendState &out)
  {
@@ -2972,7 +3017,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
          return false;
-@@ -3554,6 +4383,19 @@
+@@ -3554,6 +4385,19 @@
  
  bool GSGpuBackend::ImportState(const GSBackendState &state)
  {

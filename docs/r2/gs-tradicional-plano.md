@@ -251,3 +251,16 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
 - R vs c68f7302 R (1,438): +11,5%. Decodificações 10.546 em ~120 s (antes 24.087), 9.976 ms (antes 21.827 ms).
 - L vs c68f7302 R: +33%. Menos chamadas de rasterDraw (-71%) -> desenho de 26,0 s para 9,0 s: confirma no Mali o custo das quebras da passada.
 - L ainda tem a diferença de 20 pixels vista no PC (causa não achada); não é padrão.
+
+## Causa dos 20 pixels do flush adiado (PC, medido) e build 58e8b41b
+- Sondagem: no modo adiado, só desenhar o pendente nos pontos do flush antigo (sem esvaziar a fila do compute) deixa
+  o quadro idêntico; só esvaziar a fila não muda nada. Despejo do cache: protegido (desenha antes de apagar textura), mas não era a causa.
+- Causa: runs com AFAIL=FB_ONLY e Z (estado dominante da luta, test 17fd) são desenhados em duas passadas (passa/falha).
+  Primitivas sobrepostas no mesmo run saem fora de ordem; lotes maiores (modo adiado) juntam mais primitivas.
+  Prova: cortando o run quando a primitiva sobrepõe a área dele (PS2X_GS_RASTER_SPLITORDER=1), adiado = antigo = raster
+  anterior. Essa correção exata custa ~10x mais runs (437 mil) e não é o padrão.
+- Novo padrão (PS2X_GS_RASTER_FLUSHMODE sem valor): fila do compute só antes de ler a VRAM; desenho do pendente uma vez
+  por nova pendência (como o antigo); sem glMemoryBarrier(ALL) no rasterDraw (PS2X_GS_RASTER_DRAWBARRIER=1 volta).
+  PC: quadro igual ao raster anterior (máx 1); 1,59 milhão de primitivas em 50 s (antigo 1,17; adiado 1,76);
+  flush do compute 17 mil vezes (antigo 42 mil).
+- Pacote GodHand-R2-raster-58e8b41b.zip: R (novo padrão) 120 s + B (novo padrão com a barreira) 90 s.
