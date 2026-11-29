@@ -12,3 +12,4 @@ tests/bench_loop_test
 # Fase 1 (IA): cópias de rodadas, quadros e dumps do jogo — nunca versionar
 analises/
 __pycache__/
+GodHand-*.zip

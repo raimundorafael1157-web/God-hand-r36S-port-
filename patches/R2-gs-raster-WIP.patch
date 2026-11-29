@@ -1,4 +1,4 @@
---- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	1970-01-01 00:00:00.000000000 +0000
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h
 +++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 00:44:07.931205319 +0000
 @@ -0,0 +1,67 @@
 +#pragma once
@@ -68,7 +68,7 @@
 +    std::unordered_map<uint64_t, uint64_t> m_stateHist; // chave de estado das primitivas com textura -> quantidade
 +    std::chrono::steady_clock::time_point m_lastReport = std::chrono::steady_clock::now();
 +};
---- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-28 14:02:33.618893990 +0000
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
 +++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 00:54:19.788833179 +0000
 @@ -57,6 +57,8 @@
      void SetTexturePageCacheEnabled(bool enabled);
@@ -96,7 +96,7 @@
 +    bool shadowActive() const;
      Stats m_stats;
  };
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	1970-01-01 00:00:00.000000000 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 00:54:19.789209687 +0000
 @@ -0,0 +1,168 @@
 +#include "runtime/gs/gs_raster_backend.h"
@@ -267,7 +267,7 @@
 +void GSRasterGlesBackend::GsReset() { m_compute->GsReset(); }
 +bool GSRasterGlesBackend::ExportState(GSBackendState &out) { return m_compute->ExportState(out); }
 +bool GSRasterGlesBackend::ImportState(const GSBackendState &state) { return m_compute->ImportState(state); }
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-28 14:02:33.950735029 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-29 00:03:47.882352911 +0000
 @@ -2,7 +2,9 @@
  #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
@@ -316,9 +316,9 @@
                      {
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:56:02.227905999 +0000
-@@ -0,0 +1,1102 @@
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 02:55:56.406819879 +0000
+@@ -0,0 +1,1208 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -346,6 +346,9 @@
 +    std::bitset<kPages> rtPages;
 +    Program rLoadColor, rStoreColor, rLoadZ, rStoreZ, rDecode;
 +    GLuint rDrawProgram = 0u, rZWriteProgram = 0u;
++    GLuint rStageProgram = 0u, rStageFbo = 0u; // R2: copia stage -> textura desenhando (sem PBO)
++    GLint rStageLoc[2]{};
++    bool rStageFrag = false;
 +    GLint rDrawLoc[12]{};
 +    GLint rZWriteLoc[2]{};
 +    uint64_t clutOpsTotal = 0u;
@@ -388,7 +391,7 @@
 +    struct RasterStats
 +    {
 +        uint64_t prims = 0, fallbackPrims = 0, runs = 0, draws = 0, loads = 0, stores = 0, leaves = 0, decodes = 0;
-+        uint64_t convertNs = 0, drawNs = 0, loadNs = 0, storeNs = 0, decodeNs = 0, computeFlushNs = 0;
++        uint64_t convertNs = 0, drawNs = 0, loadNs = 0, storeNs = 0, decodeNs = 0, computeFlushNs = 0, stageNs = 0, stageDraws = 0;
 +        uint64_t reasons[16]{};
 +        std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 +    } rstat;
@@ -656,6 +659,50 @@
 +        };
 +        rDrawProgram = link(vs, fs);
 +        rZWriteProgram = link(zvs, zfs);
++        {   // R2: o PBO (glTexSubImage2D de um buffer escrito pelo compute) travou o Mali (copia na CPU do driver);
++            // a textura passa a ser preenchida desenhando: fragment shader le o stage (binding 14) e escreve cor ou Z.
++            int64_t fragBlocks = 0;
++            if (gl().GetInteger64v)
++                gl().GetInteger64v(0x90DAu, &fragBlocks); // GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS
++            const char *mode = std::getenv("PS2X_GS_RASTER_STAGE");
++            const bool forcePbo = mode && std::strcmp(mode, "pbo") == 0;
++            if (fragBlocks > 0 && !forcePbo)
++            {
++                const std::string sfs = R"GLSL(#version 320 es
++precision highp float;
++precision highp int;
++layout(std430, binding = 14) readonly buffer RasterStage { uint stage[]; };
++uniform ivec2 uInfo; // largura, modo (0 cor RGBA8, 1 Z)
++uniform float uScale;
++out vec4 oColor;
++void main()
++{
++    ivec2 p = ivec2(gl_FragCoord.xy);
++    uint v = stage[p.y * uInfo.x + p.x];
++    if (uInfo.y == 1)
++    {
++        gl_FragDepth = (float(v) + 1.0) * uScale;
++        oColor = vec4(0.0);
++    }
++    else
++    {
++        gl_FragDepth = 0.0;
++        oColor = unpackUnorm4x8(v);
++    }
++}
++)GLSL";
++                rStageProgram = link(zvs, sfs);
++                if (rStageProgram)
++                {
++                    rStageLoc[0] = gl().GetUniformLocation(rStageProgram, "uInfo");
++                    rStageLoc[1] = gl().GetUniformLocation(rStageProgram, "uScale");
++                    gl().GenFramebuffers(1, &rStageFbo);
++                    rStageFrag = true;
++                }
++            }
++            std::fprintf(stderr, "[gs-raster] stage -> textura: %s (fragment SSBO blocks %lld%s)\n", rStageFrag ? "desenho (fragment shader)" : "PBO",
++                         (long long)fragBlocks, forcePbo ? ", PS2X_GS_RASTER_STAGE=pbo" : "");
++        }
 +        if (!rDrawProgram || !rZWriteProgram)
 +        {
 +            std::fprintf(stderr, "[gs-raster] shaders graficos nao compilaram: raster desligado\n");
@@ -794,8 +841,59 @@
 +        gl().BindBufferBase(kShaderStorageBuffer, 14u, rtStage);
 +    }
 +
++    // desenha o stage na textura tex (cor) ou, com depth, no Z do rtFbo; deixa o estado como o rasterDraw espera
++    void rasterStageDraw(GLuint tex, uint32_t w, uint32_t h, bool depth)
++    {
++        const uint64_t t0 = rnow();
++        gl().MemBarrier(kAllBarriers);
++        if (depth || tex == rtColor)
++            gl().BindFramebuffer(kFramebuffer, rtFbo);
++        else
++        {
++            gl().BindFramebuffer(kFramebuffer, rStageFbo);
++            gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, tex, 0);
++        }
++        gl().Viewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
++        gl().Disable(kBlend);
++        gl().Disable(kScissorTest);
++        gl().Disable(kCullFace);
++        gl().Disable(kDither);
++        if (depth)
++        {
++            gl().Enable(kDepthTest);
++            gl().DepthFunc(0x0207u); // ALWAYS
++            gl().DepthMask(1);
++            gl().ColorMask(0, 0, 0, 0);
++        }
++        else
++        {
++            gl().Disable(kDepthTest);
++            gl().ColorMask(1, 1, 1, 1);
++        }
++        gl().UseProgram(rStageProgram);
++        gl().Uniform2i(rStageLoc[0], static_cast<GLint>(w), depth ? 1 : 0);
++        gl().Uniform1f(rStageLoc[1], 1.0f / 16777218.0f);
++        gl().BindVertexArray(rtVao);
++        gl().DrawArrays(kTriangles, 0, 3);
++        gl().BindVertexArray(0);
++        gl().ColorMask(1, 1, 1, 1);
++        gl().Disable(kDepthTest);
++        if (!depth && tex != rtColor)
++            gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, 0u, 0);
++        gl().BindFramebuffer(kFramebuffer, 0u);
++        gl().MemBarrier(kAllBarriers);
++        rstat.stageNs += rnow() - t0;
++        ++rstat.stageDraws;
++    }
++
 +    void rasterStageToTexture(GLuint tex, uint32_t w, uint32_t h, bool integer)
 +    {
++        if (rStageFrag && !integer)
++        {
++            rasterStageDraw(tex, w, h, false);
++            return;
++        }
++        const uint64_t t0 = rnow();
 +        gl().MemBarrier(kAllBarriers);
 +        gl().BindBuffer(kPixelUnpackBuffer, rtStage);
 +        gl().BindTexture(kTexture2D, tex);
@@ -804,6 +902,8 @@
 +        gl().BindBuffer(kPixelUnpackBuffer, 0u);
 +        gl().BindTexture(kTexture2D, 0u);
 +        gl().MemBarrier(kAllBarriers);
++        rstat.stageNs += rnow() - t0;
++        ++rstat.stageDraws;
 +    }
 +
 +    void dispatch2(uint32_t w, uint32_t h)
@@ -981,6 +1081,10 @@
 +            gl().Uniform4ui(rLoadZ.loc[0], rtZbp << 5u, rtFbw, rtW, rtH);
 +            gl().Uniform4ui(rLoadZ.loc[1], 0x30u | rtZpsm, 0u, 0u, 0u);
 +            dispatch2(rtW, rtH);
++            if (rStageFrag)
++                rasterStageDraw(0u, rtW, rtH, true);
++            else
++            {
 +            rasterStageToTexture(rtZStage, rtW, rtH, true);
 +            gl().MemBarrier(kAllBarriers);
 +            // Z para a textura de profundidade: triangulo de tela cheia escrevendo gl_FragDepth
@@ -1005,6 +1109,7 @@
 +            gl().Disable(kDepthTest);
 +            gl().BindTexture(kTexture2D, 0u);
 +            gl().BindFramebuffer(kFramebuffer, 0u);
++            }
 +        }
 +        gl().MemBarrier(kAllBarriers);
 +        rtResident = true;
@@ -1416,12 +1521,13 @@
 +                     (unsigned long long)rstat.loads, rstat.loadNs / 1e6, (unsigned long long)rstat.stores, rstat.storeNs / 1e6, (unsigned long long)rstat.leaves,
 +                     (unsigned long long)rstat.decodes, rstat.decodeNs / 1e6,
 +                     (rstat.convertNs - std::min(rstat.convertNs, rstat.loadNs + rstat.storeNs + rstat.decodeNs + rstat.computeFlushNs)) / 1e6, rstat.drawNs / 1e6);
-+        std::fprintf(stderr, "[gs-raster] flush do compute ao entrar no raster: %.1f ms\n", rstat.computeFlushNs / 1e6);
++        std::fprintf(stderr, "[gs-raster] flush do compute ao entrar no raster: %.1f ms | stage->textura (%s) %llu vezes, %.1f ms\n", rstat.computeFlushNs / 1e6,
++                     rStageFrag ? "desenho" : "PBO", (unsigned long long)rstat.stageDraws, rstat.stageNs / 1e6);
 +        for (int i = 0; i < 10; ++i)
 +            std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
 +        std::fprintf(stderr, "\n");
 +    }
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-28 14:02:33.624261513 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 01:26:24.434679327 +0000
 @@ -1,4 +1,5 @@
  #include "runtime/gs/gs_gpu_backend.h"
@@ -2580,7 +2686,7 @@
      Impl &d = *m_impl;
      if (!d.ensure())
          return false;
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-28 14:02:33.624261513 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 00:53:13.080462875 +0000
 @@ -148,6 +148,28 @@
          void (*Disable)(GLenum) = nullptr;
@@ -2639,7 +2745,7 @@
 +    bool HostDisplayPending();
      void DestroyShared(const Api &gl);
  }
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-28 14:02:33.624088456 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 00:53:13.081646017 +0000
 @@ -7,6 +7,7 @@
  #include <cstdio>
@@ -2725,7 +2831,7 @@
 -}
 +#include "gs_gl_egl.inc"
  #endif
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	1970-01-01 00:00:00.000000000 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc
 +++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 00:53:13.081118961 +0000
 @@ -0,0 +1,906 @@
 +// R1-A (R36H): GSGL::Context on Linux through EGL + OpenGL ES 3.2 (Mali-G31 on the R36H, Mesa on the PC).
@@ -3634,7 +3740,7 @@
 +        m_gles = false;
 +    }
 +}
---- r0tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-28 14:02:33.700326587 +0000
+--- r0tree/runtime/ps2xRuntime/CMakeLists.txt
 +++ r1tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 00:03:30.308271234 +0000
 @@ -425,6 +425,7 @@
      src/lib/gs/gs_band_pool.cpp

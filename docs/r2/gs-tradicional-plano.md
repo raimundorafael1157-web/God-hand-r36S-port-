@@ -213,3 +213,20 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   igual.
 - **Próximo teste (build d84d9034):** R e T com `PS2X_GS_RASTER_SELFTEST=1`, ida e volta da VRAM nas 3 primeiras
   cargas. O log diz se a carga funciona no Mali.
+
+## Teste no aparelho — build d84d9034 (carga por PBO), 2026-11-29 (medido, `tools/ia/analisar_rodada.py`)
+| rodada | fields/s | ms/field | quadro 4945 vs PC compute |
+|---|---|---|---|
+| R (raster) | não chegou ao field 4945 (state só carregou aos 84,9 s; field 161 levou 50,7 s) | — | sem dump |
+| T (raster sem textura, quase tudo no compute) | 0,5179 | 1930,7 | 0,00% dif. (máx 1) — **imagem certa** |
+
+- Autoteste de ida e volta: 0 palavras diferentes (3 de 3) nas duas rodadas.
+- R: "flush do compute ao entrar no raster: 70493.7 ms" (na 3d52490b: 0.2 ms); thread `mali-utility-wo` com 54% de um núcleo, GSThread 7%.
+- Conclusão (medido): o PBO corrigiu a imagem (T, antes 97% errado, agora igual ao PC). Hipótese para a lentidão: o
+  `glTexSubImage2D` de um buffer escrito pelo compute é resolvido na CPU pelo driver r13p0 e serializa a GPU.
+
+## Build c68f7302: stage -> textura por desenho (sem PBO)
+- Fragment shader lê o stage (SSBO binding 14) e escreve a cor (unpackUnorm4x8) ou gl_FragDepth; usado se
+  GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS > 0, senão PBO. `PS2X_GS_RASTER_STAGE=pbo` força o PBO. O log mostra o modo e
+  "stage->textura (...) N vezes, X ms".
+- PC (llvmpipe, medido): quadro 4945 vs raster anterior do PC: 0,00% dif., máx 1. Pacote: `GodHand-R2-raster-c68f7302.zip` (R 120 s + T 90 s).
