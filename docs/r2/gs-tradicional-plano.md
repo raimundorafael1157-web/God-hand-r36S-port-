@@ -264,3 +264,17 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   PC: quadro igual ao raster anterior (máx 1); 1,59 milhão de primitivas em 50 s (antigo 1,17; adiado 1,76);
   flush do compute 17 mil vezes (antigo 42 mil).
 - Pacote GodHand-R2-raster-58e8b41b.zip: R (novo padrão) 120 s + B (novo padrão com a barreira) 90 s.
+
+## Teste no aparelho — build 58e8b41b (novo padrão de flush, sem barreira no desenho), 2026-11-29 (medido)
+| rodada | fields/s | ms/field | quadros/s | rasterDraw | desenho | flush do compute | stage->textura | quadro 4945 |
+|---|---|---|---|---|---|---|---|---|
+| R (padrão) | **1,674** | 597,2 | 0,489 | 40.462 | 26,7 s | 14,4 s (12.111 vezes) | 14.096 vezes, 13,4 s | idêntico ao da b7fad78e R (certo) |
+| B (+ barreira no rasterDraw) | 1,646 | 607,7 | 0,500 | 33.221 | 22,4 s | 11,9 s | 11.426 vezes, 10,9 s | idêntico ao R |
+
+- R vs b7fad78e R (1,603): +4,5%, com a mesma imagem. A espera da fila do compute caiu de 19,0 s para 14,4 s.
+- A barreira custa pouco: B fica 1,7% mais lento. Não era ela que deixava o `rasterDraw` caro.
+- O desenho continua caro: ~0,66 ms por `rasterDraw`. L (b7fad78e), com 10,8 mil chamadas, gastava 9 s.
+  - Hipótese: cada decodificação desenha em outro FBO (stage). No Mali, isso encerra a passada do alvo, que é
+    gravada e relida (cor + Z, 512x448) no próximo `rasterDraw`.
+  - O ganho do L vinha de lotes maiores, não da barreira.
+- Base nova: 58e8b41b.

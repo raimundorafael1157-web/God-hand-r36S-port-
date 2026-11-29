@@ -10,10 +10,9 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 - O gargalo é o **GS**, a parte gráfica. EE, IOP e VU1 passam boa parte do tempo esperando por ele.
 - Caminho atual: **GS tradicional** em GLES 3.2 (`PS2X_GS_RENDERER=raster`), com vertex/fragment, blending e Z da
   GPU, mais o GS de compute como reserva para o que o raster não cobre.
-- **Melhor resultado medido com imagem certa: 1,603 fields/s** (build b7fad78e). O tempo real é 59,94 fields/s.
-  Nenhuma melhoria conhecida chega lá sozinha.
-- **Pendente:** o teste no aparelho da **build 58e8b41b**. O zip já foi enviado ao usuário e ele devolve a pasta
-  ENVIAR.
+- **Melhor resultado medido com imagem certa: 1,674 fields/s** (build 58e8b41b, a base atual). O tempo real é
+  59,94 fields/s. Nenhuma melhoria conhecida chega lá sozinha.
+- Nenhum teste pendente no aparelho.
 
 ## 2. Resultados no aparelho (medido, quadro 4945 comparado com o PC)
 | build | modo | fields/s | ms/field | imagem |
@@ -24,30 +23,25 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 | c68f7302 | raster, carga por desenho (fragment lendo SSBO) | 1,438 | 695,5 | certa |
 | **b7fad78e** | + chave da CLUT por conteúdo, transferências repetidas | **1,603** | **623,8** | **certa** |
 | b7fad78e L | + flush adiado (`PS2X_GS_RASTER_FLUSHMODE=lazy`) | 1,913 | 522,9 | não verificada no aparelho; no PC, 20 pixels diferentes |
-| **58e8b41b** | novo padrão: fila do compute adiada, desenho nos pontos antigos, sem barreira no desenho | **aguardando** | | no PC igual (máx. 1) |
+| **58e8b41b** | novo padrão: fila do compute adiada, desenho nos pontos antigos, sem barreira no desenho | **1,674** | **597,2** | **certa** (idêntica à b7fad78e) |
+| 58e8b41b B | + barreira no desenho | 1,646 | 607,7 | certa |
 
 Detalhes, tempos por etapa e cada decisão estão em `docs/r2/gs-tradicional-plano.md`. O que pode acelerar, com
 evidência e risco de cada item, está em `docs/r2/relatorio-melhorias-velocidade.md`.
 
-## 3. O que fazer quando a rodada 58e8b41b chegar
-Arquivos esperados (11):
-- `r1-R.log`, `r1-R-present.csv`, `r1-R-monitor.txt`
-- `r1-B.log`, `r1-B-present.csv`, `r1-B-monitor.txt`
-- `r1-ambiente-*.txt`, `r1-execucao-*.txt`, `r1-atalho.log`, `r1-atalho-saida.txt`
-- `r1-dumps.tar.gz.part-*`
-
-Passos:
-1. Copie os arquivos para `analises/historico/2026-11-29-58e8b41b/ENVIAR/`, sem o prefixo `xxxxxxxx-` do upload.
+## 3. Como analisar uma rodada nova
+1. Copie os arquivos para `analises/historico/<data>-<hash>/ENVIAR/`, sem o prefixo `xxxxxxxx-` do upload.
    Registre o SHA-256 dos originais.
 2. Rode `analisar_rodada.py` com `--ref analises/referencias/pc-compute-gsfield-4945.ppm`.
-   - Imagem certa = o mesmo perfil do raster: ~91% dos pixels diferentes por 1–2 níveis e ~0,08% acima de 16.
+   - Imagem certa = o mesmo perfil do raster: 91,32% dos pixels diferentes, 0,079% acima de 16, média 2,27.
    - Imagem errada = dezenas de % acima de 16.
-3. Compare R com B: a diferença mostra o custo da barreira (`glMemoryBarrier(ALL)`) no Mali. Compare os dois com
-   b7fad78e R (1,603) e L (1,913).
-4. Registre tudo em `docs/r2/gs-tradicional-plano.md`.
+3. Compare com a 58e8b41b R (1,674 fields/s) e registre em `docs/r2/gs-tradicional-plano.md`.
 
 ## 4. Próximos passos (ordem do relatório de melhorias)
-1. Se a 58e8b41b confirmar o ganho com imagem certa, ela vira a base.
+1. **Reduzir as trocas de FBO entre decodificação e desenho** (hipótese da 58e8b41b: cada decodificação encerra a
+   passada do alvo no Mali). Ideias:
+   - decodificar várias texturas antes do lote;
+   - ler as texturas direto de um SSBO no fragment shader, sem FBO de stage.
 2. **Decodificar texturas direto num fragment shader**, sem compute, stage e barreiras. Hoje cada decodificação
    custa ~0,8 ms no aparelho (medido) e são ~10 mil por 120 s.
 3. **Reaproveitar texturas e FBO** no cache, em vez de criar com `TexStorage` e reanexar a cada textura nova.
