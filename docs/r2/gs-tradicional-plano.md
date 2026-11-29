@@ -1,7 +1,31 @@
 # R2 — GS tradicional (vertex/fragment) em GLES 3.2: plano e ponto de partida
 
-**Status:** começou a investigação. **Nenhum código escrito.** Este arquivo serve para continuar o trabalho em outra
-sessão.
+**Status (29/11/2026):** etapa 1 implementada e testada no PC: a classe, a escolha por variável, o repasse para o
+compute e a classificação das primitivas. **O desenho por raster ainda não existe.** Ver "Resultado da etapa 1".
+
+## Resultado da etapa 1 (medido no PC)
+- **Código:** `GSRasterGlesBackend` (`include/runtime/gs/gs_raster_backend.h`, `src/lib/gs/gs_raster_backend.cpp`),
+  escolhido por `PS2X_GS_RENDERER=raster` em `gs_threaded_backend.cpp`. Patch em `patches/R2-gs-raster-WIP.patch`.
+  - Hoje repassa **todas** as chamadas ao `GSGpuBackend` (compute da R1-A), na ordem original, inclusive a leitura
+    assíncrona de VRAM do `GSThreadedBackend`.
+  - Classifica cada primitiva: pronta para o raster só com cor, ou o motivo pelo qual não está.
+  - Mede o tempo de submit, flush, sync, present e transferências, por apresentação.
+- **Equivalência:** 70 s de luta com `PS2X_GS_RENDERER=raster`. Os 51 fields (4940–4990) e a VRAM no 4990 são
+  **idênticos** à rodada normal.
+- **Classificação da luta: 1.598.031 primitivas, só 336 (0,02%) sem textura.**
+  - 1.596.807 têm textura, 516 usam blending e 372 testam ou escrevem Z.
+  - Por tipo: 1.525.396 triângulos em faixa, 50.533 leques, 22.102 sprites (só 336 deles sem textura).
+- **Consequência:** a etapa "primitivas só com cor" sozinha **não muda o desempenho** de God Hand. O raster só passa a
+  render quando desenhar **triângulos em faixa com textura**, que são 95% das primitivas. Isso exige:
+  - cache de texturas (PSMCT32/16 e PSMT8/4 com CLUT);
+  - Z;
+  - o blending usado pelo jogo;
+  - sincronizar o alvo de desenho com a VRAM do compute.
+- **Barreira conhecida (código):** o caminho por hardware que já existe no `GSGpuBackend` (`setupHardwareRaster`)
+  exige OpenGL 4.6 com `GL_ARB_fragment_shader_interlock`. O GLES 3.2 do Mali não tem isso. No GLES, o desenho precisa
+  ir para um framebuffer de verdade e ser "resolvido" para a VRAM (SSBO) antes de qualquer operação do compute que leia
+  essa região.
+
 
 ## Interface que o backend precisa implementar (código)
 `runtime/ps2xRuntime/include/runtime/gs/gs_backend.h`, classe `GSRasterBackend`:

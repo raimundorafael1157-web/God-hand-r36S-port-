@@ -1,0 +1,261 @@
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	1970-01-01 00:00:00.000000000 +0000
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 00:03:30.265508979 +0000
+@@ -0,0 +1,65 @@
++#pragma once
++
++#include "runtime/gs/gs_backend.h"
++#include "runtime/gs/gs_backend_state.h"
++#include "runtime/gs/gs_gpu_backend.h"
++
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++// R2 (GS tradicional, PS2X_GS_RENDERER=raster): backend de GS que vai desenhar pelo rasterizador de hardware do
++// OpenGL ES 3.2 (vertex/fragment). Estado atual: todas as operacoes vao para o backend de compute (GSGpuBackend, a
++// referencia da R1-A), na ordem original; o backend classifica cada primitiva (as que o rasterizador ja poderia
++// desenhar: sem textura, sem blending, sem fog, FRAME PSMCT32 sem mascara, sem alpha/destination test, Z sempre
++// passa sem escrita) e mede o tempo das chamadas. As primitivas classificadas passam para o caminho raster quando ele
++// existir; ate la a imagem e exatamente a do compute.
++class GSRasterGlesBackend final : public GSRasterBackend, public GSBackendStateAccess
++{
++public:
++    GSRasterGlesBackend();
++    ~GSRasterGlesBackend() override;
++
++    static bool Requested();
++
++    void Initialize(uint8_t *vram, uint32_t vramSize) override;
++    void Reset() override;
++    void Submit(const GSPrimitiveBatch &batch) override;
++    void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
++    void BeginTransfer(const GSTransferCommand &command) override;
++    void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
++    void Flush() override;
++    void TextureFlush() override;
++    void Sync(GSSyncReason reason) override;
++    PresentationFrame Present(const GSPresentationRequest &request) override;
++    bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
++    uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
++    uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
++    void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
++    void SnapshotVram(std::vector<uint8_t> &out) const override;
++    GSTransferSnapshot GetTransferSnapshot() const override;
++    void VSync(const GSVSyncRegs &regs) override;
++    void GsReset() override;
++    bool ExportState(GSBackendState &out) override;
++    bool ImportState(const GSBackendState &state) override;
++
++    GSGpuBackend &Compute() { return *m_compute; }
++
++    // Primitiva que o caminho raster (primeira etapa: so cor) consegue desenhar sem mudar o resultado.
++    static bool RasterColorReady(const GSDrawState &state);
++
++private:
++    void report();
++
++    std::unique_ptr<GSGpuBackend> m_compute;
++    struct Counts
++    {
++        uint64_t prims[8]{};
++        uint64_t ready[8]{};
++        uint64_t reasons[8]{}; // 0 textura, 1 blending, 2 fog, 3 frame, 4 testes, 5 z, 6 outros
++        uint64_t submitNs = 0, flushNs = 0, syncNs = 0, presentNs = 0, transferNs = 0;
++        uint64_t presents = 0;
++    } m_counts;
++    std::chrono::steady_clock::time_point m_lastReport = std::chrono::steady_clock::now();
++};
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	1970-01-01 00:00:00.000000000 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 00:03:30.267589268 +0000
+@@ -0,0 +1,131 @@
++#include "runtime/gs/gs_raster_backend.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++namespace
++{
++    using Clock = std::chrono::steady_clock;
++    struct Timer
++    {
++        uint64_t &sink;
++        Clock::time_point start = Clock::now();
++        explicit Timer(uint64_t &s) : sink(s) {}
++        ~Timer() { sink += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()); }
++    };
++}
++
++GSRasterGlesBackend::GSRasterGlesBackend() : m_compute(std::make_unique<GSGpuBackend>()) {}
++GSRasterGlesBackend::~GSRasterGlesBackend() = default;
++
++bool GSRasterGlesBackend::Requested()
++{
++    const char *value = std::getenv("PS2X_GS_RENDERER");
++    return value && std::strcmp(value, "raster") == 0;
++}
++
++// Motivos (m_counts.reasons): 0 textura, 1 blending, 2 fog, 3 frame (PSM/mascara), 4 alpha/destination test,
++// 5 Z (teste ou escrita), 6 outros (FBA, dither, scanmask).
++static int rasterColorReason(const GSDrawState &s)
++{
++    if (s.prim.tme)
++        return 0;
++    if (s.prim.abe)
++        return 1;
++    if (s.prim.fge)
++        return 2;
++    if (s.context.frame.psm != 0u || s.context.frame.fbmsk != 0u)
++        return 3;
++    const uint64_t test = s.context.test;
++    if ((test & 1u) != 0u || ((test >> 14) & 1u) != 0u)
++        return 4;
++    const bool zte = ((test >> 16) & 1u) != 0u;
++    const uint32_t ztst = static_cast<uint32_t>((test >> 17) & 3u);
++    if (zte && ztst != 1u)
++        return 5;
++    if (zte && !s.context.zbuf.zmask)
++        return 5;
++    if ((s.context.fba & 1u) != 0u || (s.dthe & 1u) != 0u || (s.scanmsk & 3u) >= 2u)
++        return 6;
++    return -1;
++}
++
++bool GSRasterGlesBackend::RasterColorReady(const GSDrawState &state)
++{
++    return rasterColorReason(state) < 0;
++}
++
++void GSRasterGlesBackend::report()
++{
++    const auto now = Clock::now();
++    if (now - m_lastReport < std::chrono::seconds(10))
++        return;
++    m_lastReport = now;
++    static const char *names[8] = {"ponto", "linha", "faixa-linha", "triangulo", "faixa-tri", "leque", "sprite", "?"};
++    uint64_t total = 0, ready = 0;
++    for (int t = 0; t < 8; ++t)
++    {
++        total += m_counts.prims[t];
++        ready += m_counts.ready[t];
++    }
++    std::fprintf(stderr, "[gs-raster] primitivas %llu, so cor (prontas p/ raster) %llu (%.1f%%) |", (unsigned long long)total,
++                 (unsigned long long)ready, total ? 100.0 * ready / total : 0.0);
++    for (int t = 0; t < 8; ++t)
++        if (m_counts.prims[t])
++            std::fprintf(stderr, " %s %llu/%llu", names[t], (unsigned long long)m_counts.ready[t], (unsigned long long)m_counts.prims[t]);
++    std::fprintf(stderr, " | motivos: textura %llu blending %llu fog %llu frame %llu testes %llu z %llu outros %llu",
++                 (unsigned long long)m_counts.reasons[0], (unsigned long long)m_counts.reasons[1], (unsigned long long)m_counts.reasons[2],
++                 (unsigned long long)m_counts.reasons[3], (unsigned long long)m_counts.reasons[4], (unsigned long long)m_counts.reasons[5],
++                 (unsigned long long)m_counts.reasons[6]);
++    const double fields = m_counts.presents ? static_cast<double>(m_counts.presents) : 1.0;
++    std::fprintf(stderr, " | ms por apresentacao: submit %.2f flush %.2f sync %.2f present %.2f transfer %.2f\n",
++                 m_counts.submitNs / 1e6 / fields, m_counts.flushNs / 1e6 / fields, m_counts.syncNs / 1e6 / fields,
++                 m_counts.presentNs / 1e6 / fields, m_counts.transferNs / 1e6 / fields);
++}
++
++void GSRasterGlesBackend::Initialize(uint8_t *vram, uint32_t vramSize)
++{
++    std::fprintf(stderr, "[gs-raster] PS2X_GS_RENDERER=raster: GS tradicional (etapa 1: classificacao; desenho pelo compute)\n");
++    m_compute->Initialize(vram, vramSize);
++}
++void GSRasterGlesBackend::Reset() { m_compute->Reset(); }
++void GSRasterGlesBackend::Submit(const GSPrimitiveBatch &batch)
++{
++    Timer t(m_counts.submitNs);
++    const uint32_t type = static_cast<uint32_t>(batch.state.prim.type) & 7u;
++    ++m_counts.prims[type];
++    const int reason = rasterColorReason(batch.state);
++    if (reason < 0)
++        ++m_counts.ready[type];
++    else
++        ++m_counts.reasons[reason];
++    m_compute->Submit(batch);
++}
++void GSRasterGlesBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) { m_compute->LoadClut(tex0, texclut); }
++void GSRasterGlesBackend::BeginTransfer(const GSTransferCommand &command) { Timer t(m_counts.transferNs); m_compute->BeginTransfer(command); }
++void GSRasterGlesBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes) { Timer t(m_counts.transferNs); m_compute->UploadImage(data, sizeBytes); }
++void GSRasterGlesBackend::Flush() { Timer t(m_counts.flushNs); m_compute->Flush(); }
++void GSRasterGlesBackend::TextureFlush() { m_compute->TextureFlush(); }
++void GSRasterGlesBackend::Sync(GSSyncReason reason) { Timer t(m_counts.syncNs); m_compute->Sync(reason); }
++PresentationFrame GSRasterGlesBackend::Present(const GSPresentationRequest &request)
++{
++    PresentationFrame frame;
++    {
++        Timer t(m_counts.presentNs);
++        frame = m_compute->Present(request);
++    }
++    ++m_counts.presents;
++    report();
++    return frame;
++}
++bool GSRasterGlesBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba) { return m_compute->ClearFramebuffer(context, rgba); }
++uint32_t GSRasterGlesBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) { Timer t(m_counts.transferNs); return m_compute->ConsumeLocalToHostBytes(dst, maxBytes); }
++uint32_t GSRasterGlesBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const { return m_compute->ReadVram(psm, base, bw, x, y); }
++void GSRasterGlesBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) { m_compute->WriteVram(psm, base, bw, x, y, value); }
++void GSRasterGlesBackend::SnapshotVram(std::vector<uint8_t> &out) const { m_compute->SnapshotVram(out); }
++GSTransferSnapshot GSRasterGlesBackend::GetTransferSnapshot() const { return m_compute->GetTransferSnapshot(); }
++void GSRasterGlesBackend::VSync(const GSVSyncRegs &regs) { m_compute->VSync(regs); }
++void GSRasterGlesBackend::GsReset() { m_compute->GsReset(); }
++bool GSRasterGlesBackend::ExportState(GSBackendState &out) { return m_compute->ExportState(out); }
++bool GSRasterGlesBackend::ImportState(const GSBackendState &state) { return m_compute->ImportState(state); }
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-28 14:02:33.950735029 +0000
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-29 00:03:47.882352911 +0000
+@@ -2,7 +2,9 @@
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/gs_gpu_backend.h"
++#include "gpu/gs_gl.h"
+ #include "runtime/gs/gs_pcsx2_backend.h"
++#include "runtime/gs/gs_raster_backend.h"
+ #include "runtime/gs/gs_shared_present.h"
+ #include "ThreadPriority.h"
+ #include "ThreadNaming.h"
+@@ -204,8 +206,22 @@
+     const bool useGpu = (gpu && *gpu) ? *gpu != '0' : s_gpuByDefault.load();
+     if (GSPcsx2Backend::Requested())
+         return std::make_unique<GSThreadedBackend>(std::make_unique<GSPcsx2Backend>());
++    if (GSRasterGlesBackend::Requested())
++    {
++        // R2: GS tradicional (vertex/fragment); usa o backend de compute para tudo o que ainda nao desenha.
++        std::string why;
++        if (GSGL::ProbeAvailable(why))
++            return std::make_unique<GSThreadedBackend>(std::make_unique<GSRasterGlesBackend>());
++        std::fprintf(stderr, "[gs] PS2X_GS_RENDERER=raster sem contexto de GPU (%s): rasterizador de CPU\n", why.c_str());
++    }
+     if (useGpu)
+-        return std::make_unique<GSThreadedBackend>(std::make_unique<GSGpuBackend>());
++    {
++        // R1: make sure a GPU context exists before choosing the GPU back end (no picture at all otherwise).
++        std::string why;
++        if (GSGL::ProbeAvailable(why))
++            return std::make_unique<GSThreadedBackend>(std::make_unique<GSGpuBackend>());
++        std::fprintf(stderr, "[gs] GPU back end unavailable (%s): CPU rasterizer\n", why.c_str());
++    }
+     if (!enabled)
+         return std::make_unique<GSCpuBackend>();
+     return std::make_unique<GSThreadedBackend>(std::make_unique<GSCpuBackend>());
+@@ -585,7 +601,11 @@
+                     }
+                     // On the GPU back end the read itself does not wait either (a synchronous one waited for
+                     // everything queued before it: ~half the GS thread at 2x internal resolution with 8 fighters).
+-                    if (auto *gpu = dynamic_cast<GSGpuBackend *>(inner))
++                    GSGpuBackend *gpu = dynamic_cast<GSGpuBackend *>(inner);
++                    if (!gpu)
++                        if (auto *raster = dynamic_cast<GSRasterGlesBackend *>(inner)) // R2: mesma leitura assincrona
++                            gpu = &raster->Compute();
++                    if (gpu)
+                     {
+                         const ReadbackKey key = job.first;
+                         if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
+--- r0tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-28 14:02:33.700326587 +0000
++++ r1tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 00:03:30.308271234 +0000
+@@ -425,6 +425,7 @@
+     src/lib/gs/gs_band_pool.cpp
+     src/lib/gs/gpu/gs_gl.cpp
+     src/lib/gs/gpu/gs_gpu_backend.cpp
++    src/lib/gs/gs_raster_backend.cpp
+     src/lib/gs/gpu/gs_gpu_shaders.cpp
+     src/lib/ps2_iop_host.cpp
+     src/lib/ps2_async_vif.cpp
