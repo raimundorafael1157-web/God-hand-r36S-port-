@@ -14,7 +14,9 @@ msg "== R1 atalho iniciado (pasta: $PKG)"
 SUDO=""
 if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -E"; fi
 R_SHA=$(awk '/godhand-R1$/ {print $1}' "$PKG/SHA256SUMS-R1" 2>/dev/null)
-S_SHA=f68916198fc945a774ceb65ec96aad85048120729b24be7d9af1860f6ba77655
+# o hash do state vem do SHA256SUMS-R1 (o state muda quando é refeito); o valor fixo é o do state antigo
+S_SHA=$(awk '/stage1.state$/ {print $1}' "$PKG/SHA256SUMS-R1" 2>/dev/null)
+[ -n "$S_SHA" ] || S_SHA=f68916198fc945a774ceb65ec96aad85048120729b24be7d9af1860f6ba77655
 [ -n "$R_SHA" ] || fail "SHA256SUMS-R1 ausente"
 join() { # nome sha
     if [ -f "$PKG/run/$1" ] && [ "$(sha256sum "$PKG/run/$1" | cut -d' ' -f1)" = "$2" ]; then cp "$PKG/run/$1" "$PKG/$1"; return 0; fi

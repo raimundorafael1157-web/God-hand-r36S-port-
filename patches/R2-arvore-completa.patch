@@ -1,6 +1,6 @@
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/CMakeLists.txt r1tree/runtime/ps2xRuntime/CMakeLists.txt
---- r0tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-28 14:02:33.700326587 +0000
-+++ r1tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 00:03:30.308271234 +0000
+--- r0tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 15:05:58.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/CMakeLists.txt	2026-11-29 18:16:00.596515774 -0300
 @@ -425,6 +425,7 @@
      src/lib/gs/gs_band_pool.cpp
      src/lib/gs/gpu/gs_gl.cpp
@@ -10,8 +10,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      src/lib/ps2_iop_host.cpp
      src/lib/ps2_async_vif.cpp
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h
---- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-28 14:02:33.618893990 +0000
-+++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-28 17:55:38.956590617 +0000
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_frontend.h	2026-11-29 18:16:00.597270574 -0300
 @@ -150,6 +150,7 @@
  
      void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
@@ -21,8 +21,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  private:
      friend struct GSStateAccess;
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h
---- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-28 14:02:33.618893990 +0000
-+++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 06:16:30.558282434 +0000
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_gpu_backend.h	2026-11-29 18:16:00.597438474 -0300
 @@ -21,6 +21,7 @@
      void Reset() override;
  
@@ -58,8 +58,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Stats m_stats;
  };
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h
---- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 00:44:07.931205319 +0000
+--- r0tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	1969-12-31 21:00:00.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/include/runtime/gs/gs_raster_backend.h	2026-11-29 18:16:00.597556874 -0300
 @@ -0,0 +1,67 @@
 +#pragma once
 +
@@ -128,108 +128,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    std::unordered_map<uint64_t, uint64_t> m_stateHist; // chave de estado das primitivas com textura -> quantidade
 +    std::chrono::steady_clock::time_point m_lastReport = std::chrono::steady_clock::now();
 +};
-diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-28 14:02:33.950144166 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-28 17:55:38.957610059 +0000
-@@ -200,6 +200,8 @@
- #include <cstring>
- #include <limits>
- #include <stdexcept>
-+#include <string>
-+#include <vector>
- 
- void ps2xTraceSchedulerDispatch(R5900Context *ctx);
- 
-@@ -2808,6 +2810,86 @@
-             m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
-         }
-         m_runtime.gs().vblank(); // the field to the GS when it takes the raw GIF stream (PCSX2's GS), before the handlers
-+        {   // R1 (measurement): PS2X_GS_VRAM_DUMP=<tick>[,<tick>...],<dir> writes the whole GS local memory as the
-+            // back end holds it (the GPU buffer on the GPU back end) to <dir>/gsvram-<tick>.bin, on the guest timeline.
-+            static std::vector<uint64_t> vramTicks;
-+            static std::string vramDir;
-+            static bool vramParsed = false;
-+            if (!vramParsed)
-+            {
-+                vramParsed = true;
-+                if (const char *spec = std::getenv("PS2X_GS_VRAM_DUMP"))
-+                {
-+                    std::string text(spec);
-+                    const size_t lastComma = text.rfind(',');
-+                    if (lastComma != std::string::npos)
-+                    {
-+                        vramDir = text.substr(lastComma + 1u);
-+                        size_t at = 0u;
-+                        while (at < lastComma)
-+                        {
-+                            size_t next = text.find(',', at);
-+                            if (next == std::string::npos || next > lastComma)
-+                                next = lastComma;
-+                            vramTicks.push_back(std::strtoull(text.substr(at, next - at).c_str(), nullptr, 10));
-+                            at = next + 1u;
-+                        }
-+                    }
-+                }
-+            }
-+            if (!vramDir.empty() && std::find(vramTicks.begin(), vramTicks.end(), m_vsyncTick) != vramTicks.end())
-+            {
-+                m_runtime.gs().debugSnapshotVRAM();
-+                uint32_t size = 0u;
-+                const uint8_t *data = m_runtime.gs().lockDisplaySnapshot(size);
-+                if (data && size)
-+                {
-+                    const std::string path = vramDir + "/gsvram-" + std::to_string(m_vsyncTick) + ".bin";
-+                    if (FILE *f = std::fopen(path.c_str(), "wb"))
-+                    {
-+                        std::fwrite(data, 1, size, f);
-+                        std::fclose(f);
-+                    }
-+                }
-+                m_runtime.gs().unlockDisplaySnapshot();
-+            }
-+        }
-+        {   // R1 (measurement): PS2X_GS_FIELD_DUMP=<from>,<to>,<dir> latches the displayed image at this vblank on the
-+            // guest timeline (deterministic, unlike the host window's latch) and writes <dir>/gsfield-<tick>.ppm.
-+            static const char *dumpSpec = std::getenv("PS2X_GS_FIELD_DUMP");
-+            static uint64_t dumpFrom = 0u, dumpTo = 0u;
-+            static std::string dumpDir;
-+            static bool parsed = false;
-+            if (dumpSpec && !parsed)
-+            {
-+                parsed = true;
-+                char dir[512] = {0};
-+                unsigned long long a = 0u, b = 0u;
-+                if (std::sscanf(dumpSpec, "%llu,%llu,%511s", &a, &b, dir) == 3)
-+                {
-+                    dumpFrom = a;
-+                    dumpTo = b;
-+                    dumpDir = dir;
-+                }
-+            }
-+            if (!dumpDir.empty() && m_vsyncTick >= dumpFrom && m_vsyncTick <= dumpTo)
-+            {
-+                m_runtime.gs().latchHostPresentationFrame();
-+                std::vector<uint8_t> pixels;
-+                uint32_t w = 0u, h = 0u;
-+                if (m_runtime.gs().copyLatchedHostPresentationFrame(pixels, w, h) && w && h)
-+                {
-+                    const std::string path = dumpDir + "/gsfield-" + std::to_string(m_vsyncTick) + ".ppm";
-+                    if (FILE *f = std::fopen(path.c_str(), "wb"))
-+                    {
-+                        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
-+                        for (uint32_t i = 0u; i < w * h; ++i)
-+                            std::fwrite(pixels.data() + static_cast<size_t>(i) * 4u, 1, 3, f);
-+                        std::fclose(f);
-+                    }
-+                }
-+            }
-+        }
-         writeGuestU32(m_vsyncFlagAddress, 1u);
-         if (m_vsyncTickAddress != 0u)
-         {
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-28 14:02:33.624088456 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 00:53:13.081646017 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 18:16:00.612003678 -0300
 @@ -7,6 +7,7 @@
  #include <cstdio>
  #include <mutex>
@@ -248,7 +149,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      Context::~Context()
      {
          Destroy();
-@@ -473,6 +477,30 @@
+@@ -473,6 +477,34 @@
              load(a.BindVertexArray, "glBindVertexArray", graphicsMissing);
              load(a.Enable, "glEnable", graphicsMissing);
              load(a.Disable, "glDisable", graphicsMissing);
@@ -274,12 +175,16 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +                load(a.Uniform1f, "glUniform1f", rasterMissing);
 +                load(a.Uniform2f, "glUniform2f", rasterMissing);
 +                load(a.Uniform4f, "glUniform4f", rasterMissing);
++                std::string checkMissing; // diagnostico (PS2X_GS_GLCHECK): nao desliga nada se faltar
++                load(a.GetProgramInterfaceiv, "glGetProgramInterfaceiv", checkMissing);
++                load(a.GetProgramResourceiv, "glGetProgramResourceiv", checkMissing);
++                load(a.GetIntegeri_v, "glGetIntegeri_v", checkMissing);
 +                a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
 +            }
              std::string imageMissing;
              load(a.BindImageTexture, "glBindImageTexture", imageMissing);
              std::string parallelMissing;
-@@ -538,33 +566,5 @@
+@@ -538,33 +570,5 @@
      }
  }
  #else
@@ -314,70 +219,10 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 -}
 +#include "gs_gl_egl.inc"
  #endif
-diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-28 14:02:33.624261513 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 00:53:13.080462875 +0000
-@@ -148,6 +148,28 @@
-         void (*Disable)(GLenum) = nullptr;
-         void (*MaxShaderCompilerThreads)(GLuint) = nullptr;
-         bool graphics = false;
-+        // R2 (GS raster): pipeline grafico (opcionais; o raster so liga com todos presentes)
-+        void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
-+        GLenum (*CheckFramebufferStatus)(GLenum) = nullptr;
-+        void (*BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
-+        void (*BlendEquationSeparate)(GLenum, GLenum) = nullptr;
-+        void (*BlendColor)(float, float, float, float) = nullptr;
-+        void (*DepthFunc)(GLenum) = nullptr;
-+        void (*DepthMask)(GLboolean) = nullptr;
-+        void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
-+        void (*Scissor)(GLint, GLint, GLsizei, GLsizei) = nullptr;
-+        void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) = nullptr;
-+        void (*VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void *) = nullptr;
-+        void (*EnableVertexAttribArray)(GLuint) = nullptr;
-+        void (*ActiveTexture)(GLenum) = nullptr;
-+        void (*TexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
-+        void (*Uniform1i)(GLint, GLint) = nullptr;
-+        void (*Uniform2i)(GLint, GLint, GLint) = nullptr;
-+        void (*Uniform4i)(GLint, GLint, GLint, GLint, GLint) = nullptr;
-+        void (*Uniform1f)(GLint, float) = nullptr;
-+        void (*Uniform2f)(GLint, float, float) = nullptr;
-+        void (*Uniform4f)(GLint, float, float, float, float) = nullptr;
-+        bool rasterGraphics = false;
-     };
- 
-     class Context
-@@ -163,6 +185,7 @@
-         bool Valid() const { return m_context != nullptr; }
-         const Api &gl() const { return m_api; }
-         bool Shared() const { return m_shared; }
-+        bool Gles() const { return m_gles; } // R1: OpenGL ES 3.2 through EGL (Linux)
-         void *CreateWorker() const;
-         bool MakeWorkerCurrent(void *worker) const;
-         static void DestroyWorker(void *worker);
-@@ -173,6 +196,8 @@
-         void *m_context = nullptr;
-         Api m_api;
-         bool m_shared = false;
-+        bool m_gles = false;
-+        void *m_surface = nullptr;
-     };
- 
-     // blitProgram (optional): compute program that writes the frame from the buffer into the shared texture with
-@@ -181,5 +206,10 @@
-     bool PublishShared(const Api &gl, GLuint buffer, uint32_t width, uint32_t height, uint64_t renderSequence,
-                        GLuint hashProgram, GLint hashLocation, GLuint blitProgram = 0u, GLint blitLocation = -1);
-     bool SharedAvailable(const Api &gl);
-+    // R1: true when a GPU context can be created here (Linux: EGL + OpenGL ES 3.2). The calling thread's current
-+    // context is left as it was. False with the reason in why: the caller falls back to the CPU rasterizer.
-+    bool ProbeAvailable(std::string &why);
-+    // R1: true while the context must wait for the host window's EGL display (Linux, before raylib's InitWindow).
-+    bool HostDisplayPending();
-     void DestroyShared(const Api &gl);
- }
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 06:01:02.203026999 +0000
-@@ -0,0 +1,907 @@
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	1969-12-31 21:00:00.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 18:16:00.612530378 -0300
+@@ -0,0 +1,911 @@
 +// R1-A (R36H): GSGL::Context on Linux through EGL + OpenGL ES 3.2 (Mali-G31 on the R36H, Mesa on the PC).
 +// Included by gs_gl.cpp outside Windows. The backend keeps calling the desktop names; what OpenGL ES lacks is
 +// supplied here:
@@ -1156,6 +1001,10 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +                load(a.Uniform1f, "glUniform1f", rasterMissing);
 +                load(a.Uniform2f, "glUniform2f", rasterMissing);
 +                load(a.Uniform4f, "glUniform4f", rasterMissing);
++                std::string checkMissing; // diagnostico (PS2X_GS_GLCHECK): nao desliga nada se faltar
++                load(a.GetProgramInterfaceiv, "glGetProgramInterfaceiv", checkMissing);
++                load(a.GetProgramResourceiv, "glGetProgramResourceiv", checkMissing);
++                load(a.GetIntegeri_v, "glGetIntegeri_v", checkMissing);
 +                a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
 +            }
 +            a.graphics = false;
@@ -1285,9 +1134,73 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        m_gles = false;
 +    }
 +}
+diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 18:16:00.612816578 -0300
+@@ -148,6 +148,32 @@
+         void (*Disable)(GLenum) = nullptr;
+         void (*MaxShaderCompilerThreads)(GLuint) = nullptr;
+         bool graphics = false;
++        // R2 (GS raster): pipeline grafico (opcionais; o raster so liga com todos presentes)
++        void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint) = nullptr;
++        GLenum (*CheckFramebufferStatus)(GLenum) = nullptr;
++        void (*BlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
++        void (*BlendEquationSeparate)(GLenum, GLenum) = nullptr;
++        void (*BlendColor)(float, float, float, float) = nullptr;
++        void (*DepthFunc)(GLenum) = nullptr;
++        void (*DepthMask)(GLboolean) = nullptr;
++        void (*ColorMask)(GLboolean, GLboolean, GLboolean, GLboolean) = nullptr;
++        void (*Scissor)(GLint, GLint, GLsizei, GLsizei) = nullptr;
++        void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) = nullptr;
++        void (*VertexAttribIPointer)(GLuint, GLint, GLenum, GLsizei, const void *) = nullptr;
++        void (*EnableVertexAttribArray)(GLuint) = nullptr;
++        void (*ActiveTexture)(GLenum) = nullptr;
++        void (*TexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
++        void (*Uniform1i)(GLint, GLint) = nullptr;
++        void (*Uniform2i)(GLint, GLint, GLint) = nullptr;
++        void (*Uniform4i)(GLint, GLint, GLint, GLint, GLint) = nullptr;
++        void (*Uniform1f)(GLint, float) = nullptr;
++        void (*Uniform2f)(GLint, float, float) = nullptr;
++        void (*Uniform4f)(GLint, float, float, float, float) = nullptr;
++        // R2 (diagnostico, PS2X_GS_GLCHECK=1): consulta de estado do GLES 3.1; opcionais
++        void (*GetProgramInterfaceiv)(GLuint, GLenum, GLenum, GLint *) = nullptr;
++        void (*GetProgramResourceiv)(GLuint, GLenum, GLuint, GLsizei, const GLenum *, GLsizei, GLsizei *, GLint *) = nullptr;
++        void (*GetIntegeri_v)(GLenum, GLuint, GLint *) = nullptr;
++        bool rasterGraphics = false;
+     };
+ 
+     class Context
+@@ -163,6 +189,7 @@
+         bool Valid() const { return m_context != nullptr; }
+         const Api &gl() const { return m_api; }
+         bool Shared() const { return m_shared; }
++        bool Gles() const { return m_gles; } // R1: OpenGL ES 3.2 through EGL (Linux)
+         void *CreateWorker() const;
+         bool MakeWorkerCurrent(void *worker) const;
+         static void DestroyWorker(void *worker);
+@@ -173,6 +200,8 @@
+         void *m_context = nullptr;
+         Api m_api;
+         bool m_shared = false;
++        bool m_gles = false;
++        void *m_surface = nullptr;
+     };
+ 
+     // blitProgram (optional): compute program that writes the frame from the buffer into the shared texture with
+@@ -181,5 +210,10 @@
+     bool PublishShared(const Api &gl, GLuint buffer, uint32_t width, uint32_t height, uint64_t renderSequence,
+                        GLuint hashProgram, GLint hashLocation, GLuint blitProgram = 0u, GLint blitLocation = -1);
+     bool SharedAvailable(const Api &gl);
++    // R1: true when a GPU context can be created here (Linux: EGL + OpenGL ES 3.2). The calling thread's current
++    // context is left as it was. False with the reason in why: the caller falls back to the CPU rasterizer.
++    bool ProbeAvailable(std::string &why);
++    // R1: true while the context must wait for the host window's EGL display (Linux, before raylib's InitWindow).
++    bool HostDisplayPending();
+     void DestroyShared(const Api &gl);
+ }
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-28 14:02:33.624261513 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 06:21:32.584631657 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 18:16:00.600325375 -0300
 @@ -1,4 +1,5 @@
  #include "runtime/gs/gs_gpu_backend.h"
 +#include "runtime/gs/gs_cpu_backend.h"
@@ -2561,9 +2474,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      if (!d.ensure())
          return false;
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 06:10:51.431553048 +0000
-@@ -0,0 +1,1709 @@
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1969-12-31 21:00:00.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 18:16:00.613112178 -0300
+@@ -0,0 +1,1769 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -3005,7 +2918,11 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +    vFog = aFog;
 +}
 +)GLSL";
-+        const std::string fs = R"GLSL(#version 320 es
++        // sem PS2X_GS_RASTER_TEXSSBO=1 o bloco TexPool nao entra: nada fica ligado no ponto 15 nesse modo, e um bloco
++        // SSBO ativo sem buffer e indefinido (hipotese da imagem errada da S/N no Mali). POOLBLOCK=1 = shader antigo.
++        static const bool poolBlockForced = [] { const char *v = std::getenv("PS2X_GS_RASTER_POOLBLOCK"); return v && *v == '1'; }();
++        const bool poolBlock = texSsbo() || poolBlockForced;
++        const std::string fs = std::string("#version 320 es\n#define TEXSSBO ") + (poolBlock ? "1" : "0") + R"GLSL(
 +precision highp float;
 +precision highp int;
 +in vec4 vColor;
@@ -3013,7 +2930,9 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +in vec3 vStq;
 +in float vFog;
 +uniform highp sampler2D uTex;
++#if TEXSSBO
 +layout(std430, binding = 15) readonly buffer TexPool { uint texPool[]; };
++#endif
 +uniform ivec4 uPool; // offset (palavras), largura, altura, ligado
 +uniform ivec4 uSamp;   // linear, modo S, modo T (0 repeat, 1 clamp, 2 region clamp, 3 region repeat)
 +uniform ivec4 uRegion; // MINU, MAXU, MINV, MAXV
@@ -3027,10 +2946,14 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +}
 +vec4 poolFetch(ivec2 c)
 +{
++#if TEXSSBO
 +    c.x = wrapCoord(c.x, uSamp.y, uPool.y, uRegion.x, uRegion.y);
 +    c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
 +    c = clamp(c - uOrig.xy, ivec2(0), uOrig.zw - 1);
 +    return unpackUnorm4x8(texPool[uPool.x + c.y * uOrig.z + c.x]);
++#else
++    return vec4(0.0);
++#endif
 +}
 +vec4 sampleTex(vec2 uv)
 +{
@@ -4094,6 +4017,55 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        return true;
 +    }
 +
++    // R2 (diagnostico): PS2X_GS_GLCHECK=1 confere, antes de cada desenho do raster, o estado que o shader usa. Um bloco
++    // SSBO ativo sem buffer ligado ou um framebuffer incompleto sao indefinidos no GLES: o llvmpipe tolera, o Mali nao
++    // (imagem errada da S/N na 32a6cab7). So le estado (custa consultas GL por desenho); desligado por padrao.
++    uint64_t glCheckDraws = 0u, glCheckProblems = 0u;
++    void rasterGlCheck(GLuint prog, const char *where)
++    {
++        static const bool on = [] { const char *v = std::getenv("PS2X_GS_GLCHECK"); return v && *v == '1'; }();
++        if (!on)
++            return;
++        ++glCheckDraws;
++        if (glCheckDraws == 1u)
++            std::fprintf(stderr, "[gs-glcheck] ligado: consultas %s\n", (gl().GetProgramInterfaceiv && gl().GetProgramResourceiv && gl().GetIntegeri_v) ? "carregadas" : "AUSENTES");
++        static int logLeft = 40;
++        const auto report = [&](const char *what, long a, long b) {
++            ++glCheckProblems;
++            if (logLeft > 0)
++            {
++                --logLeft;
++                std::fprintf(stderr, "[gs-glcheck] %s: %s (%ld, %ld), programa %u\n", where, what, a, b, prog);
++            }
++        };
++        if (gl().GetProgramInterfaceiv && gl().GetProgramResourceiv && gl().GetIntegeri_v)
++        {
++            GLint blocks = 0;
++            gl().GetProgramInterfaceiv(prog, 0x92E6u /* GL_SHADER_STORAGE_BLOCK */, 0x92F5u /* GL_ACTIVE_RESOURCES */, &blocks);
++            static GLuint lastLogged = 0u;
++            if (prog != lastLogged)
++            {
++                lastLogged = prog;
++                std::fprintf(stderr, "[gs-glcheck] %s: programa %u tem %d blocos SSBO ativos\n", where, prog, blocks);
++            }
++            for (GLint i = 0; i < blocks; ++i)
++            {
++                const GLenum prop = 0x9302u; // GL_BUFFER_BINDING
++                GLint binding = -1, buffer = 0;
++                gl().GetProgramResourceiv(prog, 0x92E6u, static_cast<GLuint>(i), 1, &prop, 1, nullptr, &binding);
++                gl().GetIntegeri_v(0x90D3u /* GL_SHADER_STORAGE_BUFFER_BINDING */, static_cast<GLuint>(binding), &buffer);
++                if (buffer == 0)
++                    report("bloco SSBO ativo sem buffer ligado (bloco, binding)", i, binding);
++            }
++        }
++        const GLenum fb = gl().CheckFramebufferStatus(0x8D40u /* GL_FRAMEBUFFER */);
++        if (fb != 0x8CD5u /* GL_FRAMEBUFFER_COMPLETE */)
++            report("framebuffer incompleto (status, 0)", static_cast<long>(fb), 0);
++        if ((glCheckDraws % 20000u) == 0u)
++            std::fprintf(stderr, "[gs-glcheck] %llu desenhos conferidos, %llu problemas\n", (unsigned long long)glCheckDraws,
++                         (unsigned long long)glCheckProblems);
++    }
++
 +    void rasterApplyRun(const RasterRun &r, int pass)
 +    {
 +        // pass: 0 normal, 1 so os que passam no alpha test (com Z), 2 so os que falham (sem Z: AFAIL FB_ONLY)
@@ -4150,6 +4122,7 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +            gl().TexParameteri(kTexture2D, kTextureWrapS, r.wrapS ? kClampToEdge : kRepeat);
 +            gl().TexParameteri(kTexture2D, kTextureWrapT, r.wrapT ? kClampToEdge : kRepeat);
 +        }
++        rasterGlCheck(rDrawProgram, "desenho");
 +        gl().DrawArrays(kTriangles, static_cast<GLint>(r.first), static_cast<GLsizei>(r.count));
 +        ++rstat.draws;
 +        {
@@ -4274,8 +4247,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +        std::fprintf(stderr, "\n");
 +    }
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp	2026-11-28 14:02:33.624261513 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp	2026-11-28 19:03:38.146226567 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_shaders.cpp	2026-11-29 18:16:00.602499075 -0300
 @@ -321,7 +321,9 @@
  uint st(uint s, uint i) { return states[s * STATE_WORDS + i]; }
  uint pw(uint p, uint i) { return prims[p * PRIM_WORDS + i]; }
@@ -4729,8 +4702,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  void main()
  {
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-28 14:18:10.020153699 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 06:16:30.557494394 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 18:15:59.177308614 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp	2026-11-29 18:16:00.603061975 -0300
 @@ -1,3 +1,4 @@
 +#include <chrono>
  #include "runtime/gs/gs_frontend.h"
@@ -4791,8 +4764,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
          return;
      const GSRegisters &p = *m_privRegs;
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 00:54:19.789209687 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	1969-12-31 21:00:00.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_raster_backend.cpp	2026-11-29 18:16:00.603550475 -0300
 @@ -0,0 +1,168 @@
 +#include "runtime/gs/gs_raster_backend.h"
 +
@@ -4963,8 +4936,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
 +bool GSRasterGlesBackend::ExportState(GSBackendState &out) { return m_compute->ExportState(out); }
 +bool GSRasterGlesBackend::ImportState(const GSBackendState &state) { return m_compute->ImportState(state); }
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp r1tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-28 14:02:33.950735029 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-29 00:03:47.882352911 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-29 15:05:59.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp	2026-11-29 18:16:00.603756675 -0300
 @@ -2,7 +2,9 @@
  #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
  #include "runtime/gs/gs_cpu_backend.h"
@@ -5012,9 +4985,108 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
                      {
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
+diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- r0tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-29 15:05:59.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-29 18:16:00.598124274 -0300
+@@ -200,6 +200,8 @@
+ #include <cstring>
+ #include <limits>
+ #include <stdexcept>
++#include <string>
++#include <vector>
+ 
+ void ps2xTraceSchedulerDispatch(R5900Context *ctx);
+ 
+@@ -2808,6 +2810,86 @@
+             m_runtime.memory().gs().csr.fetch_and(~0x2000ull, std::memory_order_acq_rel);
+         }
+         m_runtime.gs().vblank(); // the field to the GS when it takes the raw GIF stream (PCSX2's GS), before the handlers
++        {   // R1 (measurement): PS2X_GS_VRAM_DUMP=<tick>[,<tick>...],<dir> writes the whole GS local memory as the
++            // back end holds it (the GPU buffer on the GPU back end) to <dir>/gsvram-<tick>.bin, on the guest timeline.
++            static std::vector<uint64_t> vramTicks;
++            static std::string vramDir;
++            static bool vramParsed = false;
++            if (!vramParsed)
++            {
++                vramParsed = true;
++                if (const char *spec = std::getenv("PS2X_GS_VRAM_DUMP"))
++                {
++                    std::string text(spec);
++                    const size_t lastComma = text.rfind(',');
++                    if (lastComma != std::string::npos)
++                    {
++                        vramDir = text.substr(lastComma + 1u);
++                        size_t at = 0u;
++                        while (at < lastComma)
++                        {
++                            size_t next = text.find(',', at);
++                            if (next == std::string::npos || next > lastComma)
++                                next = lastComma;
++                            vramTicks.push_back(std::strtoull(text.substr(at, next - at).c_str(), nullptr, 10));
++                            at = next + 1u;
++                        }
++                    }
++                }
++            }
++            if (!vramDir.empty() && std::find(vramTicks.begin(), vramTicks.end(), m_vsyncTick) != vramTicks.end())
++            {
++                m_runtime.gs().debugSnapshotVRAM();
++                uint32_t size = 0u;
++                const uint8_t *data = m_runtime.gs().lockDisplaySnapshot(size);
++                if (data && size)
++                {
++                    const std::string path = vramDir + "/gsvram-" + std::to_string(m_vsyncTick) + ".bin";
++                    if (FILE *f = std::fopen(path.c_str(), "wb"))
++                    {
++                        std::fwrite(data, 1, size, f);
++                        std::fclose(f);
++                    }
++                }
++                m_runtime.gs().unlockDisplaySnapshot();
++            }
++        }
++        {   // R1 (measurement): PS2X_GS_FIELD_DUMP=<from>,<to>,<dir> latches the displayed image at this vblank on the
++            // guest timeline (deterministic, unlike the host window's latch) and writes <dir>/gsfield-<tick>.ppm.
++            static const char *dumpSpec = std::getenv("PS2X_GS_FIELD_DUMP");
++            static uint64_t dumpFrom = 0u, dumpTo = 0u;
++            static std::string dumpDir;
++            static bool parsed = false;
++            if (dumpSpec && !parsed)
++            {
++                parsed = true;
++                char dir[512] = {0};
++                unsigned long long a = 0u, b = 0u;
++                if (std::sscanf(dumpSpec, "%llu,%llu,%511s", &a, &b, dir) == 3)
++                {
++                    dumpFrom = a;
++                    dumpTo = b;
++                    dumpDir = dir;
++                }
++            }
++            if (!dumpDir.empty() && m_vsyncTick >= dumpFrom && m_vsyncTick <= dumpTo)
++            {
++                m_runtime.gs().latchHostPresentationFrame();
++                std::vector<uint8_t> pixels;
++                uint32_t w = 0u, h = 0u;
++                if (m_runtime.gs().copyLatchedHostPresentationFrame(pixels, w, h) && w && h)
++                {
++                    const std::string path = dumpDir + "/gsfield-" + std::to_string(m_vsyncTick) + ".ppm";
++                    if (FILE *f = std::fopen(path.c_str(), "wb"))
++                    {
++                        std::fprintf(f, "P6\n%u %u\n255\n", w, h);
++                        for (uint32_t i = 0u; i < w * h; ++i)
++                            std::fwrite(pixels.data() + static_cast<size_t>(i) * 4u, 1, 3, f);
++                        std::fclose(f);
++                    }
++                }
++            }
++        }
+         writeGuestU32(m_vsyncFlagAddress, 1u);
+         if (m_vsyncTickAddress != 0u)
+         {
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp r1tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-28 14:14:03.243965346 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-29 06:16:30.556351783 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-29 18:15:59.178064614 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-11-29 18:16:00.604184876 -0300
 @@ -3059,6 +3059,45 @@
      uint32_t lastHashHeight = 0u;
      bool hadHash = false;
@@ -5062,8 +5134,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      {
          // PS2X_BENCH_LOAD_STATE=<file> loads that save state at PS2X_BENCH_LOAD_AT seconds (default 15), so a measured
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
---- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 14:02:33.950818697 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-28 23:46:23.169022082 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-29 15:05:59.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-11-29 18:16:00.604879976 -0300
 @@ -1,3 +1,4 @@
 +#include <chrono>
  #include "runtime/ps2_vu1.h"
@@ -5390,8 +5462,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
      if (changeRounding)
          _mm_setcsr((_mm_getcsr() & ~0x6000u) | (previousCsr & 0x6000u));
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
---- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 14:02:33.630568926 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-28 23:46:23.170041188 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-29 15:05:25.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl	2026-11-29 18:16:00.605769876 -0300
 @@ -950,6 +950,7 @@
      }
  }
@@ -5428,8 +5500,8 @@ diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x
  
  void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);
 diff -ruN -x 'build-*' -x .git -x generated -x generated_modules -x game_data -x cmake -x godhand.ini -x '*.orig' -x __pycache__ r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
---- r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-28 23:44:28.402836135 +0000
+--- r0tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	1969-12-31 21:00:00.000000000 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-11-29 18:16:00.606466176 -0300
 @@ -0,0 +1,563 @@
 +    // ---------------------------------------------------------------------------------------------------------------
 +    // R2 (VU1 nativo): programa 4DFEF01657B65F6A, entrada 0x520 (malha com skinning de 3 ossos, saida ST/RGBA/XYZ).

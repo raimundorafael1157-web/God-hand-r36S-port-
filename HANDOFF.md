@@ -29,9 +29,17 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 - O gargalo é o **GS**, a parte gráfica. EE, IOP e VU1 passam boa parte do tempo esperando por ele.
 - Caminho atual: **GS tradicional** em GLES 3.2 (`PS2X_GS_RENDERER=raster`), com vertex/fragment, blending e Z da
   GPU, mais o GS de compute como reserva para o que o raster não cobre.
-- **Melhor resultado com imagem certa, sem pulo: 1,674 fields/s** (build 58e8b41b, medido). Com pulo de quadros,
-  3,048 fields/s (K3, 32a6cab7). O tempo real é 59,94 fields/s.
-- **Última build testada no aparelho:** 32a6cab7-completo (resultados na seção 2).
+- **Melhor resultado com imagem certa, sem pulo: 1,830 fields/s, 546 ms/field** (build d3378bc5, padrão "break",
+  média de N e N2 com 100 s cada; ruído A/A 0,7%; medido em 29/11 à noite). Antes: 1,674 (58e8b41b). Com pulo de
+  quadros, 3,048 fields/s (K3, 32a6cab7). O tempo real é 59,94 fields/s.
+- **Imagem errada da S/N resolvida (29/11 à noite, medido):** era o bloco SSBO `TexPool` (binding 15) sem buffer ligado
+  no shader de desenho quando o SSBO de texturas está desligado. Correção e verificador de GL (`PS2X_GS_GLCHECK=1`)
+  já estão no `patches/R2-arvore-completa.patch` (o anterior ficou em `R2-arvore-completa-32a6cab7.patch`). Detalhes
+  no fim do `docs/r2/gs-tradicional-plano.md`.
+- **Última build testada no aparelho:** d3378bc5 (cumulativo + WIP neutro). O cumulativo novo sem o WIP gera
+  65840c31 (quadro 4945 idêntico no PC; ainda não rodou no aparelho).
+- **State:** refeito em 29/11 (sha256 `480a15f2…`, carrega no field 4920); a referência
+  `analises/referencias/pc-compute-gsfield-4945.ppm` foi gerada com ele.
   - **Versão segura guardada:** a27e2f56 (`patches/R2-arvore-segura-a27e2f56.patch`).
   - O jogo desenha 1 quadro a cada 2 fields: 1,674 fields/s ≈ 0,84 quadro de jogo/s.
 

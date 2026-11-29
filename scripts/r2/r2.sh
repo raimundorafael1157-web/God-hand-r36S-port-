@@ -27,6 +27,11 @@ montar() {
     # o CMake da base exige o codigo gerado: links para o da base (dados do jogo, nunca copiados para o git)
     for d in generated generated_modules game_data; do [ -e "$BASE/$d" ] && ln -s "$BASE/$d" "$TREE/$d"; done
     (cd "$TREE" && patch -p1 -s < "$REPO/patches/R0-tela.patch" && patch -p1 -s < "$REPO/patches/R2-arvore-completa.patch")
+    # R2_EXTRA="R2-cow-pendencia-WIP.patch R2-ssbo-bloco-condicional.patch": patches de patches/ aplicados por cima, em ordem
+    for p in ${R2_EXTRA:-}; do
+        (cd "$TREE" && patch -p1 -s < "$REPO/patches/$p") || { echo "falhou ao aplicar $p"; exit 1; }
+        echo "aplicado: $p"
+    done
     echo "r1tree montada em $TREE"
     # raylib com o page flip da R0 (o build da base baixou o raylib em _deps)
     local src
@@ -75,6 +80,7 @@ pacote() {
     gzip -9c "$WORK/godhand-R1" | split -b 4000000 -d - "$P/godhand-R1.gz.part-"
     gzip -9c "$REPO/builds/rk3326/stage1.state" | split -b 4000000 -d - "$P/stage1.state.gz.part-"
     (cd "$WORK" && sha256sum godhand-R1) > "$P/SHA256SUMS-R1"
+    (cd "$REPO/builds/rk3326" && sha256sum stage1.state) >> "$P/SHA256SUMS-R1" # o atalho confere o state por aqui
     h=$(sha256sum "$WORK/godhand-R1" | cut -c1-8)
     (cd "$WORK/pkg" && rm -f "$REPO/GodHand-R2-raster-$h.zip" && zip -qr "$REPO/GodHand-R2-raster-$h.zip" LEIA-ME-R1.txt ports)
     echo "pacote: $REPO/GodHand-R2-raster-$h.zip"

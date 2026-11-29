@@ -26,6 +26,11 @@ apt-get download libdrm-dev:arm64 libdrm2:arm64 libgbm-dev:arm64 libgbm1:arm64 l
     libgles-dev:arm64 libgles2:arm64 libglvnd0:arm64 libasound2-dev:arm64 libasound2:arm64
 mkdir -p full
 for deb in *.deb; do dpkg -x "$deb" full; done
+# Debian 13 põe KHR/khrplatform.h no libgl-dev (no Ubuntu vinha nos pacotes acima)
+if [ ! -d full/usr/include/KHR ]; then
+    apt-get download libgl-dev:arm64
+    dpkg -x libgl-dev_*_arm64.deb full
+fi
 rm -rf "$OUT"
 mkdir -p "$OUT/usr/include" "$OUT/usr/lib/aarch64-linux-gnu"
 cp -r full/usr/include/EGL full/usr/include/GLES2 full/usr/include/GLES3 full/usr/include/KHR full/usr/include/libdrm \

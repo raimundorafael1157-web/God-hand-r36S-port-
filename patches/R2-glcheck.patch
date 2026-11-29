@@ -1,0 +1,109 @@
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 17:01:58.578412278 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.cpp	2026-11-29 17:06:23.085357137 -0300
+@@ -499,6 +499,10 @@
+                 load(a.Uniform1f, "glUniform1f", rasterMissing);
+                 load(a.Uniform2f, "glUniform2f", rasterMissing);
+                 load(a.Uniform4f, "glUniform4f", rasterMissing);
++                std::string checkMissing; // diagnostico (PS2X_GS_GLCHECK): nao desliga nada se faltar
++                load(a.GetProgramInterfaceiv, "glGetProgramInterfaceiv", checkMissing);
++                load(a.GetProgramResourceiv, "glGetProgramResourceiv", checkMissing);
++                load(a.GetIntegeri_v, "glGetIntegeri_v", checkMissing);
+                 a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
+             }
+             std::string imageMissing;
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 17:06:23.058416438 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl_egl.inc	2026-11-29 17:06:23.087397537 -0300
+@@ -776,6 +776,10 @@
+                 load(a.Uniform1f, "glUniform1f", rasterMissing);
+                 load(a.Uniform2f, "glUniform2f", rasterMissing);
+                 load(a.Uniform4f, "glUniform4f", rasterMissing);
++                std::string checkMissing; // diagnostico (PS2X_GS_GLCHECK): nao desliga nada se faltar
++                load(a.GetProgramInterfaceiv, "glGetProgramInterfaceiv", checkMissing);
++                load(a.GetProgramResourceiv, "glGetProgramResourceiv", checkMissing);
++                load(a.GetIntegeri_v, "glGetIntegeri_v", checkMissing);
+                 a.rasterGraphics = rasterMissing.empty() && a.DrawArrays && a.GenFramebuffers && a.BindVertexArray && a.Enable;
+             }
+             a.graphics = false;
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 17:01:58.576481579 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gl.h	2026-11-29 17:06:23.083027037 -0300
+@@ -169,6 +169,10 @@
+         void (*Uniform1f)(GLint, float) = nullptr;
+         void (*Uniform2f)(GLint, float, float) = nullptr;
+         void (*Uniform4f)(GLint, float, float, float, float) = nullptr;
++        // R2 (diagnostico, PS2X_GS_GLCHECK=1): consulta de estado do GLES 3.1; opcionais
++        void (*GetProgramInterfaceiv)(GLuint, GLenum, GLenum, GLint *) = nullptr;
++        void (*GetProgramResourceiv)(GLuint, GLenum, GLuint, GLsizei, const GLenum *, GLsizei, GLsizei *, GLint *) = nullptr;
++        void (*GetIntegeri_v)(GLenum, GLuint, GLint *) = nullptr;
+         bool rasterGraphics = false;
+     };
+ 
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 17:01:58.580939078 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 17:06:23.089477637 -0300
+@@ -1574,6 +1574,55 @@
+         return true;
+     }
+ 
++    // R2 (diagnostico): PS2X_GS_GLCHECK=1 confere, antes de cada desenho do raster, o estado que o shader usa. Um bloco
++    // SSBO ativo sem buffer ligado ou um framebuffer incompleto sao indefinidos no GLES: o llvmpipe tolera, o Mali nao
++    // (imagem errada da S/N na 32a6cab7). So le estado (custa consultas GL por desenho); desligado por padrao.
++    uint64_t glCheckDraws = 0u, glCheckProblems = 0u;
++    void rasterGlCheck(GLuint prog, const char *where)
++    {
++        static const bool on = [] { const char *v = std::getenv("PS2X_GS_GLCHECK"); return v && *v == '1'; }();
++        if (!on)
++            return;
++        ++glCheckDraws;
++        if (glCheckDraws == 1u)
++            std::fprintf(stderr, "[gs-glcheck] ligado: consultas %s\n", (gl().GetProgramInterfaceiv && gl().GetProgramResourceiv && gl().GetIntegeri_v) ? "carregadas" : "AUSENTES");
++        static int logLeft = 40;
++        const auto report = [&](const char *what, long a, long b) {
++            ++glCheckProblems;
++            if (logLeft > 0)
++            {
++                --logLeft;
++                std::fprintf(stderr, "[gs-glcheck] %s: %s (%ld, %ld), programa %u\n", where, what, a, b, prog);
++            }
++        };
++        if (gl().GetProgramInterfaceiv && gl().GetProgramResourceiv && gl().GetIntegeri_v)
++        {
++            GLint blocks = 0;
++            gl().GetProgramInterfaceiv(prog, 0x92E6u /* GL_SHADER_STORAGE_BLOCK */, 0x92F5u /* GL_ACTIVE_RESOURCES */, &blocks);
++            static GLuint lastLogged = 0u;
++            if (prog != lastLogged)
++            {
++                lastLogged = prog;
++                std::fprintf(stderr, "[gs-glcheck] %s: programa %u tem %d blocos SSBO ativos\n", where, prog, blocks);
++            }
++            for (GLint i = 0; i < blocks; ++i)
++            {
++                const GLenum prop = 0x9302u; // GL_BUFFER_BINDING
++                GLint binding = -1, buffer = 0;
++                gl().GetProgramResourceiv(prog, 0x92E6u, static_cast<GLuint>(i), 1, &prop, 1, nullptr, &binding);
++                gl().GetIntegeri_v(0x90D3u /* GL_SHADER_STORAGE_BUFFER_BINDING */, static_cast<GLuint>(binding), &buffer);
++                if (buffer == 0)
++                    report("bloco SSBO ativo sem buffer ligado (bloco, binding)", i, binding);
++            }
++        }
++        const GLenum fb = gl().CheckFramebufferStatus(0x8D40u /* GL_FRAMEBUFFER */);
++        if (fb != 0x8CD5u /* GL_FRAMEBUFFER_COMPLETE */)
++            report("framebuffer incompleto (status, 0)", static_cast<long>(fb), 0);
++        if ((glCheckDraws % 20000u) == 0u)
++            std::fprintf(stderr, "[gs-glcheck] %llu desenhos conferidos, %llu problemas\n", (unsigned long long)glCheckDraws,
++                         (unsigned long long)glCheckProblems);
++    }
++
+     void rasterApplyRun(const RasterRun &r, int pass)
+     {
+         // pass: 0 normal, 1 so os que passam no alpha test (com Z), 2 so os que falham (sem Z: AFAIL FB_ONLY)
+@@ -1630,6 +1679,7 @@
+             gl().TexParameteri(kTexture2D, kTextureWrapS, r.wrapS ? kClampToEdge : kRepeat);
+             gl().TexParameteri(kTexture2D, kTextureWrapT, r.wrapT ? kClampToEdge : kRepeat);
+         }
++        rasterGlCheck(rDrawProgram, "desenho");
+         gl().DrawArrays(kTriangles, static_cast<GLint>(r.first), static_cast<GLsizei>(r.count));
+         ++rstat.draws;
+         {

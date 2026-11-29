@@ -1,0 +1,36 @@
+R2: o bloco TexPool (SSBO, binding 15) so entra no shader de desenho com PS2X_GS_RASTER_TEXSSBO=1.
+Sem o SSBO de texturas, nada e ligado no ponto 15 (rTexPool = 0), mas o shader declarava e usava o bloco desde a
+75fc4990. Um bloco SSBO ativo sem buffer ligado e indefinido no GLES; hipotese: no Mali r13p0 isso faz o desenho do
+raster nao chegar a VRAM (imagem errada da S/N na 32a6cab7, que no PC sai certa).
+PS2X_GS_RASTER_POOLBLOCK=1 poe o bloco de volta sem o SSBO (reproduz o shader antigo, para a bissecao).
+Aplicar na r1tree, depois do R2-arvore-completa.patch (com ou sem o R2-cow-pendencia-WIP.patch):
+  cd builds/r2work/r1tree && patch -p1 < ../../../patches/R2-ssbo-bloco-condicional.patch
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -442,3 +442,7 @@
+-        const std::string fs = R"GLSL(#version 320 es
++        // sem PS2X_GS_RASTER_TEXSSBO=1 o bloco TexPool nao entra: nada fica ligado no ponto 15 nesse modo, e um bloco
++        // SSBO ativo sem buffer e indefinido (hipotese da imagem errada da S/N no Mali). POOLBLOCK=1 = shader antigo.
++        static const bool poolBlockForced = [] { const char *v = std::getenv("PS2X_GS_RASTER_POOLBLOCK"); return v && *v == '1'; }();
++        const bool poolBlock = texSsbo() || poolBlockForced;
++        const std::string fs = std::string("#version 320 es\n#define TEXSSBO ") + (poolBlock ? "1" : "0") + R"GLSL(
+ precision highp float;
+ precision highp int;
+@@ -449,3 +453,5 @@
+ uniform highp sampler2D uTex;
++#if TEXSSBO
+ layout(std430, binding = 15) readonly buffer TexPool { uint texPool[]; };
++#endif
+ uniform ivec4 uPool; // offset (palavras), largura, altura, ligado
+@@ -462,7 +468,11 @@
+ vec4 poolFetch(ivec2 c)
+ {
++#if TEXSSBO
+     c.x = wrapCoord(c.x, uSamp.y, uPool.y, uRegion.x, uRegion.y);
+     c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
+     c = clamp(c - uOrig.xy, ivec2(0), uOrig.zw - 1);
+     return unpackUnorm4x8(texPool[uPool.x + c.y * uOrig.z + c.x]);
++#else
++    return vec4(0.0);
++#endif
+ }

@@ -405,3 +405,80 @@ Ele **ainda não entrou** no `R2-arvore-completa.patch`.
     decodificação/stage e os runs pendentes).
 - **Atenção:** dump de vários fields muda os pontos de flush. Compare sempre a mesma configuração de dump e rode duas
   vezes.
+
+## Achado de código (29/11, sessão nova, sem compilar): bloco SSBO sem buffer no caminho sem SSBO
+- **Código:** desde a 75fc4990, o fragment shader de desenho (`fs` em `gs_gpu_raster.inc`) sempre declara e usa o
+  bloco `TexPool` (SSBO, binding 15), mesmo sem `PS2X_GS_RASTER_TEXSSBO=1`. Nesse modo `rTexPool = 0`, e o
+  `rasterDraw` só liga o ponto 15 `if (rTexPool)`: o programa tem um bloco SSBO ativo sem buffer ligado. No GLES isso
+  é indefinido.
+- **Código:** sem a variável, o pulo de quadros não age. `GS::vblank` só chama `VSync` com `PS2X_GS_FIELDSKIP>1`
+  (ou no caminho do GIF cru, onde `n = 1` deixa `g_fieldSkipping` falso). Esse suspeito sai da lista.
+- **Hipótese:** no Mali r13p0, o bloco sem buffer faz o desenho do raster não chegar à VRAM. Isso combina com:
+  - S/N mais rápidas (2,04 contra 1,674 fields/s);
+  - o quadro igual ao da VRAM antiga;
+  - o PC (llvmpipe) certo;
+  - R/L/K certas (com SSBO, o ponto 15 está ligado);
+  - as 2 falhas Mali 0x04 no dmesg.
+- **Atenção:** as rodadas S da 75fc4990 e da a27e2f56 não têm resultado registrado no aparelho. A "versão segura"
+  a27e2f56 já tem esse shader e não foi validada no modo sem SSBO.
+- **Correção:** `patches/R2-ssbo-bloco-condicional.patch`. O bloco só entra com TEXSSBO; `PS2X_GS_RASTER_POOLBLOCK=1`
+  põe o bloco de volta (reproduz o defeito).
+- **Rodadas preparadas em `scripts/r2/run_r2.sh` (~5 min):** S0 (defeito), S, N, F (`FEEDBACK=0`),
+  D (`DRAWBARRIER=1`) e R (controle).
+  - Montagem: `R2_EXTRA="R2-cow-pendencia-WIP.patch R2-ssbo-bloco-condicional.patch" scripts/r2/r2.sh montar`.
+- **A conferir nos logs da 32a6cab7 (no cartão):** se `r1-N.log`/`r1-S.log` têm `[gs-raster] erro GL` no desenho.
+
+## Teste no aparelho — build 5c04ba7a (bisseção da imagem errada), 29/11/2026 (medido, 26 arquivos)
+Árvore: R2-arvore-completa + R2-cow-pendencia-WIP (neutro: `PENDDRAW=1 COW=0`) + `R2-ssbo-bloco-condicional.patch`.
+State refeito nesta sessão (sha256 `480a15f2…`, carrega no field 4920); referência do quadro 4945 gerada com o mesmo
+state (GS de compute no PC). Rodadas de 50 s; janela de velocidade a partir do field 4945 (~20 s, ~34–42 fields:
+**curta, ruído alto**).
+
+| rodada | modo | fields/s | ms/field | quadros/s | quadro 4945 |
+|---|---|---|---|---|---|
+| S0 | draw + `POOLBLOCK=1` (shader antigo) | 2,076 | 481,7 | 1,401 | **errada** (95,9% > 16) |
+| S | draw (modo da 58e8b41b) com a correção | 1,582 | 632,2 | 0,977 | **certa** (0,079% > 16) |
+| N | break (padrão) com a correção | **1,911** | **523,3** | 1,046 | **certa** |
+| F | S + `FEEDBACK=0` | 1,705 | 586,7 | 1,203 | certa (= S) |
+| D | S + `DRAWBARRIER=1` | 1,560 | 641,2 | 1,055 | certa (= S) |
+| R | SSBO de texturas + break | 1,425 | 701,5 | 1,093 | certa (perfil do SSBO) |
+
+- **Causa confirmada (medido):** com o bloco `TexPool` (binding 15) no shader e nenhum buffer ligado, o Mali r13p0
+  desenha a imagem errada (S0); sem o bloco, a mesma rodada sai certa (S, N, F, D). A 75fc4990 introduziu o defeito.
+- S, N, F e D dão quadros idênticos entre si (0 pixels diferentes). R difere no máximo 3 níveis (bilinear do SSBO).
+- **N (break sem SSBO) é o melhor resultado com imagem certa até agora: 1,911 fields/s** contra 1,674 da 58e8b41b.
+  **Atenção:** janela curta e state diferente; o ruído A/A medido antes é ~±9%. Repetir com rodadas mais longas.
+- A S0 errada é mais rápida (2,076) porque o desenho não chega à VRAM: não conta.
+- Temperatura máxima 76,9–82,3 °C.
+
+## Verificador de GL (PS2X_GS_GLCHECK=1), 29/11 — `patches/R2-glcheck.patch`
+- Antes de cada desenho do raster confere: todo bloco SSBO ativo do programa tem buffer ligado; framebuffer completo.
+  Só lê estado; desligado por padrão. Carrega `glGetProgramInterfaceiv`, `glGetProgramResourceiv` e `glGetIntegeri_v`
+  como opcionais (nos caminhos WGL e EGL).
+- **Prova no PC (medido, llvmpipe):** S0 → "bloco SSBO ativo sem buffer ligado (bloco 0, binding 15)"; S → 0 problemas
+  em 20 mil desenhos. O defeito que só aparecia no aparelho agora é detectável no PC.
+- Aplicar depois do WIP e da correção: `R2_EXTRA="R2-cow-pendencia-WIP.patch R2-ssbo-bloco-condicional.patch R2-glcheck.patch"`.
+
+## Confirmação no aparelho — build d3378bc5 (correção do SSBO + verificador desligado), 29/11/2026 (medido, 16 arquivos)
+Rodadas de 100 s na ordem N, S, N2; janela de velocidade de ~66–72 s a partir do field 4945 (116–132 fields).
+
+| rodada | modo | fields/s | ms/field | quadros/s | quadro 4945 | temp máx |
+|---|---|---|---|---|---|---|
+| N | break (padrão) | 1,824 | 548,3 | 0,688 | certa | 72,5 °C |
+| S | draw (modo da 58e8b41b) | 1,619 | 617,8 | 0,558 | certa | 79,6 °C |
+| N2 | break (repete a N) | 1,837 | 544,5 | 0,668 | certa | 80,4 °C |
+
+- **Ruído A/A (N × N2): 0,7%** nesta janela longa (antes o ruído medido era ~±9% com janelas curtas).
+- **N contra S: +12,7%** (média de N e N2 = 1,830 contra 1,619), bem acima do ruído. O modo "break" é mais rápido
+  que o "draw" no aparelho (medido).
+- **Melhor resultado com imagem certa: 1,830 fields/s (546 ms/field)**, padrão N. Contra a 58e8b41b (1,674): +9,3%,
+  com a ressalva de que o state e a janela de medição são outros.
+- Os três quadros (4945 e 4946) são idênticos entre si e têm o perfil de imagem certa (0,079% > 16).
+- O número da bisseção (N 1,911 numa janela de 20 s) ficou 4% acima do confirmado: janela curta superestima.
+
+## Cumulativo atualizado (29/11, noite)
+- `patches/R2-arvore-completa.patch` = cumulativo da 32a6cab7 + `R2-ssbo-bloco-condicional.patch` + `R2-glcheck.patch`.
+  O WIP da cópia na escrita continua fora (não está pronto). O anterior ficou em `R2-arvore-completa-32a6cab7.patch`.
+- Verificado: base + R0-tela + cumulativo novo reconstrói a árvore byte a byte.
+- PC (medido): árvore só com o cumulativo novo, padrão N, quadro 4945 **idêntico** ao da N com WIP neutro (d3378bc5);
+  verificador de GL: 0 problemas em 20 mil desenhos. Binário ARM: 65840c31 (ainda não rodou no aparelho).

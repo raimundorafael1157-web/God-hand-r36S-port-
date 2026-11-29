@@ -49,40 +49,18 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# ~9 min, só luta, 6 rodadas de 75 s (o state carrega no field 4931; quadros 4945 e 4946 gravados):
-#   R : raster + texturas em SSBO + flush "break" (autoteste de ida e volta, RAM do EE 20 e 60 fields depois do state)
-#   K : R + pulo de quadros 1 de cada 2 (PS2X_GS_FIELDSKIP=2), RAM do EE
-#   K3: R + pulo de quadros 1 de cada 3, RAM do EE
-#   N : flush "break" sem SSBO (histograma dos estados que vão para o compute)
-#   S : base 58e8b41b (PS2X_GS_RASTER_FLUSHMODE=draw), RAM do EE
-#   L : SSBO + flush adiado (lotes maiores; ordem de 2 passadas aproximada): teto de velocidade, não é candidato
-B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
-for t in R K K3 N S L; do mkdir -p "$DIR/dump-$t"; done
-ram() { mkdir -p "$DIR/ram-$1"; mv "$DIR"/ramdump-*.bin "$DIR/ram-$1/" 2>/dev/null; }
-rm -rf "$DIR"/ram-* "$DIR"/ramdump-*.bin 2>/dev/null
-runone R 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_SELFTEST=1 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-R"; ram R
-runone K 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_FIELDSKIP=2 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-K"; ram K
-runone K3 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_FIELDSKIP=3 PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-K3"; ram K3
-runone N 75 $B PS2X_GS_RASTER_WHY=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
-runone S 75 $B PS2X_GS_RASTER_FLUSHMODE=draw PS2X_RAMDUMP=20,60 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"; ram S
-runone L 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_FLUSHMODE=lazy PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-L"
-# lógica do jogo: RAM do EE comparada byte a byte (no aparelho, R x R costuma diferir em ~1-2 bytes do timer do jogo)
-{
-    echo "# bytes diferentes da RAM do EE (32 MB) entre rodadas, mesmo field depois do state; primeiros endereços"
-    for k in 20 60; do
-        for pair in "S R" "R K" "R K3" "S K"; do
-            a=${pair% *}; b=${pair#* }
-            fa="$DIR/ram-$a/ramdump-$k.bin"; fb="$DIR/ram-$b/ramdump-$k.bin"
-            if [ -f "$fa" ] && [ -f "$fb" ]; then
-                n=$(cmp -l "$fa" "$fb" 2>/dev/null | wc -l)
-                first=$(cmp -l "$fa" "$fb" 2>/dev/null | head -8 | awk '{printf "0x%x ", $1-1}')
-                echo "+$k $a x $b: $n bytes diferentes  $first"
-            else
-                echo "+$k $a x $b: FALTANDO ($fa ou $fb)"
-            fi
-        done
-    done
-} > "$DIR/r1-ram-comparacao.txt" 2>&1
+# Confirmação do ganho da N (build com a correção do bloco SSBO), ~5 min: 3 rodadas de 100 s, só luta (o state
+# carrega no field 4920; quadros 4945 e 4946 gravados). Janela de velocidade de ~70 s em cada uma (na bisseção era
+# ~20 s). Ordem N S N2 para medir também o ruído entre duas rodadas iguais (N x N2).
+#   N : flush "break" sem SSBO (o padrão), com a correção: 1,911 fields/s na bisseção
+#   S : FLUSHMODE=draw (modo da 58e8b41b), com a correção: 1,582 na bisseção
+#   N2: igual à N (ruído A/A)
+B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_PENDDRAW=1 PS2X_GS_RASTER_COW=0"
+RODADAS="N S N2"
+for t in $RODADAS; do mkdir -p "$DIR/dump-$t"; done
+runone N 100 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
+runone S 100 $B PS2X_GS_RASTER_FLUSHMODE=draw PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"
+runone N2 100 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
 # sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
 {
     echo "== meminfo"; head -20 /proc/meminfo
@@ -94,7 +72,7 @@ runone L 75 $B PS2X_GS_RASTER_TEXSSBO=1 PS2X_GS_RASTER_FLUSHMODE=lazy PS2X_GS_FI
 } > "$DIR/r1-sistema.txt" 2>&1
 # resumo: as linhas-chave de cada rodada num arquivo só
 {
-    for t in R K K3 N S L; do
+    for t in $RODADAS; do
         echo "=================== $t"
         grep -aE "State loaded|time limit|runtime exited|autoteste|gs-raster\] (raster [0-9]|decodificacoes|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gif-prof|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
     done
@@ -105,7 +83,7 @@ for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; do
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
 (cd "$DIR" && tar czf - $(ls -d dump-* 2>/dev/null) 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
-cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/r1-ram-comparacao.txt "$DIR"/r1-sistema.txt "$DIR"/r1-resumo.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
+cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/r1-sistema.txt "$DIR"/r1-resumo.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 rm -rf "$DIR"/ram-* 2>/dev/null # 32 MB cada: só a comparação vai para o ENVIAR
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null
