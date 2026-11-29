@@ -317,8 +317,8 @@
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:41:58.639636590 +0000
-@@ -0,0 +1,1073 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:56:02.227905999 +0000
+@@ -0,0 +1,1102 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -341,7 +341,8 @@
 +    bool rasterClutPending = false;
 +    uint32_t rtFbp = 0u, rtFbw = 0u, rtW = 0u, rtH = 0u, rtZbp = 0u, rtZpsm = 0u;
 +    int rtDirtyX0 = 0, rtDirtyY0 = 0, rtDirtyX1 = -1, rtDirtyY1 = -1;
-+    GLuint rtColor = 0u, rtDepth = 0u, rtZStage = 0u, rtFbo = 0u, rtVao = 0u, rtVbo = 0u;
++    GLuint rtColor = 0u, rtDepth = 0u, rtZStage = 0u, rtFbo = 0u, rtVao = 0u, rtVbo = 0u, rtStage = 0u;
++    size_t rtStageSize = 0u;
 +    std::bitset<kPages> rtPages;
 +    Program rLoadColor, rStoreColor, rLoadZ, rStoreZ, rDecode;
 +    GLuint rDrawProgram = 0u, rZWriteProgram = 0u;
@@ -407,7 +408,7 @@
 +        if (!rasterRequested || rasterReady || rasterFailed)
 +            return rasterReady;
 +        rasterFailed = true;
-+        if (!gl().rasterGraphics || !gl().BindImageTexture)
++        if (!gl().rasterGraphics)
 +        {
 +            std::fprintf(stderr, "[gs-raster] funcoes de GL do pipeline grafico ausentes: raster desligado\n");
 +            return false;
@@ -415,14 +416,13 @@
 +        // Compute: carga/descarga dos alvos e decodificacao de texturas (reaproveitam readPixel/writePixelRaw/CLUT).
 +        const char *loadColor = R"GLSL(
 +layout(local_size_x = 8, local_size_y = 8) in;
-+layout(rgba8, binding = 0) uniform writeonly highp image2D uImg;
++layout(std430, binding = 14) buffer RasterStage { uint stage[]; };
 +uniform uvec4 uArgs; // fbp, fbw, w, h
 +void main()
 +{
 +    uvec2 p = gl_GlobalInvocationID.xy;
 +    if (p.x >= uArgs.z || p.y >= uArgs.w) return;
-+    uint c = readPixel(0u, uArgs.x, uArgs.y, p.x, p.y);
-+    imageStore(uImg, ivec2(p), unpackUnorm4x8(c));
++    stage[p.y * uArgs.z + p.x] = readPixel(0u, uArgs.x, uArgs.y, p.x, p.y);
 +}
 +)GLSL";
 +        const char *storeColor = R"GLSL(
@@ -443,15 +443,14 @@
 +)GLSL";
 +        const char *loadZ = R"GLSL(
 +layout(local_size_x = 8, local_size_y = 8) in;
-+layout(r32ui, binding = 0) uniform writeonly highp uimage2D uImg;
++layout(std430, binding = 14) buffer RasterStage { uint stage[]; };
 +uniform uvec4 uArgs; // zbp, fbw, w, h
 +uniform uvec4 uPsm;  // zpsm
 +void main()
 +{
 +    uvec2 p = gl_GlobalInvocationID.xy;
 +    if (p.x >= uArgs.z || p.y >= uArgs.w) return;
-+    uint z = readPixel(uPsm.x, uArgs.x, uArgs.y, p.x, p.y);
-+    imageStore(uImg, ivec2(p), uvec4(z, 0u, 0u, 0u));
++    stage[p.y * uArgs.z + p.x] = readPixel(uPsm.x, uArgs.x, uArgs.y, p.x, p.y);
 +}
 +)GLSL";
 +        const char *storeZ = R"GLSL(
@@ -471,7 +470,7 @@
 +)GLSL";
 +        const char *decode = R"GLSL(
 +layout(local_size_x = 8, local_size_y = 8) in;
-+layout(rgba8, binding = 0) uniform writeonly highp image2D uImg;
++layout(std430, binding = 14) buffer RasterStage { uint stage[]; };
 +uniform uvec4 uTex;  // tbp, tbw, psm, w | (h << 16)
 +uniform uvec4 uClut; // cpsm, csm, csa, version
 +uniform uvec4 uTexa; // ta0, aem, ta1
@@ -513,7 +512,7 @@
 +    else if (psm == 2u || psm == 10u) texel = rTexa(psm, rgba5551To8888(raw));
 +    else if (psm == 0x32u || psm == 0x3Au) texel = rTexa(2u, rgba5551To8888(raw));
 +    else texel = raw;
-+    imageStore(uImg, ivec2(p), unpackUnorm4x8(texel));
++    stage[p.y * w + p.x] = texel;
 +}
 +)GLSL";
 +        bool okAll = true;
@@ -780,6 +779,33 @@
 +            gl().BindBufferBase(kShaderStorageBuffer, 11u, hiresBuffer);
 +    }
 +
++    // R2: o Mali nao preenchia texturas por imageStore a partir de compute (alvo e texturas saiam pretos no aparelho);
++    // o compute escreve num buffer (binding 14) e a textura e preenchida por glTexSubImage2D a partir dele (PBO).
++    void rasterStageReserve(size_t bytes)
++    {
++        if (!rtStage)
++            gl().GenBuffers(1, &rtStage);
++        if (bytes > rtStageSize)
++        {
++            rtStageSize = std::max(bytes, rtStageSize * 2u);
++            gl().BindBuffer(kShaderStorageBuffer, rtStage);
++            gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(rtStageSize), nullptr, kDynamicDraw);
++        }
++        gl().BindBufferBase(kShaderStorageBuffer, 14u, rtStage);
++    }
++
++    void rasterStageToTexture(GLuint tex, uint32_t w, uint32_t h, bool integer)
++    {
++        gl().MemBarrier(kAllBarriers);
++        gl().BindBuffer(kPixelUnpackBuffer, rtStage);
++        gl().BindTexture(kTexture2D, tex);
++        gl().TexSubImage2D(kTexture2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), integer ? kRedInteger : kRgba,
++                           integer ? kUnsignedInt : kUnsignedByte, nullptr);
++        gl().BindBuffer(kPixelUnpackBuffer, 0u);
++        gl().BindTexture(kTexture2D, 0u);
++        gl().MemBarrier(kAllBarriers);
++    }
++
 +    void dispatch2(uint32_t w, uint32_t h)
 +    {
 +        rasterBindBuffers();
@@ -943,17 +969,19 @@
 +        rasterMarkTargetPages(pc, rtW, rtH, rtPages);
 +        // carga da cor
 +        gl().MemBarrier(kAllBarriers);
++        rasterStageReserve(static_cast<size_t>(rtW) * rtH * 4u);
 +        gl().UseProgram(rLoadColor.id);
-+        gl().BindImageTexture(0, rtColor, 0, 0, 0, kWriteOnly, kRgba8);
 +        gl().Uniform4ui(rLoadColor.loc[0], rtFbp << 5u, rtFbw, rtW, rtH);
 +        dispatch2(rtW, rtH);
++        rasterStageToTexture(rtColor, rtW, rtH, false);
 +        if (rtHasDepth)
 +        {
++            rasterStageReserve(static_cast<size_t>(rtW) * rtH * 4u);
 +            gl().UseProgram(rLoadZ.id);
-+            gl().BindImageTexture(0, rtZStage, 0, 0, 0, kWriteOnly, kR32UI);
 +            gl().Uniform4ui(rLoadZ.loc[0], rtZbp << 5u, rtFbw, rtW, rtH);
 +            gl().Uniform4ui(rLoadZ.loc[1], 0x30u | rtZpsm, 0u, 0u, 0u);
 +            dispatch2(rtW, rtH);
++            rasterStageToTexture(rtZStage, rtW, rtH, true);
 +            gl().MemBarrier(kAllBarriers);
 +            // Z para a textura de profundidade: triangulo de tela cheia escrevendo gl_FragDepth
 +            gl().BindFramebuffer(kFramebuffer, rtFbo);
@@ -1056,12 +1084,13 @@
 +            e.h = h;
 +        }
 +        gl().MemBarrier(kAllBarriers);
++        rasterStageReserve(static_cast<size_t>(w) * h * 4u);
 +        gl().UseProgram(rDecode.id);
-+        gl().BindImageTexture(0, e.tex, 0, 0, 0, kWriteOnly, kRgba8);
 +        gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, w | (h << 16));
 +        gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
 +        gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
 +        dispatch2(w, h);
++        rasterStageToTexture(e.tex, w, h, false);
 +        gl().MemBarrier(kAllBarriers);
 +        e.genSum = gen;
 +        e.clutTag = clutTag;

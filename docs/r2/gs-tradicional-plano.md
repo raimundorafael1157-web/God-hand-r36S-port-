@@ -195,3 +195,21 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   - R normal;
   - Z: sem teste de profundidade, para diagnóstico;
   - T: só primitivas sem textura, para diagnóstico.
+
+## Segundo teste no R36H (build 3d52490b, 29/11/2026)
+- **R (raster):** 1,354 field/s, 739 ms por field. Imagem errada: cena preta, field 4945 com 98,31% dos pixels
+  diferentes.
+- **Z (raster sem teste de profundidade):** imagem igual à do R, com exatamente os mesmos números. **A profundidade não
+  é a causa.**
+- **T (raster só para primitivas sem textura):** o raster desenhou só 56 primitivas e o compute desenhou o resto.
+  **Mesmo assim a cena sai preta.**
+  - O problema está na troca entre a VRAM e as texturas da GPU, não no desenho.
+- **Hipótese:** no Mali, preencher textura por `imageStore` a partir de compute shader não funciona. Isso afeta tanto o
+  alvo carregado quanto as texturas decodificadas, que saem pretas. Qualquer desenho do raster por cima da cena
+  (limpeza, efeito de tela cheia) grava preto na VRAM.
+  - No PC (llvmpipe) funciona: a ida e volta é exata.
+- **Mudança:** o compute escreve num buffer (SSBO, binding 14) e a textura é preenchida por `glTexSubImage2D` a partir
+  dele (`GL_PIXEL_UNPACK_BUFFER`). Nenhum `imageStore` sobrou no raster. No PC, a ida e volta continua exata e a imagem
+  igual.
+- **Próximo teste (build d84d9034):** R e T com `PS2X_GS_RASTER_SELFTEST=1`, ida e volta da VRAM nas 3 primeiras
+  cargas. O log diz se a carga funciona no Mali.

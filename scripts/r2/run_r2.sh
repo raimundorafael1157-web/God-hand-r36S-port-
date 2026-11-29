@@ -45,23 +45,21 @@ runone() { # tag segundos extras...
     [ -n "$GPID" ] && sh "$DIR/monitor_r1.sh" "$GPID" "$DIR/r1-$TAG-monitor.txt" &
     wait $WRAP
     note "   saiu: $(tail -1 "$DIR/r1-$TAG.log" | cut -c1-120)"
-    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|vu1-native\] .*troca|so a conta|gs-raster|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
+    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|vu1-native\] .*troca|so a conta|gs-raster\\] (autoteste|raster |GS trad)|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# ~5 min, só luta. R2: GS tradicional (raster) com a profundidade corrigida, mais dois diagnósticos:
-# (1) R: raster normal (120 s), cópia do field 4945 (deve sair igual à referência);
-# (2) Z: raster sem teste de profundidade (60 s), só diagnóstico;
-# (3) T: raster só para primitivas sem textura (60 s), só diagnóstico.
-mkdir -p "$DIR/dump-R" "$DIR/dump-Z" "$DIR/dump-T"
-runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
-runone Z 60 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOZTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-Z"
-runone T 60 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOTEX=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-T"
+# ~5 min, só luta. R2: GS tradicional com o carregamento por PBO (sem imageStore), mais um diagnóstico:
+# (1) R: raster normal (120 s), autoteste de ida e volta da VRAM nas 3 primeiras cargas, cópia do field 4945;
+# (2) T: raster só para primitivas sem textura (90 s), mesmo autoteste.
+mkdir -p "$DIR/dump-R" "$DIR/dump-T"
+runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
+runone T 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOTEX=1 PS2X_GS_RASTER_SELFTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-T"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
-(cd "$DIR" && tar czf - dump-R dump-Z dump-T 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
+(cd "$DIR" && tar czf - dump-R dump-T 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
 cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null
