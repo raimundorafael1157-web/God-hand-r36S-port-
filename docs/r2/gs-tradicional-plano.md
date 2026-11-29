@@ -173,3 +173,25 @@ backend recebe o fluxo GIF cru, sem passar pela montagem de primitivas do fronte
   Causa ainda não achada.
 - **Pacote para o R36H:** `GodHand-R2-raster.zip`, build `85f280a0`. Roteiro em `scripts/r2/run_r2.sh`: C = compute,
   R = raster, os dois com o VU1 nativo.
+
+## Primeiro teste no R36H (build 85f280a0, 29/11/2026)
+- **Velocidade (medida no `present.csv`, depois do field 4945; os dois com o VU1 nativo):**
+  - **C (compute): 0,51 field/s, ~1.965 ms por field**;
+  - **R (raster): 1,37 field/s, ~730 ms por field (~2,7×)**.
+- **Imagem do R no Mali: errada.**
+  - A cena 3D sai preta e só o HUD aparece (field 4945: 98% dos pixels diferentes).
+  - O C saiu idêntico ao do PC (0,00%).
+  - **O ganho não vale enquanto a imagem estiver errada.**
+- **Sem erros de GL** e com o framebuffer completo. Custos no R, de todo o teste:
+  - decodificação de texturas: 25,2 s para 22.477 texturas;
+  - conversão: 24,2 s;
+  - desenho: 22,1 s;
+  - flush do compute ao entrar no raster: 28,1 s.
+- **Hipótese:** a limpeza de tela grava Z = 0, que caía exatamente no plano próximo (z_ndc = −1). O Mali descarta essa
+  primitiva; o llvmpipe não. Sem a limpeza, os triângulos (GEQUAL) falham contra o Z velho.
+  - **Correção:** profundidade = (Z + 1) / (2²⁴ + 2), sempre dentro de (0, 1), aplicada na carga, no desenho e na
+    descarga. No PC, a ida e volta continua exata e a imagem igual (0,10% acima de 16).
+- **Próximo teste no aparelho (build 3d52490b):**
+  - R normal;
+  - Z: sem teste de profundidade, para diagnóstico;
+  - T: só primitivas sem textura, para diagnóstico.

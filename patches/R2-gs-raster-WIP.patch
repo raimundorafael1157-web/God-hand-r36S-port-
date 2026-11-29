@@ -317,8 +317,8 @@
                          const ReadbackKey key = job.first;
                          if (gpu->BeginDownloadAsync(job.second, [key](std::vector<uint8_t> &&bytes)
 --- r0tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	1970-01-01 00:00:00.000000000 +0000
-+++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:28:35.022803850 +0000
-@@ -0,0 +1,1071 @@
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 01:41:58.639636590 +0000
+@@ -0,0 +1,1073 @@
 +    // ===============================================================================================================
 +    // R2: GS tradicional (PS2X_GS_RENDERER=raster). Desenha pelo rasterizador de hardware do GLES 3.2 (vertex +
 +    // fragment shader, blending e teste de profundidade fixos da GPU) as primitivas cujo estado ele cobre; o resto
@@ -465,7 +465,7 @@
 +    if (p.x >= uSize.x || p.y >= uSize.y) return;
 +    uvec2 q = p + uArgs.zw;
 +    float d = texelFetch(uSrc, ivec2(q), 0).r;
-+    uint z = uint(min(floor(d * 16777216.0 + 0.5), float(uSize.w)));
++    uint z = uint(clamp(floor(d * 16777218.0 + 0.5) - 1.0, 0.0, float(uSize.w)));
 +    writePixelRaw(uSize.z, uArgs.x, uArgs.y, q.x, q.y, z);
 +}
 +)GLSL";
@@ -625,7 +625,7 @@
 +void main()
 +{
 +    uint z = texelFetch(uZ, ivec2(gl_FragCoord.xy), 0).r;
-+    gl_FragDepth = float(z) * uScale;
++    gl_FragDepth = (float(z) + 1.0) * uScale;
 +    oColor = vec4(0.0);
 +}
 +)GLSL";
@@ -969,7 +969,7 @@
 +            gl().ActiveTexture(kTexture0);
 +            gl().BindTexture(kTexture2D, rtZStage);
 +            gl().Uniform1i(rZWriteLoc[0], 0);
-+            gl().Uniform1f(rZWriteLoc[1], 1.0f / 16777216.0f);
++            gl().Uniform1f(rZWriteLoc[1], 1.0f / 16777218.0f);
 +            gl().BindVertexArray(rtVao);
 +            gl().DrawArrays(kTriangles, 0, 3);
 +            gl().BindVertexArray(0);
@@ -1151,9 +1151,10 @@
 +        run.sx0 = c.scissor.x0; run.sy0 = c.scissor.y0; run.sx1 = c.scissor.x1; run.sy1 = c.scissor.y1;
 +
 +        const float ofx = static_cast<float>(c.xyoffset.ofx) / 16.0f, ofy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
-+        const float zscale = 1.0f / 16777216.0f;
++        // Z -> profundidade (z + 1) / (2^24 + 2): sempre dentro de (0, 1), longe dos planos de recorte (o Mali descartava
++        // as primitivas com Z = 0, exatamente no plano proximo). A carga e a descarga usam a mesma escala.
 +        const double zmax = (c.zbuf.psm & 0xFu) == 1u ? 16777215.0 : 65535.0;
-+        const auto zf = [&](double z) { return static_cast<float>(std::min(std::max(z, 0.0), zmax)) * zscale; };
++        const auto zf = [&](double z) { return static_cast<float>((std::floor(std::min(std::max(z, 0.0), zmax)) + 1.0) / 16777218.0); };
 +        const float tw = static_cast<float>(run.texW), th = static_cast<float>(run.texH);
 +        const size_t before = rasterVerts.size() / 11u;
 +        int bx0, by0, bx1, by1;
@@ -1297,7 +1298,8 @@
 +        else
 +            gl().Disable(kBlend);
 +        gl().ColorMask((r.colorMask & 1u) ? 1 : 0, (r.colorMask & 2u) ? 1 : 0, (r.colorMask & 4u) ? 1 : 0, (r.colorMask & 8u) ? 1 : 0);
-+        if (r.zfunc)
++        static const bool noZTest = [] { const char *v = std::getenv("PS2X_GS_RASTER_NOZTEST"); return v && *v == '1'; }();
++        if (r.zfunc && !noZTest)
 +        {
 +            gl().Enable(kDepthTest);
 +            gl().DepthFunc(r.zfunc);

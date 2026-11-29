@@ -49,17 +49,19 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# ~5 min, só luta. R2: GS tradicional (raster) contra o GS de compute, ambos com o VU1 nativo:
-# (1) C: GS de compute (referência), cópia da VRAM e do field 4945;
-# (2) R: GS tradicional (PS2X_GS_RENDERER=raster), mesma cena; deve sair visualmente igual e mais rápido.
-mkdir -p "$DIR/dump-C" "$DIR/dump-R"
-runone C 90 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-C" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-C"
-runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_VRAM_DUMP=4945,"$DIR/dump-R" PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
+# ~5 min, só luta. R2: GS tradicional (raster) com a profundidade corrigida, mais dois diagnósticos:
+# (1) R: raster normal (120 s), cópia do field 4945 (deve sair igual à referência);
+# (2) Z: raster sem teste de profundidade (60 s), só diagnóstico;
+# (3) T: raster só para primitivas sem textura (60 s), só diagnóstico.
+mkdir -p "$DIR/dump-R" "$DIR/dump-Z" "$DIR/dump-T"
+runone R 120 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-R"
+runone Z 60 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOZTEST=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-Z"
+runone T 60 PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_NOTEX=1 PS2X_GS_FIELD_DUMP=4945,4945,"$DIR/dump-T"
 note "== fim, temperatura $(hottest) C"
 for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; done
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
-(cd "$DIR" && tar czf - dump-C dump-R 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
+(cd "$DIR" && tar czf - dump-R dump-Z dump-T 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
 cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null
