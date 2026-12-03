@@ -53,3 +53,36 @@ Rótulos: **medido**, **código**, **terceiros** (fonte externa), **hipótese**.
 - **Cuidado para as próximas:** o teste roda a nativa e depois a recompilada. Uma nativa que chama outras funções do
   jogo com efeito fora da RAM (DMA, GS, IOP, temporizadores) faria esse efeito duas vezes. Começar pelas funções que
   não chamam outras (folhas) e, nas outras, só quando as chamadas forem a funções sem esse efeito.
+
+## Perfil no PC sem gráfico (03/12, medido no PC; não é o R36S)
+- **Rodada:** árvore de 30/11 (`R2-arvore-completa.patch`), 150 s de luta (state antigo, field 4931).
+  - Variáveis: `PS2X_GS_NULL=1 PS2X_VU1_NATIVE=replace PS2X_PROF=2 PS2X_GUEST_PROFILE=... PS2X_GUEST_PROFILE_START=25`.
+  - 86.883 amostras; o EE rodou em 54,8% delas.
+  - Por seção: ee 63,0%, vu1 28,9%, gif 4,6%, vif 2,6%, iop 0,9%.
+- **As 2 primeiras (63,5% do tempo próprio) são espera, não trabalho (código).**
+  - `func_0030AC40` (laço principal) gira em 0x30add8–0x30adec chamando `func_002B4BC0`, até o contador em
+    `0x753D80` alcançar o alvo em `s0+0x569`: é o limitador de quadros (espera de vblank).
+  - No PC, sem gráfico, o jogo vai mais rápido que o tempo real e fica girando ali. Reescrever não ganha nada.
+  - **Hipótese:** no aparelho, que é lento, esse laço quase não gira.
+- **Trabalho de verdade (sem as 2 de espera): 10.958 amostras próprias**, contra 13.755 no VU1 nativo, que é maior que
+  qualquer função do jogo.
+  - A cauda é longa: 10 funções cobrem 26,1%, 50 cobrem 50,2%, 100 cobrem 65,2% e 200 cobrem 80,1%.
+
+| # | função | % do trabalho próprio | instruções | chama outras? |
+|---|---|---|---|---|
+| 1 | `func_0031A538` (dispara o VU1: 13.755 amostras de vu1) | 9,52 | 50 | sim (3) |
+| 2 | `func_00332398` | 3,84 | 104 | sim, incluindo indiretas (`jalr`) |
+| 3 | `func_0012F750` | 2,11 | 307 | sim (5) |
+| 4 | `sceVu0MulMatrix` (já reescrita) | 1,99 | — | — |
+| 5 | `_send_to_iop` | 1,93 | — | — |
+| 6 | `cIDBase_calcEntries` | 1,55 | 215 | sim (3) |
+| 7 | `func_001F8AD8` | 1,41 | 200 | sim (5) |
+| 8 | `cWorldLight_Move` | 1,29 | 570 | sim (14) |
+| 9 | `sceVu0ApplyMatrix` | 1,26 | — | — |
+| 10 | `ObjTrans` | 1,25 | — | — |
+| 11 | `func_002A3930` | 1,17 | 29 | **não (folha)** |
+| 12 | `cModel_Trans` | 1,08 | — | — |
+
+- **Leitura (hipótese):** cada função vale ~1–4% do trabalho do jogo. Ganho grande exige dezenas ou centenas de
+  funções, como no Celosia. O VU1 pesa mais que tudo isso junto: 13.755 amostras contra 10.958.
+- A lista certa continua sendo a do aparelho (a rodada G do pacote 68896935 mede isso no R36S).
