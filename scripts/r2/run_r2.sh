@@ -45,24 +45,31 @@ runone() { # tag segundos extras...
     [ -n "$GPID" ] && sh "$DIR/monitor_r1.sh" "$GPID" "$DIR/r1-$TAG-monitor.txt" &
     wait $WRAP
     note "   saiu: $(tail -1 "$DIR/r1-$TAG.log" | cut -c1-120)"
-    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|espera-ociosa\] ligada|vu1-native\] .*troca|so a conta|gs-raster\\] (autoteste|raster |GS trad)|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
+    grep -aE "gs-gles|gs-gpu\] (Mali|llvm|shaders|ring)|gs-glcheck|espera-ociosa\] ligada|gs-malha\] shader|vu1-native\] .*troca|so a conta|gs-raster\\] (autoteste|raster |GS trad)|\[gs\] GPU|compile failed|link failed|rash|Fatal|egmentation" "$DIR/r1-$TAG.log" | head -12 | while read -r l; do note "   $l"; done
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# DURACAO: ~6,5 min no total (5 rodadas de 60 s + 1 de 90 s)
-# Receita do SotC (docs/receita-sotc.md), fase 1 do plano do Celosia: a main nao gira no laco de espera do vblank.
-#   N, E, EC, N2, E2 : padrao (N), espera ociosa (E: PS2X_ESPERA_OCIOSA=1), espera + cache de texturas por conteudo
-#       (EC), e a repeticao de N e E (ruido A/A); quadro 4945 em todas.
-#   G : perfil das funcoes do jogo com a espera ociosa ligada: o trabalho de verdade da thread do jogo, sem o laco.
+# DURACAO: ~8 min no total (8 rodadas de 55 s)
+# Receita do SotC (docs/receita-sotc.md). Cada mudanca atras da propria variavel, desligada por padrao:
+#   N  : padrao (controle)
+#   E  : espera ociosa (PS2X_ESPERA_OCIOSA=1, fase 1)
+#   C  : lote do cd8f (cenario) como malha na GPU, malha guardada uma vez (PS2X_NATIVO_CD8F=1, passos 3a/3b)
+#   CJ : C + lotes de malha juntos no mesmo desenho (PS2X_NATIVO_JUNTA=1, passo 3c)
+#   CS : C + VU1 sem a conta do lote (PS2X_NATIVO_SEMVU=1, passo 3d)
+#   T  : tudo junto (E + C + J + S)
+#   N2, T2 : repeticao do controle e de tudo junto (ruido A/A); quadro 4945 em todas
 B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
-RODADAS="N E EC N2 E2 G"
+TUDO="PS2X_ESPERA_OCIOSA=1 PS2X_NATIVO_CD8F=1 PS2X_NATIVO_JUNTA=1 PS2X_NATIVO_SEMVU=1"
+RODADAS="N E C CJ CS T N2 T2"
 for t in $RODADAS; do mkdir -p "$DIR/dump-$t"; done
-runone N 60 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
-runone E 60 $B PS2X_ESPERA_OCIOSA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-E"
-runone EC 60 $B PS2X_ESPERA_OCIOSA=1 PS2X_GS_RASTER_CONTENTGEN=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-EC"
-runone N2 60 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
-runone E2 60 $B PS2X_ESPERA_OCIOSA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-E2"
-runone G 90 $B PS2X_ESPERA_OCIOSA=1 PS2X_PROF=2 PS2X_GUEST_PROFILE="$DIR/r1-G-guestprof.log" PS2X_GUEST_PROFILE_START=30 PS2X_IOP_THREAD_STATS=1
+runone N 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
+runone E 55 $B PS2X_ESPERA_OCIOSA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-E"
+runone C 55 $B PS2X_NATIVO_CD8F=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-C"
+runone CJ 55 $B PS2X_NATIVO_CD8F=1 PS2X_NATIVO_JUNTA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-CJ"
+runone CS 55 $B PS2X_NATIVO_CD8F=1 PS2X_NATIVO_SEMVU=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-CS"
+runone T 55 $B $TUDO PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-T"
+runone N2 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
+runone T2 55 $B $TUDO PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-T2"
 # sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
 {
     echo "== meminfo"; head -20 /proc/meminfo
@@ -76,7 +83,7 @@ runone G 90 $B PS2X_ESPERA_OCIOSA=1 PS2X_PROF=2 PS2X_GUEST_PROFILE="$DIR/r1-G-gu
 {
     for t in $RODADAS; do
         echo "=================== $t"
-        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
+        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gs-malha|nativo-|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
     done
     echo "=================== extensoes GL"; grep -a -m1 "extensoes" "$DIR/r1-R.log" 2>/dev/null
 } > "$DIR/r1-resumo.txt" 2>&1
