@@ -534,3 +534,32 @@ Mesma luta, dumps em +40, +47, +80 e +160 fields (hash BLAKE2 dos bytes de cada 
   Um cache por conteúdo decodificaria cada textura uma vez e reaproveitaria nos quadros seguintes.
 - **Hipótese a medir no aparelho:** quanto dos ~213 ms/field da thread do GS é decodificação/CLUT/transferência
   desses uploads repetidos (a rodada D do pacote 68896935 tem `[gs-ops]` por comando).
+
+## F2, passo 1 — cache de texturas por conteúdo (`PS2X_GS_RASTER_CONTENTGEN=1`; `patches/R2-texcache-conteudo.patch`; 03/12)
+Aplicar por cima do cumulativo: `R2_EXTRA="R2-reescrita-lote1.patch R2-texcache-conteudo.patch" scripts/r2/r2.sh montar`.
+Desligado por padrão.
+
+**O que muda (código, `gs_gpu_raster.inc`):**
+- A geração de cada bloco de 256 bytes escrito **por inteiro** numa transferência vira um hash do conteúdo
+  (bytes + geometria + bloco), não um contador. Quando a mesma textura volta ao mesmo lugar, a geração volta ao valor
+  de antes.
+- Blocos escritos em parte (as paletas de 16 cores CT32 8x2, 4 por bloco): a identidade é a base + a lista dos
+  pedaços escritos (retângulo + hash). Sobreposição parcial ou outro formato: base nova e única.
+- A textura confere só os blocos que lê (e a escrita "grossa" das páginas: desenho, store), não a página inteira.
+
+**Resultado no PC (medido, luta, 100 s, llvmpipe; `PS2X_GS_GLCHECK=1` sem problemas):**
+
+| rodada | decodificações | por desenho | ms de decodificação por desenho | motivo "nova" | quadros 4945/4946 |
+|---|---|---|---|---|---|
+| controle A (cg0) | 33.030 | 0,177 | 0,083 | 30.208 | referência |
+| controle A/A (a0) | 32.591 | 0,177 | 0,085 | 29.820 | diferença máx. 1 (ruído) |
+| **contentgen (c8)** | 30.095 | **0,157 (−11%)** | **0,074 (−13%)** | **266** | **idênticos ao controle** |
+
+- **Leitura (medido):** o motivo "textura nova por paleta diferente" sumiu (~30 mil → 266), mas quase tudo virou
+  "páginas mudaram": o que ainda invalida as texturas são as marcações de página inteira do **store do alvo** e dos
+  **desenhos que vão para o compute** (`rasterTouchDraw` marca o quadro inteiro). Parte disso é legítima (o jogo lê
+  como textura o que acabou de desenhar).
+- **Tentativa descartada:** marcar só o retângulo/os blocos gravados pelo store mudou a imagem (0,01% dos pixels,
+  até 8 níveis): textura velha em uso. Desfeita.
+- **Próximo:** medir no aparelho (thread do GS e ms/field) antes de investir mais; investigar quais texturas leem o
+  alvo (efeitos) e se a marcação do `rasterTouchDraw` pode usar a caixa da primitiva sem perder exatidão.

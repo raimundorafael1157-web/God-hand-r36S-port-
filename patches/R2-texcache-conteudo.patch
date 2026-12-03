@@ -1,0 +1,370 @@
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -71,6 +71,151 @@
+     }
+     std::bitset<kBlocks> xferBlocks;
+     bool xferBlocksValid = false;
++    // F2 (03/12): PS2X_GS_RASTER_CONTENTGEN=1: a geracao de cada bloco de 256 bytes escrito por inteiro numa
++    // transferencia passa a ser um hash do conteudo (bytes + geometria da transferencia + bloco), nao um contador.
++    // Quando o jogo reenvia a mesma textura para o mesmo lugar depois de outra ter passado por ali (texturas em
++    // fluxo pela VRAM, ~1,9 MB por quadro, 90-100% iguais entre quadros), as geracoes voltam aos valores de antes e
++    // a textura ja decodificada (e a identidade da CLUT) e reaproveitada. Blocos escritos em parte (bordas, formatos
++    // que so trocam alguns bits: CT24, Z24, T8H, T4HL, T4HH) recebem um valor novo e unico, como antes.
++    uint32_t xferPsm = 0u, xferBase = 0u, xferBw = 1u;
++    int xferX0 = 0, xferY0 = 0, xferX1 = -1, xferY1 = -1;
++    uint64_t genUnique = 0u, contentRestores = 0u, contentBlocks = 0u, partialBlocks = 0u, clutExact = 0u, clutCoarse = 0u;
++    std::unordered_map<uint64_t, uint64_t> partialGeom;
++    // blocos escritos em parte (ex.: paletas de 16 cores CT32 8x2, 4 por bloco): a identidade do bloco e a do conteudo
++    // de fora (base) mais a lista dos pedacos escritos (retangulo + hash), na ordem do retangulo. Pedaco que cobre
++    // outro por inteiro o substitui; sobreposicao parcial ou outro formato/base/largura: base nova e unica.
++    struct SubWrite { uint64_t geom = 0u, content = 0u; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
++    struct BlockSubs { uint64_t base = 0u; std::vector<SubWrite> parts; };
++    std::unordered_map<uint32_t, BlockSubs> blockSubs;
++    std::array<uint8_t, kPages> coarseWhy{};
++    uint8_t coarseWhyNow = 2u;
++    uint64_t cgCoarseWhy[8]{}, storeBlockPages = 0u;
++    uint64_t subRestores = 0u, subCollapses = 0u, cgWhyCoarse = 0u, cgWhyBlocks = 0u, cgBumpFallback = 0u, cgNoBlocks = 0u;
++    uint64_t partialBlockGen(uint32_t b, const SubWrite &w)
++    {
++        auto found = blockSubs.find(b);
++        if (found == blockSubs.end())
++        {
++            found = blockSubs.emplace(b, BlockSubs{}).first;
++            found->second.base = blockGen[b];
++        }
++        BlockSubs &bs = found->second;
++        bool collapse = false;
++        for (auto it = bs.parts.begin(); it != bs.parts.end();)
++        {
++            const bool overlap = !(it->x1 < w.x0 || w.x1 < it->x0 || it->y1 < w.y0 || w.y1 < it->y0);
++            if (it->geom != w.geom)
++            {   // coordenadas de outro formato/base/largura: nao da para saber se sobrepoe
++                collapse = true;
++                break;
++            }
++            if (!overlap) { ++it; continue; }
++            if (it->x0 >= w.x0 && it->x1 <= w.x1 && it->y0 >= w.y0 && it->y1 <= w.y1)
++                it = bs.parts.erase(it);
++            else { collapse = true; break; }
++        }
++        if (collapse || bs.parts.size() >= 16u)
++        {
++            ++subCollapses;
++            bs.base = nextUniqueGen();
++            bs.parts.clear();
++        }
++        bs.parts.push_back(w);
++        std::sort(bs.parts.begin(), bs.parts.end(), [](const SubWrite &a, const SubWrite &c) { return a.y0 != c.y0 ? a.y0 < c.y0 : a.x0 < c.x0; });
++        uint64_t h = mix64(0x5Bu, bs.base);
++        for (const SubWrite &part : bs.parts)
++            h = mix64(mix64(h, part.content), (static_cast<uint64_t>(part.x0) << 48) | (static_cast<uint64_t>(part.y0) << 32) |
++                                                  (static_cast<uint64_t>(part.x1) << 16) | static_cast<uint64_t>(part.y1));
++        if (blockGen[b] == h)
++            ++subRestores;
++        return h;
++    }
++    static bool contentGenOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_CONTENTGEN"); return e && *e == '1'; }();
++        return v;
++    }
++    uint64_t nextUniqueGen() { return mix64(0xD1B54A32D192ED03ull, ++genUnique); }
++    static bool blockCell(uint32_t psm, int &cw, int &ch)
++    {
++        switch (psm)
++        {
++        case 0x00u: case 0x30u: cw = 8; ch = 8; return true;                         // CT32, Z32
++        case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: cw = 16; ch = 8; return true; // CT16, CT16S, Z16, Z16S
++        case 0x13u: cw = 16; ch = 16; return true;                                    // T8
++        case 0x14u: cw = 32; ch = 16; return true;                                    // T4
++        default: return false;                                                        // escrita parcial dos bytes do bloco
++        }
++    }
++    void derivePageGen(uint32_t page)
++    {
++        uint64_t h = mix64(0x7Au, pageGenCoarse[page]);
++        for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
++            h = mix64(h, blockGen[b]);
++        pageGen[page] = h;
++    }
++    // chamada no lugar de bumpPages(xferPages) quando a transferencia nao foi pulada
++    void contentBumpTransfer(uint64_t contentHash)
++    {
++        int cw = 0, ch = 0;
++        const bool fullFormat = blockCell(xferPsm, cw, ch);
++        if (!xferBlocksValid || !fullFormat || xferX1 < xferX0 || xferY1 < xferY0)
++        {
++            ++cgBumpFallback;
++            bumpPages(xferPages);
++            return;
++        }
++        const GSSwizzle::Format &format = GSSwizzle::GetFormat(xferPsm);
++        const bool inRange = xferX1 < 2048 && xferY1 < 2048;
++        std::bitset<kPages> touched;
++        for (int cy = (xferY0 / ch) * ch; cy <= xferY1; cy += ch)
++            for (int cx = (xferX0 / cw) * cw; cx <= xferX1; cx += cw)
++            {
++                const GSSwizzle::Location loc = GSSwizzle::Locate(format, xferBase, xferBw, static_cast<uint32_t>(cx) & 2047u,
++                                                                  static_cast<uint32_t>(cy) & 2047u);
++                const uint32_t b = (loc.byte >> 8u) % kBlocks;
++                const bool cover = inRange && cx >= xferX0 && cy >= xferY0 && cx + cw - 1 <= xferX1 && cy + ch - 1 <= xferY1;
++                uint64_t g;
++                if (cover)
++                {
++                    g = mix64(mix64(contentHash, xferKey), b);
++                    blockSubs.erase(b);
++                }
++                else if (inRange)
++                {
++                    SubWrite w;
++                    w.geom = (static_cast<uint64_t>(xferPsm) << 48) | (static_cast<uint64_t>(xferBw) << 32) | xferBase;
++                    w.content = mix64(contentHash, xferKey);
++                    w.x0 = std::max(cx, xferX0);
++                    w.y0 = std::max(cy, xferY0);
++                    w.x1 = std::min(cx + cw - 1, xferX1);
++                    w.y1 = std::min(cy + ch - 1, xferY1);
++                    g = partialBlockGen(b, w);
++                }
++                else
++                {
++                    g = nextUniqueGen();
++                    blockSubs.erase(b);
++                }
++                if (cover)
++                {
++                    ++contentBlocks;
++                    if (blockGen[b] == g)
++                        ++contentRestores; // ja tinha esse conteudo (o atalho xferLast nao viu)
++                }
++                else
++                {
++                    ++partialBlocks;
++                    ++partialGeom[(static_cast<uint64_t>(xferPsm) << 32) | (static_cast<uint64_t>(xferX1 - xferX0 + 1) << 16) | static_cast<uint64_t>(xferY1 - xferY0 + 1)];
++                }
++                blockGen[b] = g;
++                touched.set(b / 32u);
++            }
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (touched.test(page))
++                derivePageGen(page);
++        ++pageGenAll;
++    }
+     void bumpPages(const std::bitset<kPages> &pages)
+     {
+         for (uint32_t page = 0; page < kPages; ++page)
+@@ -81,10 +226,19 @@
+                 {
+                     for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
+                         if (xferBlocks.test(b))
+-                            ++blockGen[b];
++                        {
++                            blockGen[b] = contentGenOn() ? nextUniqueGen() : blockGen[b] + 1u;
++                            if (contentGenOn())
++                                blockSubs.erase(b);
++                        }
+                 }
+                 else
+-                    ++pageGenCoarse[page];
++                {
++                    pageGenCoarse[page] = contentGenOn() ? nextUniqueGen() : pageGenCoarse[page] + 1u;
++                    coarseWhy[page] = 5u;
++                }
++                if (contentGenOn())
++                    derivePageGen(page);
+             }
+         ++pageGenAll;
+     }
+@@ -98,6 +252,8 @@
+         auto it = xferLast.find(xferKey);
+         if (it != xferLast.end() && it->second.hash == h && it->second.genSig == pagesGenSig(xferPages))
+             ++xferSkipped;
++        else if (contentGenOn())
++            contentBumpTransfer(h);
+         else
+             bumpPages(xferPages);
+         if (xferLast.size() > 4096u)
+@@ -126,6 +282,13 @@
+             const int x0 = static_cast<int>(command.trxpos.dsax), y0 = static_cast<int>(command.trxpos.dsay);
+             xferBlocksValid = markBlocks(xferBlocks, b.dpsm, b.dbp, std::max<uint32_t>(b.dbw, 1u), x0, y0,
+                                          x0 + std::max<int>(command.trxreg.rrw, 1) - 1, y0 + std::max<int>(command.trxreg.rrh, 1) - 1);
++            xferPsm = b.dpsm;
++            xferBase = b.dbp;
++            xferBw = std::max<uint32_t>(b.dbw, 1u);
++            xferX0 = x0;
++            xferY0 = y0;
++            xferX1 = x0 + static_cast<int>(command.trxreg.rrw) - 1;
++            xferY1 = y0 + static_cast<int>(command.trxreg.rrh) - 1;
+         }
+         xferTrack = true;
+         xferDecided = false;
+@@ -214,6 +377,7 @@
+                     if (blocks.test(b))
+                         id = mix64(id, (static_cast<uint64_t>(b) << 32) | blockGen[b]);
+             }
++        ++(exact ? clutExact : clutCoarse);
+         const uint32_t mask = clutBlockMask(psm, cpsm, csm, csa);
+         for (uint32_t b = 0; b < 32u; ++b)
+             if (mask & (1u << b))
+@@ -225,9 +389,9 @@
+         for (auto &b : clutBlockId)
+             b = mix64(0xC1u, ++clutUnique);
+     }
+-    std::array<uint32_t, kPages> pageGen{};
+-    std::array<uint32_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
+-    std::vector<uint32_t> blockGen = std::vector<uint32_t>(kBlocks, 0u); // escritas de transferencia, por bloco de 256 bytes
++    std::array<uint64_t, kPages> pageGen{};
++    std::array<uint64_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
++    std::vector<uint64_t> blockGen = std::vector<uint64_t>(kBlocks, 0u); // escritas de transferencia, por bloco de 256 bytes
+     uint64_t pageGenAll = 0u; // sobe a cada mudanca em pageGen (atalho do cache de texturas)
+     uint64_t lastTexKey = ~0ull, lastTexGenAll = ~0ull;
+     GLuint lastTex = 0u;
+@@ -241,6 +405,9 @@
+         uint64_t lastUse = 0u;
+         std::bitset<kPages> pages;
+         std::vector<uint16_t> pageList; // paginas lidas (dependem so da chave): calculadas uma vez
++        std::vector<uint32_t> blockList; // contentgen: blocos lidos (vazio = so paginas)
++        uint64_t genCoarse = 0u;
++        std::vector<uint64_t> coarseSeen;
+         uint32_t orig[4]{};
+         uint32_t listW = 0u, listH = 0u;
+     };
+@@ -1107,6 +1274,12 @@
+                 {
+                     ++pageGen[page];
+                     ++pageGenCoarse[page];
++                    if (contentGenOn())
++                    {
++                        pageGenCoarse[page] = nextUniqueGen();
++                        derivePageGen(page);
++                        coarseWhy[page] = 1u; // store do alvo
++                    }
+                 }
+             ++pageGenAll;
+         }
+@@ -1123,7 +1296,18 @@
+         rasterXferDecide();
+         bool any = false;
+         for (uint32_t page = 0; page < kPages; ++page)
+-            if (pages.test(page)) { ++pageGen[page]; ++pageGenCoarse[page]; any = true; }
++            if (pages.test(page))
++            {
++                ++pageGen[page];
++                ++pageGenCoarse[page];
++                if (contentGenOn())
++                {
++                    pageGenCoarse[page] = nextUniqueGen();
++                    derivePageGen(page);
++                    coarseWhy[page] = coarseWhyNow;
++                }
++                any = true;
++            }
+         if (any)
+             ++pageGenAll;
+     }
+@@ -1136,7 +1320,9 @@
+         markPages(pages, c.frame.psm, c.frame.fbp << 5u, std::max<uint32_t>(c.frame.fbw, 1u), 0, 0, w - 1, h - 1);
+         if (((c.test >> 16) & 1u) != 0u && !c.zbuf.zmask)
+             markPages(pages, 0x30u | (c.zbuf.psm & 0xFu), c.zbuf.zbp << 5u, std::max<uint32_t>(c.frame.fbw, 1u), 0, 0, w - 1, h - 1);
++        coarseWhyNow = 3u;
+         rasterTouchPages(pages);
++        coarseWhyNow = 2u;
+     }
+ 
+     void rasterTouchAll()
+@@ -1149,6 +1335,13 @@
+             ++g;
+         for (auto &g : pageGenCoarse)
+             ++g;
++        if (contentGenOn())
++            for (uint32_t page = 0; page < kPages; ++page)
++            {
++                pageGenCoarse[page] = nextUniqueGen();
++                derivePageGen(page);
++                coarseWhy[page] = 4u;
++            }
+         ++pageGenAll;
+         rasterClutUnknown();
+     }
+@@ -1474,6 +1667,18 @@
+             for (uint32_t page = 0; page < kPages; ++page)
+                 if (marked.test(page))
+                     e.pageList.push_back(static_cast<uint16_t>(page));
++            e.blockList.clear();
++            if (contentGenOn())
++            {
++                std::bitset<kBlocks> blocks;
++                if (markBlocks(blocks, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), static_cast<int>(org[0]), static_cast<int>(org[1]),
++                               static_cast<int>(org[0] + org[2]) - 1, static_cast<int>(org[1] + org[3]) - 1))
++                    for (uint32_t b = 0; b < kBlocks; ++b)
++                        if (blocks.test(b))
++                            e.blockList.push_back(b);
++                if (e.blockList.empty())
++                    ++cgNoBlocks;
++            }
+             e.pages = marked;
+             e.listW = w;
+             e.listH = h;
+@@ -1490,8 +1695,33 @@
+             texOrig[i] = e.orig[i];
+         const std::bitset<kPages> &pages = e.pages;
+         uint64_t gen = 0u;
+-        for (uint16_t page : e.pageList)
+-            gen += pageGen[page] * (page + 1u);
++        if (!e.blockList.empty())
++        {   // contentgen: so os blocos que a textura le (outras texturas na mesma pagina nao contam)
++            gen = 0x3Du;
++            for (uint16_t page : e.pageList)
++                gen = mix64(gen, pageGenCoarse[page]);
++            const uint64_t coarseOnly = gen;
++            for (uint32_t b : e.blockList)
++                gen = mix64(gen, blockGen[b]);
++            if (e.tex && e.genSum != gen)
++            {
++                ++(e.genCoarse != coarseOnly ? cgWhyCoarse : cgWhyBlocks);
++                if (e.genCoarse != coarseOnly && e.coarseSeen.size() == e.pageList.size())
++                    for (size_t i = 0; i < e.pageList.size(); ++i)
++                        if (e.coarseSeen[i] != pageGenCoarse[e.pageList[i]])
++                        {
++                            ++cgCoarseWhy[coarseWhy[e.pageList[i]] & 7u];
++                            break;
++                        }
++            }
++            e.coarseSeen.resize(e.pageList.size());
++            for (size_t i = 0; i < e.pageList.size(); ++i)
++                e.coarseSeen[i] = pageGenCoarse[e.pageList[i]];
++            e.genCoarse = coarseOnly;
++        }
++        else
++            for (uint16_t page : e.pageList)
++                gen += pageGen[page] * (page + 1u);
+         e.lastUse = ++rasterUse;
+         lastTexKey = key;
+         lastTexGenAll = pageGenAll;
+@@ -2237,6 +2467,27 @@
+                      (unsigned long long)texLookups, texLookupNs / 1e6, (unsigned long long)pageListBuilds);
+         std::fprintf(stderr, "[gs-raster] transferencias repetidas sem invalidar: %llu de %llu%s\n", (unsigned long long)xferSkipped,
+                      (unsigned long long)xferTotal, xferDedupOff() ? " (desligado: PS2X_GS_RASTER_XFERDEDUP=0)" : "");
++        if (contentGenOn())
++            std::fprintf(stderr, "[gs-raster] contentgen: blocos inteiros %llu (ja com o mesmo conteudo %llu), blocos parciais %llu\n",
++                         (unsigned long long)contentBlocks, (unsigned long long)contentRestores, (unsigned long long)partialBlocks);
++        if (contentGenOn())
++        {
++            std::fprintf(stderr, "[gs-raster] contentgen: blocos parciais que voltaram ao mesmo conteudo %llu, bases novas %llu\n",
++                         (unsigned long long)subRestores, (unsigned long long)subCollapses);
++            std::fprintf(stderr, "[gs-raster] contentgen: redecodificacao por paginas: desenho/escrita grossa %llu, blocos %llu; transferencias sem bloco %llu; texturas sem lista de blocos %llu\n",
++                         (unsigned long long)cgWhyCoarse, (unsigned long long)cgWhyBlocks, (unsigned long long)cgBumpFallback, (unsigned long long)cgNoBlocks);
++            std::fprintf(stderr, "[gs-raster] contentgen: escrita grossa por origem: store %llu, touchPages %llu, desenho no compute %llu, touchAll %llu, transferencia sem bloco %llu, nenhuma %llu\n",
++                         (unsigned long long)cgCoarseWhy[1], (unsigned long long)cgCoarseWhy[2], (unsigned long long)cgCoarseWhy[3],
++                         (unsigned long long)cgCoarseWhy[4], (unsigned long long)cgCoarseWhy[5], (unsigned long long)cgCoarseWhy[0]);
++            std::fprintf(stderr, "[gs-raster] contentgen: cargas de CLUT exatas %llu, por pagina %llu; parciais por formato/tamanho:",
++                         (unsigned long long)clutExact, (unsigned long long)clutCoarse);
++            std::vector<std::pair<uint64_t, uint64_t>> v(partialGeom.begin(), partialGeom.end());
++            std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second > b.second; });
++            for (size_t i = 0; i < v.size() && i < 8; ++i)
++                std::fprintf(stderr, " psm%02llx %llux%llu=%llu", (unsigned long long)(v[i].first >> 32), (unsigned long long)((v[i].first >> 16) & 0xFFFF),
++                             (unsigned long long)(v[i].first & 0xFFFF), (unsigned long long)v[i].second);
++            std::fprintf(stderr, "\n");
++        }
+         for (int i = 0; i < 10; ++i)
+             std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
+         std::fprintf(stderr, "\n");
