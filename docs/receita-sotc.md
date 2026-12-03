@@ -146,3 +146,22 @@ No God Hand, cada lote de um objeto `cd8f` é:
   (`sem_suporte 0`).
 - Com isso o leitor tem, para cada lote, exatamente o que o microprograma lê: matrizes, ossos, cabeçalho e vértices.
   **Próximo:** desenhar em GLES a partir disso, com a malha guardada uma vez.
+
+### Passo 3 (desenho): como o leitor entra no lugar do VIF (03/12; código, desenho a fazer)
+**Hoje (código):** no envio do canal 1, `ps2_memory.cpp` copia a cadeia inteira (~3,7 MB) para um buffer. O worker
+assíncrono passa por `processVIF1Data`. Cada MSCAL/MSCNT chama `m_vu1.execute/resume`, que usa o nativo
+(`native4dfeReplace`) nos programas conhecidos, e o XGKICK leva os vértices ao GS.
+
+**Modo nativo (`PS2X_NATIVO=1`; adaptado do `Vif1Walker` + `SOTC_NATIVE` do Celosia):**
+1. **Sem a cópia:** o leitor monta um fluxo compacto, igual ao `Vif1Compactor` deles: os VIFcodes, os DIRECT e os
+   UNPACK do quadro (matrizes, cabeçalhos, ~180 KB). Os UNPACK de malha em REF já guardada viram uma referência
+   (id da malha).
+2. **Programas conhecidos** (`cd8f`, `2cfd`, `4dfe`, `390a`): no MSCAL/MSCNT, nada roda no VU1. Vai ao GS, na ordem,
+   uma operação "desenhe a malha id com estas constantes": matrizes, ossos e cabeçalho, tirados da memória que o
+   leitor montou (já conferida: 1.836 de 1.836). As constantes do MSCAL valem para os MSCNT seguintes, como os
+   registradores do VU1.
+3. **GS na GPU:** a malha sobe para um VBO **uma vez**, pelo id. A conta (pele de 3 ossos, projeção, UV, cor) vai no
+   vertex shader, a mesma do compute da "malha na GPU" de 30/11. Lotes seguidos com o mesmo estado viram um desenho
+   só, como no Celosia (eles foram de ~3.700 para ~720 desenhos por quadro).
+4. **Programas desconhecidos:** a memória do leitor é copiada para o VU1, e o programa roda como hoje.
+5. **Prova:** quadro 4945 contra a referência e `PS2X_GS_GLCHECK=1`. Depois, o pacote do aparelho com N × nativo.
