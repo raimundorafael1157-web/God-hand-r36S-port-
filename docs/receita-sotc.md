@@ -136,3 +136,13 @@ No God Hand, cada lote de um objeto `cd8f` é:
   efeitos (hipótese).
 - O custo no R36H ainda não foi medido. A conferência por conteúdo lê os 1,5 MB todo quadro; se pesar, dá para trocar
   por marcação de escrita na RAM.
+
+### Passo 2b: a memória do VU1 montada pelo leitor (03/12; medido no PC)
+- O leitor aplica os UNPACKs com as mesmas regras do VIF do runtime (STCYCL, OFFSET/BASE/TOPS com buffer duplo,
+  STMOD/STROW), sem copiar a cadeia. `PS2X_NATIVO_SNAP=<arquivo> PS2X_NATIVO_SNAP_FIELDS=<de>,<até>` grava a memória
+  antes de cada execução (formato do `PS2X_VU1_SNAP` + máscara dos qwords escritos desde a execução anterior).
+- **Teste diferencial (medido, field 4945, `tools/fase1/compara_vumem.py`):** **1.836 de 1.836 execuções iguais** ao
+  VIF do runtime (programa, TOP e os 250.088 qwords escritos no quadro). Nenhum UNPACK fora do caminho comum
+  (`sem_suporte 0`).
+- Com isso o leitor tem, para cada lote, exatamente o que o microprograma lê: matrizes, ossos, cabeçalho e vértices.
+  **Próximo:** desenhar em GLES a partir disso, com a malha guardada uma vez.
