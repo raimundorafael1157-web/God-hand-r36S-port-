@@ -165,3 +165,24 @@ assíncrono passa por `processVIF1Data`. Cada MSCAL/MSCNT chama `m_vu1.execute/r
    só, como no Celosia (eles foram de ~3.700 para ~720 desenhos por quadro).
 4. **Programas desconhecidos:** a memória do leitor é copiada para o VU1, e o programa roda como hoje.
 5. **Prova:** quadro 4945 contra a referência e `PS2X_GS_GLCHECK=1`. Depois, o pacote do aparelho com N × nativo.
+
+### Passo 3a: o lote do cd8f (cenário) vai ao GS como malha nativa (03/12; `patches/R2-nativo-cd8f.patch`)
+- **Código:** `PS2X_NATIVO_CD8F=1` (desligado por padrão). No MSCNT do cd8f, o lote vai ao GS como "malha nativa", com
+  cabeçalho `CD8F`: projeção vf1–4, clip vf9–12, vf21, vf23, vf26, I, qwords 8–9 (neblina) e os registros de 3 qwords.
+  O GS faz a conta (`GSNativeMesh::computeCd8f`) e desenha como faixa, sem o XGKICK nem a leitura do GIF. O VU1 ainda
+  roda a conta exata, para o estado dele seguir igual. Por enquanto a conta fica na CPU da thread do GS; o shader da
+  GPU recusa o `CD8F`.
+- `PS2X_NATIVO_CD8F_CHECK=1` confere a conta do GS contra a saída exata do VU1, vértice por vértice.
+- **Medido no PC (luta, 70 s):** 754.193 vértices, **99,976% idênticos**. ST, RGBA, XY, Z e neblina batem em todos.
+  Só a marca ADC difere em 183 vértices: o sinal do produto vetorial em triângulos quase sem área, porque o VU1
+  arredonda para zero.
+- **Imagem (medido no PC):**
+  - quadro 4945 com o modo ligado contra a referência: 0,097% dos pixels acima de 16, igual ao padrão;
+  - ligado contra o padrão: 0,01% dos pixels diferem, no máximo 8;
+  - `PS2X_GS_GLCHECK=1`: 0 problemas em 100.000 desenhos.
+- **Falta, para a receita valer:**
+  - a conta na GPU com a malha guardada uma vez;
+  - lotes juntos;
+  - o VU1 parar de rodar a conta;
+  - o leitor no lugar do VIF.
+  O ganho só vem com essas peças. A malha na GPU sozinha, no 4dfe, deu −4% no aparelho (30/11).

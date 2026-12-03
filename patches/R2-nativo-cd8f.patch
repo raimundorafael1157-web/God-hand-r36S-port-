@@ -1,0 +1,185 @@
+diff -ruN a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
+--- a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-03 21:08:05.855844212 +0000
++++ b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-03 21:08:05.855974203 +0000
+@@ -95,11 +95,89 @@
+         }
+         return f;
+     }
++    // Receita do SotC (docs/receita-sotc.md, passo 3): o lote do cd8f (cenario) no mesmo formato. Cabecalho (qwords):
++    // 0 (count, vi6, vi8, 'CD8F'), 1 (registrador I), 2-5 vf1-vf4 (projecao), 6-9 vf9-vf12 (clip), 10 vf21 (cor),
++    // 11 vf23 (escala da posicao), 12 vf26 (UV), 13-14 os qwords 8 e 9 da memoria do VU1 (neblina), 19-21 a saida exata
++    // do ultimo vertice; depois 3 x count registros (posicao inteira com as marcas no w, cor, UV 4.12).
++    static constexpr int32_t kCd8fMagic = 0x43443846;
++    static uint32_t computeCd8f(const uint8_t *pl, uint32_t bytes, std::vector<uint8_t> &out)
++    {
++        constexpr uint32_t H = kGsNativeMeshHeaderQw;
++        int32_t h0[4], h1[4];
++        ldi(pl, 0u, h0);
++        ldi(pl, 1u, h1);
++        const uint32_t count = static_cast<uint32_t>(h0[0]);
++        const int32_t vi6 = h0[1], vi8 = h0[2];
++        if (count == 0u || count > 2048u || bytes < (H + 3u * count) * 16u)
++            return 0u;
++        float I;
++        std::memcpy(&I, &h1[0], 4);
++        float V[4][4], K[4][4], c21[4], c23[4], c26[4], c27[4], c28[4];
++        for (uint32_t i = 0; i < 4u; ++i) { ld(pl, 2u + i, V[i]); ld(pl, 6u + i, K[i]); }
++        ld(pl, 10u, c21); ld(pl, 11u, c23); ld(pl, 12u, c26); ld(pl, 13u, c27); ld(pl, 14u, c28);
++        out.assign(static_cast<size_t>(count) * 48u, 0u);
++        static thread_local std::vector<float> scr;
++        static thread_local std::vector<uint32_t> flg;
++        scr.resize(static_cast<size_t>(count) * 3u);
++        flg.resize(count);
++        for (uint32_t k = 0; k < count; ++k)
++        {
++            const uint32_t rb = H + 3u * k;
++            int32_t P[4], col[4], uv[4];
++            ldi(pl, rb, P); ldi(pl, rb + 1u, col); ldi(pl, rb + 2u, uv);
++            const float pos[3] = {static_cast<float>(P[0]) * c23[0], static_cast<float>(P[1]) * c23[1], static_cast<float>(P[2]) * c23[2]};
++            float proj[4], clipv[4];
++            for (uint32_t l = 0; l < 4u; ++l)
++            {
++                proj[l] = ((V[0][l] * pos[0] + V[1][l] * pos[1]) + V[2][l] * pos[2]) + V[3][l];
++                clipv[l] = ((K[0][l] * pos[0] + K[1][l] * pos[1]) + K[2][l] * pos[2]) + K[3][l];
++            }
++            const float q = proj[3] != 0.0f ? 1.0f / proj[3] : 1.0f;
++            int32_t o[12];
++            const float st[3] = {(static_cast<float>(uv[0]) * (1.0f / 4096.0f) + c26[0]) * q, (static_cast<float>(uv[1]) * (1.0f / 4096.0f) + c26[1]) * q,
++                                 (1.0f + c26[2]) * q};
++            std::memcpy(o, st, 12);
++            o[3] = 0;
++            for (uint32_t l = 0; l < 4u; ++l)
++            {
++                const float c = static_cast<float>(col[l]) * c21[l];
++                o[4 + l] = ftoi(c < I ? c : I);
++            }
++            float s[3];
++            for (uint32_t l = 0; l < 3u; ++l) { s[l] = proj[l] * q; scr[k * 3u + l] = s[l]; o[8 + l] = ftoi(s[l] * 16.0f); }
++            float fog = c27[3] + c28[3] * proj[3];
++            fog = fog < I ? fog : I;
++            fog = fog > 0.0f ? fog : 0.0f;
++            o[11] = ftoi(fog * 16.0f);
++            flg[k] = clipFlags(clipv);
++            if (k >= 2u)
++            {
++                const int32_t marks = P[3] & 0xFFFF;
++                const float *a = &scr[(k - 2u) * 3u], *b = &scr[(k - 1u) * 3u];
++                const float d20x = a[0] - b[0], d20y = a[1] - b[1], d21x = s[0] - b[0], d21y = s[1] - b[1];
++                const float z = (marks & vi8) == 0 ? d20x * d21y - d21x * d20y : d21x * d20y - d20x * d21y;
++                const bool adc = (marks & vi6) != 0 || (flg[k] | flg[k - 1u] | flg[k - 2u]) != 0u || z < 0.0f;
++                if (adc)
++                    o[11] = static_cast<int32_t>(static_cast<uint16_t>(static_cast<int16_t>(o[11] & 0xFFFF) + vi6));
++            }
++            std::memcpy(out.data() + static_cast<size_t>(k) * 48u, o, 48);
++        }
++        return count;
++    }
++    static bool isCd8f(const uint8_t *pl, uint32_t bytes)
++    {
++        int32_t m = 0;
++        if (pl && bytes >= 16u)
++            std::memcpy(&m, pl + 12, 4);
++        return m == kCd8fMagic;
++    }
+     static uint32_t compute(const uint8_t *pl, uint32_t bytes, std::vector<uint8_t> &out)
+     {
+         constexpr uint32_t H = kGsNativeMeshHeaderQw;
+         if (!pl || bytes < H * 16u)
+             return 0u;
++        if (isCd8f(pl, bytes))
++            return computeCd8f(pl, bytes, out);
+         int32_t h0[4], h1[4];
+         ldi(pl, 0u, h0);
+         ldi(pl, 1u, h1);
+diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 21:08:05.859873972 +0000
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 21:08:05.860053184 +0000
+@@ -3949,7 +3949,7 @@
+     GSPrimitiveBatch probe{};
+     probe.state = state;
+     probe.vertexCount = 3u;
+-    const bool fast = gpuMesh && state.prim.type == GS_PRIM_TRISTRIP && !state.prim.fst && !g_fieldSkipping && !fallback() &&
++    const bool fast = gpuMesh && !GSNativeMesh::isCd8f(payload, bytes) && state.prim.type == GS_PRIM_TRISTRIP && !state.prim.fst && !g_fieldSkipping && !fallback() &&
+                       !(m_shadow && m_shadow->pending) && !shadowActive() && d.ensure() && d.rasterReady && d.rasterReason(probe) < 0;
+     if (fast)
+     {
+diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:08:05.859060660 +0000
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:08:05.859188237 +0000
+@@ -1603,7 +1603,76 @@
+             }
+         }
+     }
++    // Receita do SotC (docs/receita-sotc.md, passo 3): o lote do cd8f (cenario) vai ao GS como malha nativa
++    // (PS2X_NATIVO_CD8F=1). PS2X_NATIVO_CD8F_CHECK=1 so confere a conta do GS contra a saida exata do VU1.
++    static const bool cd8fMeshOn = [] { const char *v = std::getenv("PS2X_NATIVO_CD8F"); return v && *v == '1'; }();
++    static const bool cd8fCheck = [] { const char *v = std::getenv("PS2X_NATIVO_CD8F_CHECK"); return v && *v == '1'; }();
++    bool cd8fBuilt = false;
++    if (which == 1 && (cd8fMeshOn || cd8fCheck) && vu1NativeStripEnabled() && vu.m_activeMemory && count >= 3u)
++    {
++        std::memcpy(meshTag, vuData + qaddr(static_cast<int32_t>(top), 0), 16);
++        const uint64_t tl = meshTag[0], th = meshTag[1];
++        const bool shape = (tl & 0x7FFFu) == count && ((tl >> 46) & 1u) != 0u && ((tl >> 58) & 3u) == 0u &&
++                           ((tl >> 60) & 0xFu) == 3u && (th & 0xFFFu) == 0x412u && ((tl >> 47) & 7u) == 4u;
++        if (shape)
++        {
++            constexpr uint32_t H = kGsNativeMeshHeaderQw;
++            meshPayload.assign(static_cast<size_t>(H + 3u * count) * 16u, 0u);
++            uint8_t *pl = meshPayload.data();
++            int32_t h0[4] = {static_cast<int32_t>(count), static_cast<int32_t>(static_cast<uint16_t>(n.vi[6])),
++                             static_cast<int32_t>(static_cast<uint16_t>(n.vi[8])), GSNativeMesh::kCd8fMagic};
++            uint32_t h1[4] = {0u, 0u, 0u, 0u};
++            std::memcpy(&h1[0], &n.i, 4);
++            std::memcpy(pl, h0, 16);
++            std::memcpy(pl + 16, h1, 16);
++            static const int regs[11] = {1, 2, 3, 4, 9, 10, 11, 12, 21, 23, 26};
++            for (int i = 0; i < 11; ++i)
++                _mm_storeu_ps(reinterpret_cast<float *>(pl + (2 + i) * 16), n.R[regs[i]]);
++            std::memcpy(pl + 13 * 16, vuData + qaddr(8, 0), 16);
++            std::memcpy(pl + 14 * 16, vuData + qaddr(9, 0), 16);
++            for (uint32_t q = 0; q < 3u * count; ++q)
++                std::memcpy(pl + static_cast<size_t>(H + q) * 16u, vuData + qaddr(static_cast<int32_t>(top + 2u + q), 0), 16);
++            cd8fBuilt = true;
++            meshMode = cd8fMeshOn;
++        }
++    }
+     const bool ran = which == 0 ? native4dfeRun(vu, n) : nativeCd8fRun(vu, n, endPath);
++    if (cd8fBuilt && ran && cd8fCheck)
++    {   // conferencia: a conta do GS (GSNativeMesh) contra a saida exata do VU1, vertice por vertice
++        static uint64_t calls = 0u, verts = 0u, exact = 0u, stD = 0u, rgbD = 0u, xyD = 0u, zD = 0u, fD = 0u, adcD = 0u, big = 0u, noShape = 0u;
++        static thread_local std::vector<uint8_t> ref;
++        ++calls;
++        if (GSNativeMesh::compute(meshPayload.data(), static_cast<uint32_t>(meshPayload.size()), ref) == count)
++        {
++            const uint32_t out = static_cast<uint32_t>(static_cast<uint16_t>(n.vi[5])) + 1u;
++            for (uint32_t k = 2; k < count; ++k)
++            {
++                int32_t a[12], b[12];
++                std::memcpy(a, ref.data() + static_cast<size_t>(k) * 48u, 48);
++                for (uint32_t j = 0; j < 3u; ++j)
++                    std::memcpy(b + 4 * j, vuData + qaddr(static_cast<int32_t>(out + 3u * k + j), 0), 16);
++                ++verts;
++                const bool st = std::memcmp(a, b, 12) == 0, rgb = std::memcmp(a + 4, b + 4, 16) == 0, xy = a[8] == b[8] && a[9] == b[9];
++                const bool z = a[10] == b[10], f = ((a[11] >> 4) & 0xFF) == ((b[11] >> 4) & 0xFF), ad = (a[11] & 0x8000) == (b[11] & 0x8000);
++                if (st && rgb && xy && z && f && ad) { ++exact; continue; }
++                bool bg = !ad;
++                if (!st) { ++stD; for (int j = 0; j < 3; ++j) { float fa, fb; std::memcpy(&fa, a + j, 4); std::memcpy(&fb, b + j, 4); if (std::fabs(fa - fb) > 1e-4f * std::max(1.0f, std::fabs(fb))) bg = true; } }
++                if (!rgb) { ++rgbD; for (int j = 4; j < 8; ++j) if (std::abs(a[j] - b[j]) > 1) bg = true; }
++                if (!xy) { ++xyD; for (int j = 8; j < 10; ++j) if (std::abs((a[j] & 0xFFFF) - (b[j] & 0xFFFF)) > 1) bg = true; }
++                if (!z) { ++zD; if (std::abs(a[10] - b[10]) > 16) bg = true; }
++                if (!f) ++fD;
++                if (!ad) ++adcD;
++                if (bg) ++big;
++            }
++        }
++        else
++            ++noShape;
++        if ((calls & 4095u) == 0u)
++            std::fprintf(stderr, "[nativo-cd8f] conferencia: lotes %llu vertices %llu identicos %llu (%.4f%%) | difere ST %llu RGBA %llu XY %llu Z %llu F %llu ADC %llu | grandes %llu | sem conta %llu\n",
++                         (unsigned long long)calls, (unsigned long long)verts, (unsigned long long)exact, 100.0 * exact / std::max<uint64_t>(verts, 1u),
++                         (unsigned long long)stD, (unsigned long long)rgbD, (unsigned long long)xyD, (unsigned long long)zD, (unsigned long long)fD,
++                         (unsigned long long)adcD, (unsigned long long)big, (unsigned long long)noShape);
++    }
+     runNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
+     ++runCalls;
+     verts += n.vertices;
