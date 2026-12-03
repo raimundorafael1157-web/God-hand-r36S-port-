@@ -72,3 +72,23 @@ nada (`PS2X_GS_NODRAW`). Para isso funcionar no God Hand, os dados precisam fica
   GL), guardar pelo endereço + conteúdo e, a cada quadro, só desenhar com as matrizes novas.
 - **Próximo:** ligar cada `MSCAL` da lista ao bloco REF de vértices que ele lê e às matrizes que vieram no quadro.
   Depois, o desenho nativo dos personagens (`4dfe`/`cd8f`) em GLES, atrás de uma variável, com o quadro 4945.
+
+### Texturas: de onde vêm (03/12; medido no PC; `tools/fase1/tex_origem.py`, dump +40)
+- 405 `TEX0` no quadro. Só **176 (43%)** apontam para o início de um upload do mesmo quadro. Os outros usam texturas que
+  ficaram na VRAM de quadros anteriores (ex.: TBP 0x2800, 0x3800) ou partes de uploads maiores.
+- Paletas: 389 de 398 têm upload no próprio quadro.
+- **Adaptação:** no SotC a textura sai direto do upload. Aqui ela sai da VRAM, decodificada **só quando o conteúdo
+  muda** (o cache por conteúdo de 03/12, `PS2X_GS_RASTER_CONTENTGEN`). O que ainda o invalidava era o GS emulado
+  desenhando nas páginas. Com o desenho nativo (GS sem desenhar), sobram só os uploads, e 90–100% deles repetem bytes.
+
+### Como fica o renderizador nativo do God Hand (adaptado do `native_renderer` do Celosia)
+1. **Leitor da lista** em `func_0031A538`, no lugar do envio da cadeia ao VIF1. Percorre a OT no lugar, sem copiar,
+   como o `Vif1Walker` deles.
+   - UNPACK de malha (REF): id = endereço + conteúdo. Convertido para VBO **uma vez**.
+   - UNPACK do quadro (matrizes, ossos, cabeçalho): lido a cada quadro.
+   - DIRECT: registradores do GS e uploads seguem para o GS (VRAM e estado).
+2. **MSCAL dos 4 programas conhecidos** (`2cfd`, `4dfe`, `cd8f`, `390a`): vira um desenho nativo. Malha guardada,
+   matrizes do quadro, conta no vertex shader (pele de 3 ossos, projeção), textura do cache por conteúdo.
+3. **2D e efeitos** (GIF direto): desenhados pelo mesmo renderizador, com o estado do GS.
+4. **GS sem desenhar** (como o `PS2X_GS_NODRAW` deles): registradores, uploads e sinais continuam; o raster não.
+5. Variável `PS2X_NATIVO=1`, desligada por padrão. Prova: quadro 4945 contra a referência.
