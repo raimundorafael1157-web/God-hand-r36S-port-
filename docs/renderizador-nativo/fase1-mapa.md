@@ -492,3 +492,28 @@ GPL-3.0), que desenha os modelos direto em GLES sem VU1/GIF/GS. Referência: `re
 **Próximos passos da F1:** formato do pacote de malha visto pela OT (registradores A+D de textura, uploads de
 textura IMAGE dentro da cadeia), lista dos tipos de pacote por quadro (contagem por produtor) e quanto da tela cada um
 cobre.
+
+### Conteúdo de um quadro da lista (03/12; medido no PC; `tools/fase1/otwalk.py <ramdump> [buf]`)
+Rodada: binário padrão, `PS2X_RAMDUMP=40,41`, luta (state do field 4931). O leitor percorre a cadeia de DMA a partir
+da cabeça em `*(0x754C80 + buf*0x80)` e lê o fluxo do VIF1 e o fluxo do GIF (DIRECT) como contínuos.
+
+| item por quadro | quantidade | bytes |
+|---|---|---|
+| tags de DMA | 16.283 | — |
+| execuções do VU1 (MSCAL 0x0: 105, 0x2000: 52; MSCNT: 1.744) | 1.901 | — |
+| UNPACK (dados de malha para o VU1) | 9.012 | 1.543 KB |
+| cargas de microprograma (MPG) | 185 | 238 KB |
+| DIRECT (GIF direto, sem VU1) | 1.728 | 1.986 KB |
+| — dentro dele: **uploads de textura (IMAGE)** | **331** | **1.866 KB** |
+| — dentro dele: pacotes PACKED / REGLIST | 1.439 / 110 | 85 KB / 6 KB |
+
+- Registradores A+D mais usados: PRIM 613, TEX0_1 395, TEXFLUSH 388, CLAMP/TEX1 ~340, BITBLTBUF/TRXPOS/TRXREG/TRXDIR
+  331 cada (= os 331 uploads).
+- **Leitura (medido):** o jogo manda **~1,87 MB de textura por quadro** (331 uploads), quase todo o DIRECT. Na
+  rodada do aparelho (e323df36/e98dba04) a thread do GS gasta o grosso em decodificar texturas, CLUT e
+  transferências: bate com isto.
+- **Hipótese principal da F2:** um cache de textura pelo **conteúdo** (hash dos bytes do upload + formato/CLUT) evita
+  decodificar de novo o que o jogo reenvia todo quadro. Vale tanto para o renderizador nativo quanto, como passo
+  intermediário, para o GS atual.
+- Ressalvas: os dois buffers (0 e 1) e os dumps 40/41 deram a mesma lista; falta conferir em dumps mais distantes se
+  a lista muda de quadro a quadro e quantos uploads repetem bytes idênticos (próxima medição).
