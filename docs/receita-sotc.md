@@ -110,3 +110,13 @@ No God Hand, cada lote de um objeto `cd8f` é:
   objeto.
 - **Para o desenho nativo:** o id da malha é o trio de endereços REF (+ o conteúdo). Ela é convertida uma vez para um
   VBO. A cada quadro só entram as matrizes e o estado do GS.
+
+### Passo 1 do renderizador nativo: o leitor da lista (03/12; `patches/R2-nativo-lista.patch`)
+- Adaptado do `Vif1Walker` do Celosia: percorre a cadeia de DMA do VIF1 onde ela está, sem copiar, no momento do
+  envio do canal 1 (`ps2_memory.cpp`). `PS2X_NATIVO_LISTA=<arquivo>` grava cada execução do VU1 e cada UNPACK no
+  formato do rastreio do interpretador. Desligado por padrão.
+- **Teste diferencial (medido, PC, luta):** `tools/fase1/compara_lista.py` contra `PS2X_VU1_TRACE` na mesma rodada:
+  **10 de 10 quadros iguais**, 10.913 linhas cada (programa, endereço do código, opcode, quantidade, destino e origem
+  dos dados de cada UNPACK).
+- **Próximo:** a partir dessas linhas, montar por lote a malha (REF de posição, cor, UV; ossos), guardar uma vez e
+  desenhar em GLES com as matrizes do quadro.

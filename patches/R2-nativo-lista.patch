@@ -1,0 +1,176 @@
+diff -ruN a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
+--- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:29:41.674394596 +0000
++++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:29:41.648112427 +0000
+@@ -30,4 +30,7 @@
+     void instalar(PS2Runtime &runtime);
+     // espera_ociosa.cpp: PS2X_ESPERA_OCIOSA=1, a main dorme ate o vblank em vez de girar (fase 1 do plano do Celosia)
+     void instalarEsperaOciosa(PS2Runtime &runtime);
++    // nativo_lista.cpp: PS2X_NATIVO_LISTA=<arquivo>, o leitor da lista de desenho (renderizador nativo, passo 1)
++    bool nativoListaLigado();
++    void nativoListaNoEnvio(const uint8_t *rdram, uint32_t tadr);
+ }
+diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	2026-12-03 19:29:41.660316920 +0000
+@@ -0,0 +1,141 @@
++// Renderizador nativo do God Hand, passo 1: o leitor da lista de desenho (docs/receita-sotc.md).
++//
++// Adaptado do Vif1Walker do Celosia (amarqs182/celosia, GPL-3.0, src/lib/ps2_vif1_compact.h): a cadeia de DMA do VIF1
++// e percorrida onde esta, sem copiar nada. Aqui, por enquanto, so para conferir: para cada execucao do VU1 (MSCAL,
++// MSCALF, MSCNT) e cada UNPACK grava uma linha no mesmo formato do rastreio do interpretador (PS2X_VU1_TRACE):
++//   M <startPC> <endereco do codigo>        C <endereco do codigo>        U <opcode> <num> <imm> <codigo> <dados>
++// (sem TOP/ITOP, que o leitor nao calcula). tools/fase1/compara_lista.py compara os dois arquivos.
++//
++//   PS2X_NATIVO_LISTA=<arquivo>   liga o leitor (desligado por padrao); PS2X_NATIVO_LISTA_MAX=<n> envios (padrao 60)
++
++#include "runtime/godhand_nativas.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        struct Trecho
++        {
++            uint32_t origem;  // endereco na RAM do EE da 1a palavra
++            uint32_t palavras;
++            uint32_t inicio;  // indice da 1a palavra no fluxo
++        };
++
++        FILE *arquivo()
++        {
++            static FILE *f = []() -> FILE * {
++                const char *p = std::getenv("PS2X_NATIVO_LISTA");
++                return (p && *p) ? std::fopen(p, "w") : nullptr;
++            }();
++            return f;
++        }
++
++        // Le uma palavra da RAM do EE (a cadeia do God Hand fica na RAM principal; scratchpad nao e tratada aqui).
++        inline uint32_t palavra(const uint8_t *rdram, uint32_t endereco)
++        {
++            uint32_t v;
++            std::memcpy(&v, rdram + (endereco & 0x01FFFFFCu), 4);
++            return v;
++        }
++    }
++
++    bool nativoListaLigado() { return arquivo() != nullptr; }
++
++    void nativoListaNoEnvio(const uint8_t *rdram, uint32_t tadr)
++    {
++        FILE *f = arquivo();
++        if (!f || !rdram)
++            return;
++        static long envios = 0;
++        static const long maxEnvios = [] { const char *v = std::getenv("PS2X_NATIVO_LISTA_MAX"); return v ? std::atol(v) : 60L; }();
++        if (envios >= maxEnvios)
++            return;
++        ++envios;
++
++        // 1) As tags: cada uma da dois VIFcodes (a parte de cima da tag, TTE) e um trecho de dados.
++        std::vector<Trecho> trechos;
++        trechos.reserve(40000);
++        uint32_t total = 0;
++        auto junta = [&](uint32_t origem, uint32_t palavras) {
++            if (palavras == 0)
++                return;
++            trechos.push_back({origem, palavras, total});
++            total += palavras;
++        };
++        uint32_t a = tadr;
++        std::vector<uint32_t> pilha;
++        for (int n = 0; n < (1 << 20); ++n)
++        {
++            const uint32_t lo = palavra(rdram, a), hi = palavra(rdram, a + 4);
++            const uint32_t qwc = lo & 0xFFFFu, id = (lo >> 28) & 7u, endereco = hi & 0x7FFFFFFFu;
++            junta(a + 8u, 2u);
++            bool fim = false;
++            switch (id)
++            {
++            case 1: junta(a + 16u, qwc * 4u); a = a + 16u + qwc * 16u; break;           // CNT
++            case 2: junta(a + 16u, qwc * 4u); a = endereco; break;                     // NEXT
++            case 3: case 4: junta(endereco, qwc * 4u); a += 16u; break;                // REF, REFS
++            case 5: junta(a + 16u, qwc * 4u); pilha.push_back(a + 16u + qwc * 16u); a = endereco; break; // CALL
++            case 6:                                                                    // RET
++                junta(a + 16u, qwc * 4u);
++                if (pilha.empty()) fim = true; else { a = pilha.back(); pilha.pop_back(); }
++                break;
++            case 0: junta(endereco, qwc * 4u); fim = true; break;                      // REFE
++            default: junta(a + 16u, qwc * 4u); fim = true; break;                      // END
++            }
++            if (fim)
++                break;
++        }
++
++        // 2) O fluxo do VIF1, palavra a palavra, sem copiar: indice -> (trecho, endereco).
++        size_t t = 0;
++        auto origemDe = [&](uint32_t i) -> uint32_t {
++            if (i >= total)
++                return 0u;
++            while (t + 1 < trechos.size() && trechos[t + 1].inicio <= i) ++t;
++            while (t > 0 && trechos[t].inicio > i) --t;
++            return trechos[t].origem + (i - trechos[t].inicio) * 4u;
++        };
++        std::fprintf(f, "K %x %u\n", tadr, total);
++        uint32_t i = 0, ultimoPrograma = 0;
++        while (i < total)
++        {
++            const uint32_t enderecoCodigo = origemDe(i);
++            const uint32_t c = palavra(rdram, enderecoCodigo);
++            const uint32_t cmd = (c >> 24) & 0x7Fu, imm = c & 0xFFFFu, num = (c >> 16) & 0xFFu;
++            ++i;
++            if (cmd == 0x14 || cmd == 0x15) // MSCAL, MSCALF
++            {
++                ultimoPrograma = imm * 8u;
++                std::fprintf(f, "M %x %x\n", ultimoPrograma, enderecoCodigo);
++            }
++            else if (cmd == 0x17) // MSCNT
++                std::fprintf(f, "C %x\n", enderecoCodigo);
++            else if (cmd == 0x4A) // MPG
++                i += (num ? num : 256u) * 2u;
++            else if (cmd == 0x50 || cmd == 0x51) // DIRECT, DIRECTHL: os dados comecam no proximo qword
++            {
++                while (i < total && ((origemDe(i) >> 2) & 3u) != 0u) ++i;
++                i += (imm ? imm : 65536u) * 4u;
++            }
++            else if (cmd == 0x20) // STMASK
++                i += 1u;
++            else if (cmd == 0x30 || cmd == 0x31) // STROW, STCOL
++                i += 4u;
++            else if (cmd >= 0x60) // UNPACK
++            {
++                const uint32_t vn = (cmd >> 2) & 3u, vl = cmd & 3u, n = num ? num : 256u;
++                const uint32_t bits = (32u >> vl) * (vn + 1u) * n;
++                std::fprintf(f, "U %x %x %x %x %x\n", cmd | 0x60u, num, imm, enderecoCodigo, origemDe(i));
++                i += (bits + 31u) / 32u;
++            }
++        }
++        std::fflush(f);
++    }
++}
+diff -ruN a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
+--- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:29:41.675376632 +0000
++++ b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:29:41.653814082 +0000
+@@ -22,6 +22,7 @@
+ #include <vector>
+ // R2 fase 1 (captura do VIF1, ps2_vif1_interpreter.cpp)
+ void ps2xVu1TraceSeg(uint32_t bufPos, uint32_t srcAddr);
++#include "runtime/godhand_nativas.h"
+ void ps2xVu1TraceDrop();
+ void ps2xVu1TraceCommit(const uint8_t *buf);
+ 
+@@ -2255,6 +2256,8 @@
+                 else if (mode == 1)
+                 {
+                     uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
++                    if (channelBase == 0x10009000u && godhand_nativas::nativoListaLigado()) // renderizador nativo, passo 1
++                        godhand_nativas::nativoListaNoEnvio(m_rdram, tagAddr);
+                     uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
