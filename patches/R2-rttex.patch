@@ -1,0 +1,209 @@
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 21:19:29.413174928 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 21:28:39.022213825 -0300
+@@ -29,7 +29,12 @@
+     size_t rtStageSize = 0u;
+     std::bitset<kPages> rtPages;
+     Program rLoadColor, rStoreColor, rLoadZ, rStoreZ, rDecode;
++    Program rPalette; // R2 (PS2X_GS_RASTER_RTTEX): paleta inteira no stage
+     GLuint rDrawProgram = 0u, rZWriteProgram = 0u;
++    GLuint rRtConvProgram = 0u, rRtCopyTex = 0u, rPalTex = 0u; // R2 (PS2X_GS_RASTER_RTTEX)
++    uint32_t rRtCopyW = 0u, rRtCopyH = 0u;
++    GLint rRtConvLoc[3] = {-1, -1, -1};
++    uint64_t rtTexUses = 0u, rtTexNs = 0u, rtTexReuses = 0u, rtTexSig = 0u, rtTexPrimsAt = ~0ull;
+     GLuint rStageProgram = 0u, rStageFbo = 0u; // R2: copia stage -> textura desenhando (sem PBO)
+     GLint rStageLoc[2]{};
+     bool rStageFrag = false;
+@@ -247,6 +252,12 @@
+     uint64_t poolResets = 0u;
+     // R2: PS2X_GS_RASTER_REGIONTEX=1: REGION_CLAMP/REPEAT no caminho de textura comum (texelFetch no fragment shader),
+     // sem o SSBO; os sprites que leem um retangulo do proprio alvo deixam de ir para o compute (motivo 8).
++    static bool rtTexOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_RTTEX"); return e && (*e == '1' || *e == '2'); }();
++        return v;
++    }
++
+     static bool regionTex()
+     {
+         static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_REGIONTEX"); return e && *e == '1'; }();
+@@ -421,6 +432,14 @@
+         okAll &= compile(rLoadZ, prefix, loadZ, {"uArgs", "uPsm"});
+         okAll &= compile(rStoreZ, prefix, storeZ, {"uArgs", "uSize", "uSrc"});
+         okAll &= compile(rDecode, prefix, decode, {"uTex", "uClut", "uTexa"});
++        {   // R2 (PS2X_GS_RASTER_RTTEX): as 256 cores da paleta no stage, com o mesmo rClut da decodificacao
++            std::string pal(decode);
++            pal = pal.substr(0, pal.rfind("void main()")) +
++                  "void main()\n{\n    uint i = gl_GlobalInvocationID.y * 16u + gl_GlobalInvocationID.x;\n"
++                  "    if (i < 256u) stage[i] = rClut(uTex.z, i);\n}\n";
++            if (!compile(rPalette, prefix, pal.c_str(), {"uTex", "uClut", "uTexa"}))
++                rPalette.id = 0u;
++        }
+         if (!okAll)
+         {
+             std::fprintf(stderr, "[gs-raster] shaders de compute do raster nao compilaram: raster desligado\n");
+@@ -643,6 +662,31 @@
+ }
+ )GLSL";
+                 rStageProgram = link(zvs, sfs);
++                {   // R2 (PS2X_GS_RASTER_RTTEX): textura a partir do alvo (cor, ou paleta[alfa] no PSMT8H)
++                    const std::string rtconv = R"GLSL(#version 320 es
++precision highp float;
++precision highp int;
++uniform highp sampler2D uRt;
++uniform highp sampler2D uPal;
++uniform ivec4 uInfo; // modo (0 PSMCT32, 1 PSMT8H), largura e altura do alvo
++out vec4 oColor;
++void main()
++{
++    ivec2 p = min(ivec2(gl_FragCoord.xy), uInfo.yz - 1);
++    vec4 c = texelFetch(uRt, p, 0);
++    if (uInfo.x == 1)
++        c = texelFetch(uPal, ivec2(int(floor(c.a * 255.0 + 0.5)), 0), 0);
++    oColor = c;
++}
++)GLSL";
++                    rRtConvProgram = link(zvs, rtconv);
++                    if (rRtConvProgram)
++                    {
++                        rRtConvLoc[0] = gl().GetUniformLocation(rRtConvProgram, "uRt");
++                        rRtConvLoc[1] = gl().GetUniformLocation(rRtConvProgram, "uPal");
++                        rRtConvLoc[2] = gl().GetUniformLocation(rRtConvProgram, "uInfo");
++                    }
++                }
+                 if (rStageProgram)
+                 {
+                     rStageLoc[0] = gl().GetUniformLocation(rStageProgram, "uInfo");
+@@ -747,7 +791,9 @@
+             }
+             if (c.tex0.tw > 10u || c.tex0.th > 10u)
+                 return 7;
+-            if (!texSsbo() && !regionTex() && ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u))
++            const bool selfRead = rtTexOn() && (c.tex0.psm == 0x00u || c.tex0.psm == 0x1Bu) && c.tex0.tbp0 == (c.frame.fbp << 5u) &&
++                                  std::max<uint32_t>(c.tex0.tbw, 1u) == std::max<uint32_t>(c.frame.fbw, 1u);
++            if (!texSsbo() && !regionTex() && !selfRead && ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u))
+             {
+                 static const bool why8 = [] { const char *v = std::getenv("PS2X_GS_RASTER_WHY8"); return v && *v == '1'; }();
+                 static int why8Left = 60;
+@@ -1132,12 +1178,103 @@
+         return tex;
+     }
+ 
++    // R2 (PS2X_GS_RASTER_RTTEX): textura lida do proprio alvo, na GPU (sem gravar na VRAM do PS2 e sem decodificar)
++    GLuint rasterTextureFromTarget(const GSDrawState &s, uint32_t w, uint32_t h)
++    {
++        const auto &t = s.context.tex0;
++        {   // RTTEX=2: mesma textura/paleta/alvo e so sprites deste efeito desde a ultima conversao -> mesma copia
++            static const bool reuseOn = [] { const char *e = std::getenv("PS2X_GS_RASTER_RTTEX"); return e && *e == '2'; }();
++            const uint64_t sig = mix64(mix64(mix64(static_cast<uint64_t>(t.tbp0) | (static_cast<uint64_t>(t.psm) << 20) | (static_cast<uint64_t>(t.cbp) << 32),
++                                                   static_cast<uint64_t>(clutSlot) | (static_cast<uint64_t>(t.csa) << 32)),
++                                             static_cast<uint64_t>(rtFbp) | (static_cast<uint64_t>(w) << 16) | (static_cast<uint64_t>(h) << 32)),
++                                       pendingEpoch);
++            if (reuseOn && rRtCopyTex && sig == rtTexSig && rstat.prims <= rtTexPrimsAt + 1u && !rasterClutPending)
++            {
++                rtTexPrimsAt = rstat.prims;
++                ++rtTexReuses;
++                texOrig[0] = 0u; texOrig[1] = 0u; texOrig[2] = w; texOrig[3] = h;
++                lastTexKey = ~0ull;
++                lastTex = 0u;
++                return rRtCopyTex;
++            }
++            rtTexSig = sig;
++        }
++        rasterApplyPending(); // CLUT e uploads pendentes antes de ler a paleta
++        rasterDraw();         // o pendente precisa estar no alvo (e os runs que usam a copia anterior)
++        const uint64_t t0 = rnow();
++        if (!rRtCopyTex || rRtCopyW != w || rRtCopyH != h)
++        {
++            if (rRtCopyTex)
++                gl().DeleteTextures(1, &rRtCopyTex);
++            gl().GenTextures(1, &rRtCopyTex);
++            gl().BindTexture(kTexture2D, rRtCopyTex);
++            gl().TexStorage2D(kTexture2D, 1, kRgba8, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
++            rRtCopyW = w;
++            rRtCopyH = h;
++        }
++        const bool pal = t.psm == 0x1Bu;
++        if (pal)
++        {
++            if (!rPalTex)
++            {
++                gl().GenTextures(1, &rPalTex);
++                gl().BindTexture(kTexture2D, rPalTex);
++                gl().TexStorage2D(kTexture2D, 1, kRgba8, 256, 1);
++            }
++            gl().MemBarrier(kAllBarriers);
++            rasterStageReserve(256u * 4u);
++            gl().UseProgram(rPalette.id);
++            gl().Uniform4ui(rPalette.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, 256u | (1u << 16));
++            gl().Uniform4ui(rPalette.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
++            gl().Uniform4ui(rPalette.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
++            rasterBindBuffers();
++            gl().DispatchCompute(2u, 2u, 1u);
++            rasterStageToTexture(rPalTex, 256u, 1u, false);
++        }
++        gl().MemBarrier(kAllBarriers);
++        gl().BindFramebuffer(kFramebuffer, rStageFbo);
++        gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, rRtCopyTex, 0);
++        gl().Viewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
++        gl().Disable(kBlend);
++        gl().Disable(kScissorTest);
++        gl().Disable(kCullFace);
++        gl().Disable(kDepthTest);
++        gl().ColorMask(1, 1, 1, 1);
++        gl().UseProgram(rRtConvProgram);
++        gl().ActiveTexture(kTexture0);
++        gl().BindTexture(kTexture2D, rtColor);
++        gl().ActiveTexture(kTexture0 + 1u);
++        gl().BindTexture(kTexture2D, pal ? rPalTex : rtColor);
++        gl().Uniform1i(rRtConvLoc[0], 0);
++        gl().Uniform1i(rRtConvLoc[1], 1);
++        gl().Uniform4i(rRtConvLoc[2], pal ? 1 : 0, static_cast<GLint>(rtW), static_cast<GLint>(rtH), 0);
++        gl().BindVertexArray(rtVao);
++        gl().DrawArrays(kTriangles, 0, 3);
++        gl().BindVertexArray(0);
++        gl().BindTexture(kTexture2D, 0u);
++        gl().ActiveTexture(kTexture0);
++        gl().BindTexture(kTexture2D, 0u);
++        gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, 0u, 0);
++        gl().BindFramebuffer(kFramebuffer, 0u);
++        gl().MemBarrier(kAllBarriers);
++        texOrig[0] = 0u; texOrig[1] = 0u; texOrig[2] = w; texOrig[3] = h;
++        lastTexKey = ~0ull;
++        lastTex = 0u;
++        ++rtTexUses;
++        rtTexNs += rnow() - t0;
++        rtTexPrimsAt = rstat.prims;
++        return rRtCopyTex;
++    }
++
+     GLuint rasterTextureImpl(const GSDrawState &s, uint32_t &w, uint32_t &h)
+     {
+         rasterXferDecide();
+         const auto &t = s.context.tex0;
+         w = 1u << t.tw;
+         h = 1u << t.th;
++        if (rtTexOn() && rtResident && rRtConvProgram && (t.psm == 0x00u || (t.psm == 0x1Bu && rPalette.id)) &&
++            t.tbp0 == (rtFbp << 5u) && std::max<uint32_t>(t.tbw, 1u) == rtFbw)
++            return rasterTextureFromTarget(s, w, h);
+         const bool indexed = t.psm == 0x13u || t.psm == 0x14u || t.psm == 0x1Bu || t.psm == 0x24u || t.psm == 0x2Cu;
+         uint64_t key = static_cast<uint64_t>(t.tbp0) | (static_cast<uint64_t>(t.tbw) << 14) | (static_cast<uint64_t>(t.psm) << 20) |
+                        (static_cast<uint64_t>(t.tw) << 26) | (static_cast<uint64_t>(t.th) << 30) | (static_cast<uint64_t>(t.tcc) << 34);
+@@ -1673,7 +1810,7 @@
+         }
+         else if (r.mode[0])
+         {
+-            const bool region = regionTex() && (r.wrapS > 1u || r.wrapT > 1u);
++            const bool region = (regionTex() || rtTexOn()) && (r.wrapS > 1u || r.wrapT > 1u);
+             gl().Uniform4i(rDrawLoc[6], 0, static_cast<GLint>(r.texW), static_cast<GLint>(r.texH), region ? 2 : 0);
+             if (region)
+             {
+@@ -1791,6 +1928,8 @@
+                      (unsigned long long)clutUnknownCount, (unsigned long long)evictions, rasterTextures.size());
+         std::fprintf(stderr, "[gs-raster] flush do compute (todos): %llu vezes, %.1f ms; transferencias %.1f ms, CLUT %.1f ms, espera do anel %.1f ms\n",
+                      (unsigned long long)flushCount, flushMsTotal, flushXferMsTotal, flushClutMsTotal, flushRingMsTotal);
++        if (rtTexOn())
++            std::fprintf(stderr, "[gs-raster] textura lida do alvo (RTTEX): %llu vezes, %.1f ms; reaproveitada %llu vezes\n", (unsigned long long)rtTexUses, rtTexNs / 1e6, (unsigned long long)rtTexReuses);
+         std::fprintf(stderr, "[gs-raster] flush por motivo (vezes/vazios/ms):");
+         for (int i = 0; i < 8; ++i)
+             if (flushByReason[i])

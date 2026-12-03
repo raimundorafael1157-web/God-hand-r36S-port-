@@ -1,0 +1,348 @@
+diff -ruN r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp novo/r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+--- r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-29 20:53:48.257905090 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp	2026-11-29 20:53:48.310422089 -0300
+@@ -6,6 +6,7 @@
+ #include "runtime/ps2_async_vif.h"
+ #include "runtime/ps2_pnach.h"
+ #include "GuestKernelMemory.h"
++void ps2xVu1SnapVblank(uint64_t tick); // R2 fase 1 (ps2_vif1_interpreter.cpp)
+ 
+ // Defined in ps2_memory.cpp: latches bits in INTC_STAT (W1C register).
+ void ps2xRaiseIntcStat(uint32_t bits) noexcept;
+@@ -2854,6 +2855,7 @@
+                 m_runtime.gs().unlockDisplaySnapshot();
+             }
+         }
++        ps2xVu1SnapVblank(m_vsyncTick); // R2 fase 1 (diagnostico): marca de field no PS2X_VU1_SNAP
+         {   // R1 (measurement): PS2X_GS_FIELD_DUMP=<from>,<to>,<dir> latches the displayed image at this vblank on the
+             // guest timeline (deterministic, unlike the host window's latch) and writes <dir>/gsfield-<tick>.ppm.
+             static const char *dumpSpec = std::getenv("PS2X_GS_FIELD_DUMP");
+diff -ruN r1tree/runtime/ps2xRuntime/src/lib/ps2_memory.cpp novo/r1tree/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
+--- r1tree/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-11-29 20:11:12.578119527 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-11-29 20:11:12.620088022 -0300
+@@ -20,6 +20,10 @@
+ #include <algorithm>
+ #include <string>
+ #include <vector>
++// R2 fase 1 (captura do VIF1, ps2_vif1_interpreter.cpp)
++void ps2xVu1TraceSeg(uint32_t bufPos, uint32_t srcAddr);
++void ps2xVu1TraceDrop();
++void ps2xVu1TraceCommit(const uint8_t *buf);
+ 
+ // GS -> EE image download through the VIF1 FIFO (TRXDIR = 1). Games that read the FIFO themselves, like Urban
+ // Reign's libgraph store-image loop (polls VIF1_STAT.FQC, then LQ from 0x10005000), never saw any data: only the
+@@ -2263,6 +2267,7 @@
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+                     {
++                        ps2xVu1TraceSeg(static_cast<uint32_t>(chainBuf.size()), srcAddr); // R2 fase 1 (captura)
+                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
+                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+                         const bool scratch = isScratchpad(srcAddr);
+@@ -2309,6 +2314,7 @@
+ 
+                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
+                         // the tag payload. VIF chains use those bytes for two VIFcodes.
++                        ps2xVu1TraceSeg(static_cast<uint32_t>(chainBuf.size()), localTagAddr + 8u); // R2 fase 1 (captura)
+                         chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                     };
+ 
+@@ -2316,6 +2322,7 @@
+                         channelBase == 0x10009000u || channelBase == 0x10008000u;
+                     const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
+ 
++                    ps2xVu1TraceDrop(); // R2 fase 1 (captura)
+                     int tagsProcessed = 0;
+                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+ 
+@@ -2455,6 +2462,10 @@
+                         pt.srcAddr = 0;
+                         pt.qwc = 0;
+                         pt.chainData = std::move(chainBuf);
++                        if (channelBase == 0x10009000u) // R2 fase 1 (captura): trechos da cadeia do VIF1
++                            ps2xVu1TraceCommit(pt.chainData.data());
++                        else
++                            ps2xVu1TraceDrop();
+                         if (channelBase == 0x1000A000)
+                         {
+                             m_pendingGifTransfers.push_back(std::move(pt));
+diff -ruN r1tree/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp novo/r1tree/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+--- r1tree/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-29 20:08:09.289804713 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-11-29 20:59:11.017700182 -0300
+@@ -1,3 +1,8 @@
++#include <mutex>
++#include <vector>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ // Based on Blackline Interactive implementation
+ #include "runtime/ps2_memory.h"
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
+@@ -462,6 +467,191 @@
+     }
+ }
+ 
++// R2 fase 1 (diagnostico): PS2X_VU1_TRACE=<arquivo> grava MSCAL/MSCNT e UNPACK do VIF1 com o endereco de origem.
++namespace
++{
++uint32_t g_vifTraceSrc = 0u;
++bool g_vifTraceValid = false;
++FILE *vu1TraceFile()
++{
++    static FILE *f = []() -> FILE * {
++        const char *path = std::getenv("PS2X_VU1_TRACE");
++        return (path && *path) ? std::fopen(path, "w") : nullptr;
++    }();
++    return f;
++}
++bool vu1TraceOn()
++{
++    FILE *f = vu1TraceFile();
++    if (!f)
++        return false;
++    static const auto start = std::chrono::steady_clock::now();
++    static const double after = [] { const char *v = std::getenv("PS2X_VU1_TRACE_AFTER_S"); return v ? std::atof(v) : 20.0; }();
++    static const long maxLines = [] { const char *v = std::getenv("PS2X_VU1_TRACE_MAX"); return v ? std::atol(v) : 200000L; }();
++    static long lines = 0;
++    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < after)
++        return false;
++    if (lines >= maxLines)
++    {
++        if (lines == maxLines)
++        {
++            std::fflush(f);
++            ++lines;
++        }
++        return false;
++    }
++    ++lines;
++    return true;
++}
++} // namespace
++
++// R2 fase 1: mapa "buffer da cadeia do VIF1 -> trechos (posição no buffer, endereço na RAM)", so com a captura ligada.
++#include <mutex>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++namespace
++{
++std::mutex g_segMutex;
++std::unordered_map<const uint8_t *, std::vector<std::pair<uint32_t, uint32_t>>> g_segMap;
++thread_local std::vector<std::pair<uint32_t, uint32_t>> t_segs;
++thread_local std::vector<std::pair<uint32_t, uint32_t>> t_active;
++}
++bool ps2xVu1TraceEnabled() { return vu1TraceFile() != nullptr; }
++void ps2xVu1TraceSeg(uint32_t bufPos, uint32_t srcAddr)
++{
++    if (ps2xVu1TraceEnabled())
++        t_segs.emplace_back(bufPos, srcAddr);
++}
++void ps2xVu1TraceDrop() { t_segs.clear(); }
++void ps2xVu1TraceCommit(const uint8_t *buf)
++{
++    if (!ps2xVu1TraceEnabled() || t_segs.empty())
++        return;
++    std::lock_guard<std::mutex> lock(g_segMutex);
++    if (g_segMap.size() > 4096u)
++        g_segMap.clear();
++    g_segMap[buf] = std::move(t_segs);
++    t_segs.clear();
++}
++static void vu1TraceTake(const uint8_t *buf)
++{
++    t_active.clear();
++    if (!ps2xVu1TraceEnabled())
++        return;
++    std::lock_guard<std::mutex> lock(g_segMutex);
++    auto it = g_segMap.find(buf);
++    if (it != g_segMap.end())
++    {
++        t_active = std::move(it->second);
++        g_segMap.erase(it);
++    }
++}
++static uint32_t vu1TraceAddr(uint32_t pos)
++{
++    if (g_vifTraceValid)
++        return g_vifTraceSrc + pos;
++    uint32_t best = 0u;
++    for (const auto &sg : t_active)
++    {
++        if (sg.first > pos)
++            break;
++        best = sg.second + (pos - sg.first);
++    }
++    return best;
++}
++
++// R2 fase 1 (diagnostico): PS2X_VU1_SNAP=<arquivo> grava a memoria de dados do VU1 antes de cada MSCAL/MSCNT.
++namespace
++{
++uint64_t g_vu1ProgHash = 0u;
++FILE *vu1SnapFile()
++{
++    static FILE *f = []() -> FILE * {
++        const char *path = std::getenv("PS2X_VU1_SNAP");
++        return (path && *path) ? std::fopen(path, "wb") : nullptr;
++    }();
++    return f;
++}
++std::mutex g_snapMutex;
++uint64_t g_snapTick = 0u;
++bool vu1SnapFieldsSet(uint64_t &from, uint64_t &to)
++{
++    static uint64_t a = 0u, b = 0u;
++    static const bool set = [] {
++        const char *v = std::getenv("PS2X_VU1_SNAP_FIELDS");
++        unsigned long long x = 0u, y = 0u;
++        if (v && std::sscanf(v, "%llu,%llu", &x, &y) == 2) { a = x; b = y; return true; }
++        return false;
++    }();
++    from = a; to = b;
++    return set;
++}
++void vu1SnapWrite(char kind, uint32_t startPC, uint32_t top, uint32_t itop, uint64_t hash, const uint8_t *vuData)
++{
++    FILE *f = vu1SnapFile();
++    const uint8_t head[4] = {'V', 'S', static_cast<uint8_t>(kind), 0u};
++    std::fwrite(head, 1, 4, f);
++    std::fwrite(&startPC, 4, 1, f);
++    std::fwrite(&top, 4, 1, f);
++    std::fwrite(&itop, 4, 1, f);
++    std::fwrite(&hash, 8, 1, f);
++    static const std::vector<uint8_t> zeros(PS2_VU1_DATA_SIZE, 0u);
++    std::fwrite(vuData ? vuData : zeros.data(), 1, PS2_VU1_DATA_SIZE, f);
++}
++void vu1Snap(char kind, uint32_t startPC, uint32_t top, uint32_t itop, const uint8_t *vuData)
++{
++    FILE *f = vu1SnapFile();
++    if (!f || !vuData)
++        return;
++    std::lock_guard<std::mutex> lock(g_snapMutex);
++    uint64_t from = 0u, to = 0u;
++    if (vu1SnapFieldsSet(from, to))
++    {
++        if (g_snapTick >= from && g_snapTick <= to)
++            vu1SnapWrite(kind, startPC, top, itop, g_vu1ProgHash, vuData);
++        return;
++    }
++    static const auto start = std::chrono::steady_clock::now();
++    static const double after = [] { const char *v = std::getenv("PS2X_VU1_SNAP_AFTER_S"); return v ? std::atof(v) : 30.0; }();
++    static const long maxRec = [] { const char *v = std::getenv("PS2X_VU1_SNAP_MAX"); return v ? std::atol(v) : 1500L; }();
++    static long recs = 0;
++    if (recs >= maxRec || std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < after)
++        return;
++    vu1SnapWrite(kind, startPC, top, itop, g_vu1ProgHash, vuData);
++    if (++recs == maxRec)
++        std::fflush(f);
++}
++void vu1SnapDirect(const uint8_t *packet, uint32_t bytes)
++{
++    if (!vu1SnapFile())
++        return;
++    std::lock_guard<std::mutex> lock(g_snapMutex);
++    uint64_t from = 0u, to = 0u;
++    if (!vu1SnapFieldsSet(from, to) || g_snapTick < from || g_snapTick > to)
++        return;
++    std::vector<uint8_t> buf(PS2_VU1_DATA_SIZE, 0u);
++    std::memcpy(buf.data(), packet, std::min<uint32_t>(bytes, PS2_VU1_DATA_SIZE));
++    vu1SnapWrite('D', 0u, bytes, 0u, g_vu1ProgHash, buf.data());
++}
++} // namespace
++
++// chamado pelo agendador a cada vblank (EeScheduler, junto do PS2X_GS_FIELD_DUMP): marca o fim do field
++void ps2xVu1SnapVblank(uint64_t tick)
++{
++    if (!vu1SnapFile())
++        return;
++    std::lock_guard<std::mutex> lock(g_snapMutex);
++    g_snapTick = tick;
++    uint64_t from = 0u, to = 0u;
++    if (vu1SnapFieldsSet(from, to) && tick >= from && tick <= to + 1u)
++    {
++        vu1SnapWrite('V', static_cast<uint32_t>(tick), 0u, 0u, 0u, nullptr);
++        if (tick == to + 1u)
++            std::fflush(vu1SnapFile());
++    }
++}
++
+ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
+ {
+     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
+@@ -471,7 +661,10 @@
+     if (requestedEnd > static_cast<uint64_t>(PS2_RAM_SIZE))
+         sizeBytes = PS2_RAM_SIZE - srcPhys;
+ 
++    g_vifTraceSrc = srcPhys;
++    g_vifTraceValid = true;
+     processVIF1Data(m_rdram + srcPhys, sizeBytes);
++    g_vifTraceValid = false;
+ }
+ 
+ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -479,6 +672,8 @@
+     const ps2x_prof::Scope profScope(ps2x_prof::Vif);
+     if (sizeBytes == 0u)
+         return;
++    if (!g_vifTraceValid)
++        vu1TraceTake(data);
+ 
+     uint32_t pos = 0;
+ 
+@@ -569,6 +764,9 @@
+                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
++            if (vu1TraceOn())
++                std::fprintf(vu1TraceFile(), "M %x %x %x %x\n", startPC, runTop, runItop, vu1TraceAddr(pos - 4u));
++            vu1Snap('M', startPC, runTop, runItop, m_vu1Data);
+             if (m_vu1MscalCallback)
+                 m_vu1MscalCallback(startPC, runTop, runItop);
+             continue;
+@@ -587,6 +785,9 @@
+                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
+             vif1_regs.stat ^= (1u << 7); // toggle DBF
+ 
++            if (vu1TraceOn())
++                std::fprintf(vu1TraceFile(), "C %x %x %x\n", runTop, runItop, vu1TraceAddr(pos - 4u));
++            vu1Snap('C', 0xFFFFFFFFu, runTop, runItop, m_vu1Data);
+             if (m_vu1MscntCallback)
+                 m_vu1MscntCallback(runTop, runItop);
+             continue;
+@@ -631,6 +832,18 @@
+                 {
+                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                     markVU1CodeModified();
++                    if (vu1SnapFile() || vu1TraceFile())
++                    {   // mesmo hash do registro de programas compilados (FNV-1a 64 da memoria de codigo inteira)
++                        uint64_t h = 0xCBF29CE484222325ull;
++                        for (uint32_t i = 0; i < PS2_VU1_CODE_SIZE; ++i)
++                        {
++                            h ^= m_vu1Code[i];
++                            h *= 0x100000001B3ull;
++                        }
++                        g_vu1ProgHash = h;
++                        if (vu1TraceOn())
++                            std::fprintf(vu1TraceFile(), "P %016llx %x %x %x\n", (unsigned long long)h, destAddr, copyBytes, vu1TraceAddr(pos - 4u));
++                    }
+                 }
+             }
+             pos += mpgBytes;
+@@ -650,6 +863,7 @@
+ 
+             if (qwCount > 0)
+             {
++                vu1SnapDirect(data + pos, qwCount * 16u); // R2 fase 1 (diagnostico): registradores do GS por lote
+                 const bool directHl = (opcode == VIF_DIRECTHL);
+                 uint32_t imageQw = 0u;
+                 if (m_vif1PendingPath2ImageQwc != 0u)
+@@ -698,6 +912,8 @@
+         }
+         else if ((opcode & 0x60) == 0x60)
+         {
++            if (vu1TraceOn())
++                std::fprintf(vu1TraceFile(), "U %x %x %x %x %x\n", opcode, num, imm, vu1TraceAddr(pos - 4u), vu1TraceAddr(pos));
+             uint8_t vn = (opcode >> 2) & 0x3;
+             uint8_t vl = opcode & 0x3;
+             const bool maskEnable = (opcode & 0x10u) != 0u;

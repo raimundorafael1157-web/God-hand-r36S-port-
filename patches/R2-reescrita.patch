@@ -1,0 +1,526 @@
+--- a/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime/ee_scheduler.h"
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
++#include "ps2_guest_profile.h" // R2: PS2X_GUEST_PROFILE (funcoes quentes do jogo)
+ 
+ #include "ps2_log.h"
+ #include "ps2_runtime_macros.h"
+@@ -503,6 +504,7 @@
+ {
+     assertExecutor();
+     m_running.store(true, std::memory_order_release);
++    ps2x_guestprof::startFromEnvironment();
+ 
+     while (!m_stopRequested.load(std::memory_order_acquire))
+     {
+@@ -691,7 +693,9 @@
+             m_guestExecuting.store(true, std::memory_order_release);
+             m_unwinding = false;
+             loadSharedVu0Random(context);
++            ps2x_guestprof::g_context.store(&context, std::memory_order_relaxed);
+             function(m_rdram, &context, &m_runtime);
++            ps2x_guestprof::g_context.store(nullptr, std::memory_order_relaxed);
+             saveSharedVu0Random(context);
+             m_guestExecuting.store(false, std::memory_order_release);
+             m_insideInterrupt = false;
+@@ -699,6 +703,7 @@
+         }
+         catch (const EeDispatcherTransfer &)
+         {
++            ps2x_guestprof::g_context.store(nullptr, std::memory_order_relaxed);
+             ++g_loopStats.transfers;
+             saveSharedVu0Random(context);
+             m_guestExecuting.store(false, std::memory_order_release);
+@@ -707,6 +712,7 @@
+         }
+         catch (...)
+         {
++            ps2x_guestprof::g_context.store(nullptr, std::memory_order_relaxed);
+             m_guestExecuting.store(false, std::memory_order_release);
+             m_transferPending = false;
+             m_running.store(false, std::memory_order_release);
+--- a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2,6 +2,7 @@
+ #include "ps2_runtime.h"
+ #include "ps2_prof.h" // RK3326 port: GameThread section markers (bench)
+ #include "ps2_module_table.h"
++#include "runtime/godhand_nativas.h" // R2: funcoes quentes do jogo reescritas (PS2X_NATIVAS, PS2X_DIFFTEST)
+ #include "runtime/ps2_save_state.h"
+ #include "runtime/ps2_pnach.h"
+ #include "runtime/ps2_game_menu.h"
+@@ -2985,6 +2986,7 @@
+     ps2_stubs::resetAudioStubState();
+     ps2_stubs::resetMpegStubState();
+     initializeEeKernelState(m_memory.getRDRAM());
++    godhand_nativas::instalar(*this); // a tabela do jogo ja esta completa aqui
+     m_cpuContext.r[4] = _mm_setzero_si128();
+     m_cpuContext.r[5] = _mm_setzero_si128();
+     m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));
+--- a/runtime/ps2xRuntime/include/ps2_guest_profile.h
++++ b/runtime/ps2xRuntime/include/ps2_guest_profile.h
+@@ -0,0 +1,93 @@
++#pragma once
++
++// Reescrita das funcoes quentes (R2, 30/11): perfil por amostragem do codigo do jogo. PS2X_GUEST_PROFILE=<arquivo>:
++// uma thread le 1000 vezes por segundo o pc e o ra do contexto do EE que esta rodando (nulo: o EE nao roda codigo do
++// jogo) e, com PS2X_PROF=2, a secao do ps2_prof em que a GameThread esta (ee, vu1, gif, vif, gs-wait...). A cada 5 s
++// reescreve <arquivo> com linhas "pc ra n_secao0 ... n_secaoN"; tools/reescrita/perfil_funcoes.py da os nomes.
++// PS2X_GUEST_PROFILE_START=<s>: comeca depois de tantos segundos. Ideia do PS2X_PROFILE do Celosia (GPL-3.0).
++// A leitura do contexto e sem sincronizacao (amostragem: um valor de um instante proximo basta).
++
++#include "ps2_prof.h"
++#include "ps2_runtime.h"
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#if defined(__linux__)
++#include <pthread.h>
++#endif
++
++namespace ps2x_guestprof
++{
++    inline std::atomic<const R5900Context *> g_context{nullptr};
++
++    inline void startFromEnvironment()
++    {
++        static std::once_flag once;
++        std::call_once(once, []
++        {
++            const char *path = std::getenv("PS2X_GUEST_PROFILE");
++            if (!path || !*path)
++                return;
++            const char *startText = std::getenv("PS2X_GUEST_PROFILE_START");
++            const double startAfter = startText ? std::atof(startText) : 0.0;
++            std::fprintf(stderr, "[guest-prof] amostrando o EE em %s (a partir de %.0f s; secoes com PS2X_PROF=2)\n", path, startAfter);
++            std::thread([file = std::string(path), startAfter]
++            {
++#if defined(__linux__)
++                pthread_setname_np(pthread_self(), "GuestProfiler");
++#endif
++                std::this_thread::sleep_for(std::chrono::duration<double>(startAfter));
++                constexpr int kSections = ps2x_prof::Count + 1; // a ultima: secao desconhecida (PS2X_PROF desligado)
++                std::unordered_map<uint64_t, std::array<uint32_t, kSections>> samples;
++                uint64_t total = 0u, idle = 0u;
++                auto lastWrite = std::chrono::steady_clock::now();
++                for (;;)
++                {
++                    std::this_thread::sleep_for(std::chrono::microseconds(1000));
++                    ++total;
++                    const R5900Context *ctx = g_context.load(std::memory_order_relaxed);
++                    if (!ctx)
++                        ++idle;
++                    else
++                    {
++                        const uint32_t pc = ctx->pc;
++                        uint32_t ra = 0u;
++                        std::memcpy(&ra, &ctx->r[31], 4);
++                        const int section = ps2x_prof::g_game.active.load(std::memory_order_relaxed)
++                                                ? static_cast<int>(ps2x_prof::g_game.current.load(std::memory_order_relaxed))
++                                                : ps2x_prof::Count;
++                        auto &row = samples[(static_cast<uint64_t>(pc) << 32) | ra];
++                        ++row[section < kSections ? section : ps2x_prof::Count];
++                    }
++                    const auto now = std::chrono::steady_clock::now();
++                    if (now - lastWrite < std::chrono::seconds(5))
++                        continue;
++                    lastWrite = now;
++                    if (std::FILE *f = std::fopen(file.c_str(), "w"))
++                    {
++                        std::fprintf(f, "total %llu\nidle %llu\nsections", (unsigned long long)total, (unsigned long long)idle);
++                        for (int s = 0; s < ps2x_prof::Count; ++s)
++                            std::fprintf(f, " %s", ps2x_prof::kNames[s]);
++                        std::fprintf(f, " ?\n");
++                        for (const auto &[key, row] : samples)
++                        {
++                            std::fprintf(f, "%08x %08x", static_cast<uint32_t>(key >> 32), static_cast<uint32_t>(key));
++                            for (int s = 0; s < kSections; ++s)
++                                std::fprintf(f, " %u", row[s]);
++                            std::fputc('\n', f);
++                        }
++                        std::fclose(f);
++                    }
++                }
++            }).detach();
++        });
++    }
++}
+--- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
++++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++// Reescrita das funcoes quentes do God Hand (docs/reescrita/plano.md, decidido em 30/11).
++//
++// Funcoes do jogo reescritas a mao em C++ entram no lugar das recompiladas, pelo endereco, na tabela de despacho
++// (PS2Runtime::registerFunction). A lista fica em src/lib/Kernel/godhand_nativas/nativas.cpp.
++//
++//   PS2X_NATIVAS=1                 liga as funcoes nativas (desligadas por padrao ate cada uma ser provada)
++//   PS2X_NATIVAS_SKIP=nome,nome    deixa essas de fora (seguem recompiladas)
++//   PS2X_DIFFTEST=all | nome,nome  teste diferencial: na chamada testada, a nativa roda primeiro sobre o estado vivo; o
++//                                  resultado dela (registradores, 32 MB de RAM e scratchpad) fica guardado; o estado
++//                                  volta e a recompilada roda (o jogo segue com o resultado dela). Compara o retorno
++//                                  (v0, v1, f0), os registradores que a funcao preserva (s0-s7, gp, sp, fp, ra), o pc,
++//                                  o VU0 (vf, ACC, Q, P, I, vi) e cada byte da memoria.
++//   PS2X_DIFFTEST_FIRST=<n>        testa todas as chamadas ate n (padrao 200), depois uma a cada
++//   PS2X_DIFFTEST_EVERY=<n>        n (padrao 1000): cada teste copia 32 MB duas vezes
++//   PS2X_DIFFTEST_ALLREGS=1        compara tambem todos os outros GPRs, FPRs, HI/LO e as flags do VU0
++//
++// Uma chamada em que a recompilada parou no meio (o agendador pediu: volta depois pelo mesmo pc) ou em que a nativa
++// lancou excecao nao e comparada ("abandonada"). A ideia do teste vem do SOTC_DIFFTEST do Celosia (GPL-3.0,
++// amarqs182/celosia); o codigo e nosso.
++
++class PS2Runtime;
++
++namespace godhand_nativas
++{
++    // Coloca as nativas na tabela (chamado em PS2Runtime::run, com a tabela do jogo ja completa).
++    void instalar(PS2Runtime &runtime);
++}
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++// As funcoes nativas do God Hand (uma declaracao por funcao; a tabela fica em nativas.cpp).
++// Convencao: nat_<nome do codigo gerado>. Cada uma deixa o estado exatamente como a recompilada deixaria: os mesmos
++// registradores (incluindo temporarios do VU0 que ela usa), a mesma memoria e pc = ra no fim.
++
++#include <cstdint>
++
++struct R5900Context;
++class PS2Runtime;
++
++namespace godhand_nativas
++{
++    // nativas_vu0.cpp: biblioteca matematica do SDK (VU0 em modo macro)
++    void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++}
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+@@ -0,0 +1,258 @@
++// Reescrita das funcoes quentes do God Hand: registro das funcoes nativas e teste diferencial.
++// Ver include/runtime/godhand_nativas.h e docs/reescrita/plano.md.
++
++#include "runtime/godhand_nativas.h"
++#include "godhand_nativas_lista.h"
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++#include "runtime/ps2_memory.h"
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        struct Nativa
++        {
++            uint32_t endereco;
++            const char *nome;
++            PS2Runtime::RecompiledFunction nativa;
++            PS2Runtime::RecompiledFunction original = nullptr;
++            uint64_t chamadas = 0u, checadas = 0u, iguais = 0u, diferentes = 0u, abandonadas = 0u;
++            int mostradas = 0;
++        };
++
++        // A lista. Cada linha: endereco da funcao no jogo, nome (o do codigo gerado), a nativa.
++        Nativa g_lista[] = {
++            {0x0030A2E0u, "sceVu0MulMatrix", &nat_sceVu0MulMatrix},
++        };
++        constexpr size_t kTotal = sizeof(g_lista) / sizeof(g_lista[0]);
++
++        bool g_allRegs = false;
++        uint64_t g_first = 200u, g_every = 1000u;
++
++        bool nomeNaLista(const char *lista, const char *nome)
++        {
++            if (!lista || !*lista)
++                return false;
++            if (std::strcmp(lista, "all") == 0)
++                return true;
++            const std::string l = std::string(",") + lista + ",";
++            return l.find(std::string(",") + nome + ",") != std::string::npos;
++        }
++
++        bool igual128(const void *a, const void *b) { return std::memcmp(a, b, 16) == 0; }
++
++        // Compara o resultado da nativa (n) com o da recompilada (o); escreve o primeiro motivo em `motivo`.
++        bool compararContexto(const R5900Context &n, const R5900Context &o, char *motivo, size_t tam)
++        {
++            static const int kPreservados[] = {2, 3, 16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31};
++            for (int r = 1; r < 32; ++r)
++            {
++                bool olhar = g_allRegs;
++                for (int p : kPreservados)
++                    olhar = olhar || p == r;
++                if (olhar && !igual128(&n.r[r], &o.r[r]))
++                {
++                    uint32_t a[4], b[4];
++                    std::memcpy(a, &n.r[r], 16);
++                    std::memcpy(b, &o.r[r], 16);
++                    std::snprintf(motivo, tam, "r%d nativa %08x_%08x recompilada %08x_%08x", r, a[1], a[0], b[1], b[0]);
++                    return false;
++                }
++            }
++            if (n.pc != o.pc)
++            {
++                std::snprintf(motivo, tam, "pc nativa %08x recompilada %08x", n.pc, o.pc);
++                return false;
++            }
++            for (int i = 0; i < 32; ++i)
++            {
++                const bool olhar = g_allRegs || i == 0;
++                if (olhar && std::memcmp(&n.f[i], &o.f[i], 4) != 0)
++                {
++                    std::snprintf(motivo, tam, "f%d nativa %g recompilada %g", i, n.f[i], o.f[i]);
++                    return false;
++                }
++            }
++            for (int i = 0; i < 32; ++i)
++                if (!igual128(&n.vu0_vf[i], &o.vu0_vf[i]))
++                {
++                    std::snprintf(motivo, tam, "vf%d", i);
++                    return false;
++                }
++            if (!igual128(&n.vu0_acc, &o.vu0_acc) || std::memcmp(&n.vu0_q, &o.vu0_q, 4) != 0 || std::memcmp(&n.vu0_p, &o.vu0_p, 4) != 0 ||
++                std::memcmp(&n.vu0_i, &o.vu0_i, 4) != 0 || std::memcmp(n.vi, o.vi, sizeof(n.vi)) != 0)
++            {
++                std::snprintf(motivo, tam, "VU0 (ACC, Q, P, I ou vi)");
++                return false;
++            }
++            if (g_allRegs)
++            {
++                if (n.hi != o.hi || n.lo != o.lo || n.hi1 != o.hi1 || n.lo1 != o.lo1 || n.sa != o.sa || n.fcr31 != o.fcr31 ||
++                    n.vu0_status != o.vu0_status || n.vu0_mac_flags != o.vu0_mac_flags || n.vu0_clip_flags != o.vu0_clip_flags)
++                {
++                    std::snprintf(motivo, tam, "HI/LO/SA/FCR31 ou flags do VU0");
++                    return false;
++                }
++            }
++            return true;
++        }
++
++        void relatorio(const Nativa &n)
++        {
++            std::fprintf(stderr, "[nativas] %s @%08x: chamadas %llu checadas %llu iguais %llu DIFERENTES %llu abandonadas %llu\n", n.nome, n.endereco,
++                         (unsigned long long)n.chamadas, (unsigned long long)n.checadas, (unsigned long long)n.iguais,
++                         (unsigned long long)n.diferentes, (unsigned long long)n.abandonadas);
++        }
++
++        void relatorioAs10s();
++
++        void chamadaChecada(Nativa &n, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            ++n.chamadas;
++            const bool agora = n.chamadas <= g_first || (n.chamadas % g_every) == 0u;
++            if (!agora)
++            {
++                n.nativa(rdram, ctx, runtime);
++                if ((n.chamadas & 4095u) == 0u)
++                    relatorioAs10s();
++                return;
++            }
++            static std::vector<uint8_t> ramAntes, ramNativa, spAntes, spNativa;
++            uint8_t *sp = runtime->memory().getScratchpad();
++            const R5900Context antes = *ctx;
++            ramAntes.assign(rdram, rdram + PS2_RAM_SIZE);
++            spAntes.assign(sp, sp + PS2_SCRATCHPAD_SIZE);
++            bool nativaOk = true;
++            try
++            {
++                n.nativa(rdram, ctx, runtime);
++            }
++            catch (...)
++            {
++                nativaOk = false;
++            }
++            const R5900Context daNativa = *ctx;
++            ramNativa.assign(rdram, rdram + PS2_RAM_SIZE);
++            spNativa.assign(sp, sp + PS2_SCRATCHPAD_SIZE);
++            // volta ao estado de antes; a recompilada roda e o jogo segue com o resultado dela
++            std::memcpy(rdram, ramAntes.data(), PS2_RAM_SIZE);
++            std::memcpy(sp, spAntes.data(), PS2_SCRATCHPAD_SIZE);
++            *ctx = antes;
++            n.original(rdram, ctx, runtime);
++            const uint32_t retorno = GPR_U32((&antes), 31);
++            if (!nativaOk || ctx->pc != retorno)
++            {
++                ++n.abandonadas;
++            }
++            else
++            {
++                ++n.checadas;
++                char motivo[160] = "";
++                bool ok = compararContexto(daNativa, *ctx, motivo, sizeof(motivo));
++                if (ok && std::memcmp(ramNativa.data(), rdram, PS2_RAM_SIZE) != 0)
++                {
++                    size_t primeiro = 0u, quantos = 0u;
++                    for (size_t i = 0; i < PS2_RAM_SIZE; ++i)
++                        if (ramNativa[i] != rdram[i])
++                        {
++                            if (quantos++ == 0u)
++                                primeiro = i;
++                        }
++                    std::snprintf(motivo, sizeof(motivo), "RAM: %zu bytes diferentes, o primeiro em %08zx (nativa %02x recompilada %02x)", quantos,
++                                  primeiro, ramNativa[primeiro], rdram[primeiro]);
++                    ok = false;
++                }
++                if (ok && std::memcmp(spNativa.data(), sp, PS2_SCRATCHPAD_SIZE) != 0)
++                {
++                    std::snprintf(motivo, sizeof(motivo), "scratchpad");
++                    ok = false;
++                }
++                if (ok)
++                    ++n.iguais;
++                else
++                {
++                    ++n.diferentes;
++                    if (n.mostradas < 12)
++                    {
++                        ++n.mostradas;
++                        uint32_t a[4];
++                        std::fprintf(stderr, "[nativas] %s DIFERENTE na chamada %llu: %s | a0 %08x a1 %08x a2 %08x a3 %08x ra %08x\n", n.nome,
++                                     (unsigned long long)n.chamadas, motivo, GPR_U32((&antes), 4), GPR_U32((&antes), 5), GPR_U32((&antes), 6),
++                                     GPR_U32((&antes), 7), GPR_U32((&antes), 31));
++                        (void)a;
++                    }
++                }
++            }
++            relatorioAs10s();
++        }
++
++        void relatorioAs10s()
++        {
++            static auto ultimo = std::chrono::steady_clock::now();
++            const auto agora = std::chrono::steady_clock::now();
++            if (agora - ultimo < std::chrono::seconds(10))
++                return;
++            ultimo = agora;
++            for (const Nativa &n : g_lista)
++                if (n.original)
++                    relatorio(n);
++        }
++
++        template <size_t I>
++        void trampolim(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            chamadaChecada(g_lista[I], rdram, ctx, runtime);
++        }
++
++        template <size_t... I>
++        constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(I)> trampolins(std::index_sequence<I...>)
++        {
++            return {&trampolim<I>...};
++        }
++    }
++
++    void instalar(PS2Runtime &runtime)
++    {
++        const char *liga = std::getenv("PS2X_NATIVAS");
++        const char *diff = std::getenv("PS2X_DIFFTEST");
++        if (!(liga && *liga == '1') && !(diff && *diff))
++            return;
++        const char *skip = std::getenv("PS2X_NATIVAS_SKIP");
++        if (const char *v = std::getenv("PS2X_DIFFTEST_FIRST"))
++            g_first = std::strtoull(v, nullptr, 0);
++        if (const char *v = std::getenv("PS2X_DIFFTEST_EVERY"))
++            g_every = std::max<uint64_t>(1u, std::strtoull(v, nullptr, 0));
++        g_allRegs = std::getenv("PS2X_DIFFTEST_ALLREGS") != nullptr;
++        static const auto kTrampolins = trampolins(std::make_index_sequence<kTotal>{});
++        int ligadas = 0, testadas = 0;
++        for (size_t i = 0; i < kTotal; ++i)
++        {
++            Nativa &n = g_lista[i];
++            if (nomeNaLista(skip, n.nome))
++                continue;
++            n.original = runtime.lookupFunction(n.endereco);
++            if (!n.original)
++            {
++                std::fprintf(stderr, "[nativas] %s @%08x: sem funcao recompilada nesse endereco, fica de fora\n", n.nome, n.endereco);
++                continue;
++            }
++            const bool testar = nomeNaLista(diff, n.nome);
++            runtime.registerFunction(n.endereco, testar ? kTrampolins[i] : n.nativa);
++            ++ligadas;
++            testadas += testar ? 1 : 0;
++        }
++        std::fprintf(stderr, "[nativas] %d funcoes nativas no lugar das recompiladas (%d com teste diferencial, %zu na lista)\n", ligadas, testadas, kTotal);
++    }
++}
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+@@ -0,0 +1,54 @@
++// Funcoes nativas: biblioteca matematica do SDK (VU0 em modo macro). Mesma aritmetica do codigo gerado (PS2_VMUL,
++// PS2_VADD), sem o pc a cada instrucao, sem a checagem de excecao de overflow dos ponteiros e sem pausa no laco.
++
++#include "godhand_nativas_lista.h"
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        inline __m128 bc(__m128 v, int l)
++        {
++            switch (l)
++            {
++            case 0: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 0, 0, 0));
++            case 1: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 1, 1, 1));
++            case 2: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2));
++            default: return _mm_shuffle_ps(v, v, _MM_SHUFFLE(3, 3, 3, 3));
++            }
++        }
++    }
++
++    // sceVu0MulMatrix(a0 = destino, a1 = A, a2 = B) @0x30A2E0: destino[i] = A * B[i], i = 0..3 (linhas de 16 bytes).
++    // Recompilada: lqc2 vf4..vf7 = A; a3 = 4; laco: vf8 = B[i]; ACC = vf4*vf8.x + vf5*vf8.y + vf6*vf8.z;
++    // vf9 = ACC + vf7*vf8.w; sqc2 vf9 -> destino; a3--, a2 += 16, a0 += 16; jr ra.
++    void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t a1 = GPR_U32(ctx, 5);
++        uint32_t a0 = GPR_U32(ctx, 4), a2 = GPR_U32(ctx, 6);
++        ctx->vu0_vf[4] = _mm_castsi128_ps(READ128(ADD32(a1, 0)));
++        ctx->vu0_vf[5] = _mm_castsi128_ps(READ128(ADD32(a1, 16)));
++        ctx->vu0_vf[6] = _mm_castsi128_ps(READ128(ADD32(a1, 32)));
++        ctx->vu0_vf[7] = _mm_castsi128_ps(READ128(ADD32(a1, 48)));
++        for (int i = 0; i < 4; ++i)
++        {
++            const __m128 b = _mm_castsi128_ps(READ128(ADD32(a2, 0)));
++            ctx->vu0_vf[8] = b;
++            __m128 acc = PS2_VMUL(ctx->vu0_vf[4], bc(b, 0));
++            acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[5], bc(b, 1)));
++            acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[6], bc(b, 2)));
++            ctx->vu0_acc = acc;
++            ctx->vu0_vf[9] = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[7], bc(b, 3)));
++            WRITE128(ADD32(a0, 0), _mm_castps_si128(ctx->vu0_vf[9]));
++            a2 = ADD32(a2, 16);
++            a0 = ADD32(a0, 16);
++        }
++        SET_GPR_S32(ctx, 7, 0);
++        SET_GPR_S32(ctx, 6, static_cast<int32_t>(a2));
++        SET_GPR_S32(ctx, 4, static_cast<int32_t>(a0));
++        ctx->pc = GPR_U32(ctx, 31);
++    }
++}

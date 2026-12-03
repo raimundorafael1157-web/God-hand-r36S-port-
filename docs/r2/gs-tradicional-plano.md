@@ -482,3 +482,57 @@ Rodadas de 100 s na ordem N, S, N2; janela de velocidade de ~66–72 s a partir 
 - Verificado: base + R0-tela + cumulativo novo reconstrói a árvore byte a byte.
 - PC (medido): árvore só com o cumulativo novo, padrão N, quadro 4945 **idêntico** ao da N com WIP neutro (d3378bc5);
   verificador de GL: 0 problemas em 20 mil desenhos. Binário ARM: 65840c31 (ainda não rodou no aparelho).
+
+### Repetição da confirmação (mesmo pacote d3378bc5, outra sessão no aparelho, 29/11 noite; medido)
+| rodada | fields/s | ms/field | quadros/s | temp máx |
+|---|---|---|---|---|
+| N | 1,819 | 549,7 | 0,631 | 75,4 °C |
+| S | 1,620 | 617,5 | 0,572 | 80,0 °C |
+| N2 | 1,827 | 547,3 | 0,637 | 81,9 °C |
+
+- **Reprodutível:** N em 4 execuções = 1,824 / 1,837 / 1,819 / 1,827 → **média 1,827 fields/s (547 ms/field)**,
+  variação máxima 1,0%. S em 2 execuções = 1,619 / 1,620.
+- **Break × draw: +12,8%**, confirmado em duas sessões. Imagem idêntica e certa em todas as rodadas.
+- Detalhe: o atalho ainda imprime "~9 min no total (6 rodadas)"; texto antigo, só cosmético.
+
+## REGION_CLAMP sem o compute (PS2X_GS_RASTER_REGIONTEX=1), 29/11 noite — `patches/R2-regiontex.patch`
+- **Medido no aparelho (d3378bc5, N, 100 s):** flush do compute 39,1 s, dos quais o **motivo 1** (conflito de textura
+  no compute) soma **26,0 s** em 3.685 vezes; CLUT 10,8 s; transferências 7,6 s.
+- **Causa (medido no PC com `WHY`):** ~7/8 das primitivas que ainda vão para o compute são sprites com REGION_CLAMP
+  (`clamp 700007fc00a`, pós-processamento lendo um retângulo do próprio alvo; tpsm 1b/0/3a), motivo 8. Sem o SSBO de
+  texturas o raster não fazia REGION_CLAMP.
+- **Código:** com a chave, o fragment shader faz REGION_CLAMP/REPEAT por `texelFetch` na textura comum (modo
+  `uPool.w == 2`, mesma lógica de `wrapCoord` do caminho SSBO); o motivo 8 deixa de mandar para o compute.
+- **PC (medido, llvmpipe, 70 s):** motivo 1: 2.420 flushes (4,6 s) → 0; primitivas no compute 3.520 → 312.
+  Quadro 4945 idêntico ao do padrão. Faixa 4940–4960 (21 quadros, mesmo dump): N×N2 e G×G2 variam (máx 36 e 73
+  níveis, ≤ 0,005% > 16: não determinismo antigo); N2×G2 **21 de 21 idênticos**. Conclusão: a imagem não muda.
+- **Pacote GodHand-R2-raster-a4b55329.zip:** G (REGIONTEX), N (padrão), G2; 80 s cada, ~4,5 min. O atalho agora lê a
+  duração da linha `# DURACAO:` do run_r1.sh.
+
+### Resultado no aparelho — a4b55329 (G, N, G2; 80 s; medido)
+| rodada | fields/s | ms/field | quadros/s | quadro 4945 |
+|---|---|---|---|---|
+| G (REGIONTEX) | 1,450 | 689,7 | 0,659 | certa |
+| N (padrão) | 1,840 | 543,4 | 0,690 | certa |
+| G2 (REGIONTEX) | 1,471 | 680,0 | 0,654 | certa |
+
+- **REGIONTEX é 20% mais lento no aparelho**, apesar de o flush do compute cair de 32,8 s para 15,2 s e o motivo 1 sumir.
+- Causa (medido, contadores G × N): os sprites leem o próprio alvo, então no raster cada um grava o alvo
+  (2.427 × 60 vezes), decodifica de novo por páginas (2.937 × 779) e reinicia o desenho; desenho 17,7 s × 8,7 s,
+  conversão na CPU 18,8 s × 9,4 s. No Mali isso custa mais que o flush do compute que substituiu.
+- **Decisão:** `PS2X_GS_RASTER_REGIONTEX` fica desligado (padrão). Não entra no cumulativo; o patch fica registrado.
+- Para esses sprites valerem no raster seria preciso ler o alvo sem passar pela VRAM (cópia de região na GPU ou
+  framebuffer fetch quando a leitura é 1:1): hipótese, não testada.
+- N de novo: 1,840 (5ª execução; média das 5 = 1,830).
+
+## CLUT (PC, 29/11 noite; `patches/R2-clut.patch`, ainda não testado no aparelho)
+- `PS2X_GS_CLUTSKIP=1`: só marca a pendência quando a carga entra na fila. PC (medido): 40 mil chamadas, 27 mil na
+  fila, 12,7 mil sem pendência; flushes vazios do motivo 6: 1.610 → 219. `PS2X_GS_CLUTBAR=1`: barreira só de SSBO.
+- Imagem: faixa 4940–4960 dentro do ruído (máx 54 níveis; A/A 36–73); verificador 0 problemas.
+- Próximo: pacote com várias mudanças (controle, CLUTSKIP, CLUTBAR, as duas, repetição).
+
+## Decisão do usuário (29/11 noite): começar o renderizador nativo
+- Ciente do teto medido na Fase 0 (~6 fps na luta sem nenhum custo gráfico; IOP pode limitar em ~7 fps).
+- Fase 1 (só PC): mapear as funções de desenho do jogo (quem monta os pacotes do VIF/VU1 e o `Trans`), com o
+  amostrador e a gravação do GS; ver `docs/fase0/arquitetura-renderizador-nativo.md` e
+  `docs/fase0/viabilidade-renderizador-nativo.md`.

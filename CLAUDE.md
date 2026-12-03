@@ -11,7 +11,14 @@
   referência (`tools/ia/comparar_quadros.py`).
 - **Velocidade:** reporte **fields/s**, **ms/field** e **quadros apresentados/s** separados. Resultado do PC
   **não** é resultado do R36S.
-- **Testes no aparelho:** ~5 min no total, só a luta (o state carrega no field 4931).
+- **Testes no aparelho:** só a luta (o state carrega no field 4920). **Pacotes com várias mudanças** (decidido pelo
+  usuário em 29/11, para economizar ciclos e tokens), até **~8 min** no total:
+  - um binário com todas as mudanças da vez, cada uma atrás da própria variável e desligada por padrão;
+  - rodadas: controle (padrão atual), cada mudança sozinha, todas juntas e uma repetição da combinação (ruído A/A);
+    rodadas de 60–80 s;
+  - só entra no pacote o que já passou no PC (quadro idêntico ou dentro do ruído e `PS2X_GS_GLCHECK=1` sem problemas);
+  - mudanças que mexem no mesmo código podem interagir: vale a rodada "todas juntas"; as individuais são pista;
+  - relatório curto: uma tabela por pacote e só os detalhes do que mudou.
 - **Dados do jogo e distribuição** (decidido pelo usuário em 29/11, modelo A′; base:
   `reports/Distribuição de código recompilado.md`, que não é parecer jurídico):
   1. **Git:** dados do jogo nunca vão para o git: ISO, ELF, código gerado (`generated*`), `.state`, dumps,

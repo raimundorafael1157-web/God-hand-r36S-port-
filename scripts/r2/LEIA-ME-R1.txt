@@ -1,4 +1,4 @@
-[Atualizado: R2 raster com a correção do bloco SSBO — confirmação da velocidade. Teste: 3 rodadas de 100 s (N, S, N2), só luta, ~6 min. Traga o cartão de volta ao PC (ou mande TODOS os arquivos da pasta ENVIAR, ~15).]
+[Atualizado: R2 raster com RTTEX padrão — medição de onde o jogo gasta o tempo. Teste: 2 rodadas de 60 s (N, P2), só luta, ~3 min. Traga o cartão de volta ao PC.]
 GOD HAND R36H - TESTE R1-A (GS na GPU Mali, OpenGL ES 3.2) - PACOTE COMPLETO - EXPERIMENTAL
 
 Tudo o que o teste precisa está aqui. Só a ISO do jogo não vem (já está no cartão):
@@ -16,7 +16,7 @@ INSTALAR
 3. Ejete o cartão com segurança.
 
 RODAR
-Ports -> "GodHand - 9 GS GPU R1". Leva ~6 minutos no total.
+Ports -> "GodHand - 9 GS GPU R1". Leva ~3 minutos no total.
 Não mexa no console até voltar ao menu.
 
 MANDAR

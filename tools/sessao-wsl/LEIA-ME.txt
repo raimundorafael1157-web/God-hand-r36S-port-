@@ -1,0 +1,3 @@
+Scripts da sessao de 29-30/11 (WSL Debian, repositorio em /root/gh/repo). Servem de referencia: os caminhos sao os daquela maquina. Os principais: 68-faixa.py (faixa nativa), 81-rapida.py e 86-p-status.py (conta rapida do VU1), 91-malha.py (malha na GPU), 100-gsops.py e 102-gpuprof.py (diagnosticos), 110-perfil.py (perfil das funcoes), 114-patch-reescrita.sh e 115-cumulativo.sh (patches).
+
+Privacidade: nos scripts, os caminhos do Windows daquela maquina foram trocados por variaveis. WIN_HOME = pasta do usuario no Windows vista pelo WSL (/mnt/c/Users/<usuario>); WIN_SCRATCH = pasta de trabalho da sessao no Windows. Defina as duas antes de rodar um script que as use.

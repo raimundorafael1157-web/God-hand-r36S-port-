@@ -49,18 +49,17 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# Confirmação do ganho da N (build com a correção do bloco SSBO), ~5 min: 3 rodadas de 100 s, só luta (o state
-# carrega no field 4920; quadros 4945 e 4946 gravados). Janela de velocidade de ~70 s em cada uma (na bisseção era
-# ~20 s). Ordem N S N2 para medir também o ruído entre duas rodadas iguais (N x N2).
-#   N : flush "break" sem SSBO (o padrão), com a correção: 1,911 fields/s na bisseção
-#   S : FLUSHMODE=draw (modo da 58e8b41b), com a correção: 1,582 na bisseção
-#   N2: igual à N (ruído A/A)
-B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster PS2X_GS_RASTER_PENDDRAW=1 PS2X_GS_RASTER_COW=0"
-RODADAS="N S N2"
+# DURACAO: ~4 min no total (2 rodadas de 90 s)
+# Etapa A + reescrita das funções quentes (só medição, o jogo não muda):
+#   G: perfil das funções do jogo (PS2X_GUEST_PROFILE, seções com PS2X_PROF=2) + tempo real de trabalho do IOP
+#      (PS2X_IOP_THREAD_STATS=1). O perfil vai em r1-G-guestprof.log.
+#   D: diagnóstico da thread do GS por comando ([gs-ops], PS2X_GS_WAIT_STATS=1) e da GPU por passe
+#      ([gs-gpu-profile], PS2X_GS_GPU_PROFILE=1).
+B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
+RODADAS="G D"
 for t in $RODADAS; do mkdir -p "$DIR/dump-$t"; done
-runone N 100 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
-runone S 100 $B PS2X_GS_RASTER_FLUSHMODE=draw PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"
-runone N2 100 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
+runone G 90 $B PS2X_PROF=2 PS2X_GUEST_PROFILE="$DIR/r1-G-guestprof.log" PS2X_GUEST_PROFILE_START=30 PS2X_IOP_THREAD_STATS=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-G"
+runone D 90 $B PS2X_GS_WAIT_STATS=1 PS2X_GS_GPU_PROFILE=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-D"
 # sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
 {
     echo "== meminfo"; head -20 /proc/meminfo
@@ -74,7 +73,7 @@ runone N2 100 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
 {
     for t in $RODADAS; do
         echo "=================== $t"
-        grep -aE "State loaded|time limit|runtime exited|autoteste|gs-raster\] (raster [0-9]|decodificacoes|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gif-prof|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
+        grep -aE "State loaded|time limit|runtime exited|autoteste|gs-raster\] (raster [0-9]|decodificacoes|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
     done
     echo "=================== extensoes GL"; grep -a -m1 "extensoes" "$DIR/r1-R.log" 2>/dev/null
 } > "$DIR/r1-resumo.txt" 2>&1

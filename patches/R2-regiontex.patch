@@ -1,0 +1,77 @@
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 18:36:48.243560907 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-11-29 18:36:48.285175610 -0300
+@@ -245,6 +245,14 @@
+     GLuint rTexPool = 0u;
+     uint32_t poolWords = 0u, poolUsed = 0u;
+     uint64_t poolResets = 0u;
++    // R2: PS2X_GS_RASTER_REGIONTEX=1: REGION_CLAMP/REPEAT no caminho de textura comum (texelFetch no fragment shader),
++    // sem o SSBO; os sprites que leem um retangulo do proprio alvo deixam de ir para o compute (motivo 8).
++    static bool regionTex()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_REGIONTEX"); return e && *e == '1'; }();
++        return v;
++    }
++
+     static bool texSsbo()
+     {
+         static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_TEXSSBO"); return e && *e == '1'; }();
+@@ -476,17 +484,30 @@
+     return vec4(0.0);
+ #endif
+ }
++// uPool.w == 2 (PS2X_GS_RASTER_REGIONTEX): REGION_CLAMP/REPEAT lendo a textura comum por texelFetch
++vec4 texFetchW(ivec2 c)
++{
++    c.x = wrapCoord(c.x, uSamp.y, uPool.y, uRegion.x, uRegion.y);
++    c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
++    return texelFetch(uTex, clamp(c, ivec2(0), uPool.yz - 1), 0);
++}
++vec4 fetchT(ivec2 c)
++{
++    if (uPool.w == 2)
++        return texFetchW(c);
++    return poolFetch(c);
++}
+ vec4 sampleTex(vec2 uv)
+ {
+     if (uPool.w == 0)
+         return texture(uTex, uv);
+     vec2 t = uv * vec2(uPool.yz);
+     if (uSamp.x == 0)
+-        return poolFetch(ivec2(floor(t)));
++        return fetchT(ivec2(floor(t)));
+     t -= 0.5;
+     ivec2 i = ivec2(floor(t));
+     vec2 f = t - floor(t);
+-    return mix(mix(poolFetch(i), poolFetch(i + ivec2(1, 0)), f.x), mix(poolFetch(i + ivec2(0, 1)), poolFetch(i + ivec2(1, 1)), f.x), f.y);
++    return mix(mix(fetchT(i), fetchT(i + ivec2(1, 0)), f.x), mix(fetchT(i + ivec2(0, 1)), fetchT(i + ivec2(1, 1)), f.x), f.y);
+ }
+ uniform ivec4 uMode; // tme, tfx, tcc, fst
+ uniform ivec4 uTest; // ate, atst, aref, pass (0 todos, 1 so os que passam, 2 so os que falham)
+@@ -726,8 +747,8 @@
+             }
+             if (c.tex0.tw > 10u || c.tex0.th > 10u)
+                 return 7;
+-            if (!texSsbo() && ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u))
+-                return 8; // REGION_CLAMP/REPEAT (o modo SSBO faz no shader)
++            if (!texSsbo() && !regionTex() && ((c.clamp & 3u) > 1u || ((c.clamp >> 2) & 3u) > 1u))
++                return 8; // REGION_CLAMP/REPEAT (o modo SSBO e o REGIONTEX fazem no shader)
+         }
+         return -1;
+     }
+@@ -1634,7 +1655,13 @@
+         }
+         else if (r.mode[0])
+         {
+-            gl().Uniform4i(rDrawLoc[6], 0, 1, 1, 0);
++            const bool region = regionTex() && (r.wrapS > 1u || r.wrapT > 1u);
++            gl().Uniform4i(rDrawLoc[6], 0, static_cast<GLint>(r.texW), static_cast<GLint>(r.texH), region ? 2 : 0);
++            if (region)
++            {
++                gl().Uniform4i(rDrawLoc[7], r.linear ? 1 : 0, static_cast<GLint>(r.wrapS), static_cast<GLint>(r.wrapT), 0);
++                gl().Uniform4i(rDrawLoc[8], r.reg[0], r.reg[1], r.reg[2], r.reg[3]);
++            }
+             gl().ActiveTexture(kTexture0);
+             gl().BindTexture(kTexture2D, r.tex);
+             const GLenum filter = r.linear ? kLinear : kNearest;

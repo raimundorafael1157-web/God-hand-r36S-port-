@@ -1,0 +1,74 @@
+diff -ru r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp novo/r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
+--- r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 18:59:11.177501780 -0300
++++ r1tree/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-11-29 18:59:11.218089180 -0300
+@@ -1943,7 +1943,11 @@
+             const GLuint profClut = profBegin();
+             g.DispatchCompute(static_cast<GLuint>(clutOps.size()), 1u, 1u);
+             profEnd(ProfClut, profClut);
+-            barrier();
++            static const bool clutBar = [] { const char *v = std::getenv("PS2X_GS_CLUTBAR"); return v && *v == '1'; }();
++            if (clutBar)
++                g.MemBarrier(0x00002000u); // GL_SHADER_STORAGE_BARRIER_BIT: a CLUT so e lida por SSBO
++            else
++                barrier();
+             stats.clutLoads += clutOps.size();
+         }
+         clutOps.clear();
+@@ -2666,6 +2670,7 @@
+         }
+     }
+ 
++    uint64_t clutOpsQueued = 0u, clutCalls = 0u, clutSkipped = 0u;
+     void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+     {
+         if (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm))
+@@ -2719,6 +2724,7 @@
+         clutKey = key;
+         clutKeyValid = true;
+         clutSourcePages = source;
++        ++clutOpsQueued; // R2 (PS2X_GS_CLUTSKIP): a carga entrou na fila
+         if (clutOps.empty())
+             clutWriters.fill(0xFFFFu);
+         {
+@@ -3932,7 +3938,9 @@
+ 
+ void GSGpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
+-    if (m_impl->rasterReady && m_impl->rasterMode)
++    static const bool clutSkip = [] { const char *v = std::getenv("PS2X_GS_CLUTSKIP"); return v && *v == '1'; }();
++    const bool rasterClut = m_impl->rasterReady && m_impl->rasterMode;
++    if (rasterClut && !clutSkip)
+     {   // R2: a carga da CLUT le a VRAM em CBP; escreve o alvo de volta so se ele cobre essas paginas
+         std::bitset<kPages> src;
+         markPages(src, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), 0, 0, 15, 15);
+@@ -3960,7 +3968,30 @@
+             d.flushBatch();
+     }
+     if (d.ensure())
++    {
++        const uint64_t before = d.clutOpsQueued;
++        ++d.clutCalls;
+         d.loadClut(tex0, texclut);
++        if (rasterClut && clutSkip)
++        {   // R2 (PS2X_GS_CLUTSKIP): so a carga que entrou na fila marca a pendencia (o dispatch so roda no proximo
++            // flush, entao gravar o alvo aqui ainda vem antes dele na ordem do GL)
++            if (d.clutOpsQueued != before)
++            {
++                std::bitset<kPages> src;
++                markPages(src, tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), 0, 0, 15, 15);
++                if ((src & d.rtPages).any())
++                    d.rasterStore();
++                d.rasterClutPending = true;
++                ++d.pendingEpoch;
++                d.pendingPages |= src;
++            }
++            else
++                ++d.clutSkipped;
++            if ((d.clutCalls % 20000u) == 0u)
++                std::fprintf(stderr, "[gs-clut] cargas: %llu chamadas, %llu na fila, %llu sem pendencia (CLUTSKIP)\n",
++                             (unsigned long long)d.clutCalls, (unsigned long long)d.clutOpsQueued, (unsigned long long)d.clutSkipped);
++        }
++    }
+ }
+ 
+ void GSGpuBackend::BeginTransfer(const GSTransferCommand &command)
