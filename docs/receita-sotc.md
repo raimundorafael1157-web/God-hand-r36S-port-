@@ -205,3 +205,27 @@ assíncrono passa por `processVIF1Data`. Cada MSCAL/MSCNT chama `m_vu1.execute/r
   - lotes juntos num desenho só;
   - o VU1 parar de fazer a conta (hoje ele ainda roda a exata);
   - o leitor no lugar da cópia e do VIF.
+
+### Passo 3c: lotes de malha juntos no mesmo desenho (03/12; `PS2X_NATIVO_JUNTA=1`; mesmo patch)
+- **Medido no PC** (`PS2X_GS_RASTER_RUNWHY=1`):
+  - **Antes:** 74,4% dos lotes do cd8f já entravam no run anterior (mesmo estado, mesmo desenho). Dos que abriam run
+    novo, 11.333 eram por "pendência" (upload de CLUT ou textura no meio) e 2.635 por serem o primeiro depois de um
+    flush.
+  - **Mudança:** o lote de malha não fecha o run na pendência. O próximo pedido comum ainda fecha.
+  - **Depois:** runs novos por lote caíram de 25,6% para **20,2%**. O resto é textura que muda de verdade (8.331)
+    ou o primeiro run do flush.
+- **Imagem:** quadro 4945 **idêntico** ao do modo sem junção (0 pixels). `GLCHECK`: 0 problemas.
+
+### Passo 3d: o VU1 para de fazer a conta do lote (03/12; `PS2X_NATIVO_SEMVU=1`; mesmo patch)
+- **Código:** com o lote na GPU, o VU1 roda a conta exata só nos **4 últimos** vértices, e os outros são pulados. O
+  estado final depende só deles: telas nos qwords 20 e 21, clip dos últimos 4 e registradores.
+- **Conferência** (`PS2X_NATIVO_SEMVU_CHECK=1`; medido no PC, 40.960 lotes): vf, vi, ACC, Q/P/I, clip, MAC e a
+  memória fora da saída do lote são **idênticos em todos**. Difere só o status acumulado (sticky) dos vértices pulados,
+  e nenhum dos 4 programas do VU1 da luta lê ou escreve esse status: 0 FSAND/FSEQ/FSOR/FSSET (código, varrido com
+  `PS2X_VU1_FSCAN=1`). Que o EE também não lê é **hipótese**.
+- **Medido no PC, tudo junto** (`CD8F` + `JUNTA` + `SEMVU`):
+  - quadro 4945 contra o padrão: 0,06% dos pixels diferem, no máximo 9; contra a referência, 0,097% acima de 16,
+    igual ao padrão;
+  - `GLCHECK`: 0 problemas;
+  - conta do VU1 (todos os programas nativos): 6,92 → **5,30 µs por chamada**.
+  O PC é limitado pelo GS (a entrega ao GS espera a fila), então o tempo total só vale medido no aparelho.
