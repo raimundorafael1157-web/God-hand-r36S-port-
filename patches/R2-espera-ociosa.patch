@@ -1,0 +1,115 @@
+diff -ruN a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
+--- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:13:45.939235024 +0000
++++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:13:45.913812358 +0000
+@@ -26,4 +26,6 @@
+ {
+     // Coloca as nativas na tabela (chamado em PS2Runtime::run, com a tabela do jogo ja completa).
+     void instalar(PS2Runtime &runtime);
++    // espera_ociosa.cpp: PS2X_ESPERA_OCIOSA=1, a main dorme ate o vblank em vez de girar (fase 1 do plano do Celosia)
++    void instalarEsperaOciosa(PS2Runtime &runtime);
+ }
+diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp	2026-12-03 19:13:45.917660720 +0000
+@@ -0,0 +1,90 @@
++// Fase 1 do plano do Celosia (docs/native_port_plan.md do amarqs182/celosia, GPL-3.0): "no core spun by the idle loop".
++// No SotC o laco ocioso era a thread idle do jogo; o EeScheduler::idleWait deles dorme ate o proximo evento em vez de
++// girar. No God Hand quem gira e a propria main (func_0030AC40): em 0x30AD98-0x30ADAC ela chama func_002B4BC0 (o servico
++// do middleware) e confere o contador de vblank em 0x753D80 contra o alvo em s0+0x570, sem parar, ate o alvo chegar.
++// O mesmo em 0x30ADD8-0x30ADEC, com o alvo no byte em s0+0x569 (o laco que gira na luta, medido no PC).
++//
++// Adaptacao: func_002B4BC0 passa por aqui. Ela roda igual (a recompilada); se quem chamou foi um desses lacos
++// e o contador ainda nao chegou ao alvo, a thread do jogo dorme ate o proximo vblank (eeWaitVSyncTicks, o mesmo caminho
++// da syscall de espera de vblank) e volta no jal do laco: chama o servico de novo e confere outra vez, como o laco faria.
++//
++//   PS2X_ESPERA_OCIOSA=1   liga (desligada por padrao)
++
++#include "runtime/godhand_nativas.h"
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        constexpr uint32_t kServico = 0x002B4BC0u;    // func_002B4BC0
++        // os dois lacos da main que chamam o servico e conferem o contador de vblank
++        constexpr uint32_t kInicioLaco1 = 0x0030AD98u, kRetornoLaco1 = 0x0030ADA0u;
++        constexpr uint32_t kInicioLaco2 = 0x0030ADD8u, kRetornoLaco2 = 0x0030ADE0u;
++        constexpr uint32_t kContador = 0x00753D80u; // lw $v0, 0x3D80($s1), s1 = 0x750000
++
++        PS2Runtime::RecompiledFunction g_original = nullptr;
++        std::atomic<uint64_t> g_voltas{0}, g_esperas{0};
++
++        void relatorio()
++        {
++            static auto ultimo = std::chrono::steady_clock::now();
++            const auto agora = std::chrono::steady_clock::now();
++            if (agora - ultimo < std::chrono::seconds(10))
++                return;
++            ultimo = agora;
++            std::fprintf(stderr, "[espera-ociosa] voltas do laco %llu, esperas de vblank %llu (ultimos 10 s)\n",
++                         (unsigned long long)g_voltas.exchange(0), (unsigned long long)g_esperas.exchange(0));
++        }
++
++        void servicoComEspera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            const uint32_t ra = GPR_U32(ctx, 31);
++            g_original(rdram, ctx, runtime);
++            if (ctx->pc != ra) // a recompilada parou no meio (o agendador pediu): volta depois pelo mesmo pc
++                return;
++            uint32_t alvo, inicio;
++            if (ra == kRetornoLaco1) // 0x30AD98: espera o contador chegar ao alvo em s0+0x570 (palavra)
++            {
++                alvo = READ32(ADD32(GPR_U32(ctx, 16), 0x570u));
++                inicio = kInicioLaco1;
++            }
++            else if (ra == kRetornoLaco2) // 0x30ADD8: espera o contador chegar ao byte em s0+0x569
++            {
++                alvo = READ8(ADD32(GPR_U32(ctx, 16), 0x569u));
++                inicio = kInicioLaco2;
++            }
++            else
++                return; // outra chamada do servico: segue igual
++            g_voltas.fetch_add(1, std::memory_order_relaxed);
++            relatorio();
++            if (READ32(kContador) < alvo)
++            {
++                g_esperas.fetch_add(1, std::memory_order_relaxed);
++                runtime->eeWaitVSyncTicks(1u, inicio); // nao volta: a thread dorme e retoma no jal do laco
++            }
++        }
++    }
++
++    void instalarEsperaOciosa(PS2Runtime &runtime)
++    {
++        const char *v = std::getenv("PS2X_ESPERA_OCIOSA");
++        if (!(v && *v == '1'))
++            return;
++        g_original = runtime.lookupFunction(kServico);
++        if (!g_original)
++        {
++            std::fprintf(stderr, "[espera-ociosa] sem func_002B4BC0 na tabela, desligada\n");
++            return;
++        }
++        runtime.registerFunction(kServico, &servicoComEspera);
++        std::fprintf(stderr, "[espera-ociosa] ligada: a main dorme ate o vblank em vez de girar em 0x30AD98\n");
++    }
++}
+diff -ruN a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-03 19:13:45.939629007 +0000
++++ b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp	2026-12-03 19:13:45.915578661 +0000
+@@ -2987,6 +2987,7 @@
+     ps2_stubs::resetMpegStubState();
+     initializeEeKernelState(m_memory.getRDRAM());
+     godhand_nativas::instalar(*this); // a tabela do jogo ja esta completa aqui
++    godhand_nativas::instalarEsperaOciosa(*this);
+     m_cpuContext.r[4] = _mm_setzero_si128();
+     m_cpuContext.r[5] = _mm_setzero_si128();
+     m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));

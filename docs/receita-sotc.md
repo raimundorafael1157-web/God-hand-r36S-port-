@@ -35,3 +35,20 @@ Fonte: `research_notes/Shadow of the Colossus no R36S/`, `research_notes/Ports d
 - Imagem primeiro (field 4945).
 - Cada mudança atrás de variável, desligada por padrão, até passar no aparelho.
 - Pacotes com várias mudanças.
+
+## Fase 1 do plano do Celosia: a main não gira no laço de espera (03/12)
+- **O que eles fizeram (terceiros, `docs/native_port_plan.md` do Celosia):** "no core spun by SotC's idle loop", e
+  depois medir a thread do jogo sozinha. O `EeScheduler::idleWait` deles dorme até o próximo evento.
+- **No God Hand (código):** quem gira é a própria `main` (`func_0030AC40`), em dois laços que chamam `func_002B4BC0`
+  (serviço do middleware) e conferem o contador de vblank em `0x753D80`:
+  - 0x30AD98: alvo na palavra em `s0+0x570`;
+  - 0x30ADD8: alvo no byte em `s0+0x569`. É o que gira na luta.
+- **Adaptação (`PS2X_ESPERA_OCIOSA=1`, `patches/R2-espera-ociosa.patch`, desligada por padrão):** o serviço roda
+  igual. Se o contador ainda não chegou ao alvo, a thread do jogo dorme até o próximo vblank (`eeWaitVSyncTicks`) e
+  volta no `jal` do laço.
+- **PC (medido, 100 s, rodadas em paralelo):**
+  - quadro 4945 **idêntico** ao padrão (0 pixels diferentes);
+  - `func_0030AC40` + `func_002B4BC0` saíram do perfil (eram 25% do tempo próprio do jogo);
+  - ~3,5 esperas de vblank por segundo.
+  - O PC é limitado pelo GS (90% da GameThread esperando o GS), então fields/s no PC não mostram o ganho. Quem mede é o aparelho.
+- **Pacote GodHand-R2-raster-d7bbcc71.zip** (~6,5 min): N, E, EC (E + cache de texturas), N2, E2, G (perfil com a espera ligada).
