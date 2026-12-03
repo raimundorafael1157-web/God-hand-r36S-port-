@@ -1,6 +1,6 @@
 diff -ruN a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
---- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:29:41.674394596 +0000
-+++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:29:41.648112427 +0000
+--- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:32:08.185169890 +0000
++++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h	2026-12-03 19:32:08.164491648 +0000
 @@ -30,4 +30,7 @@
      void instalar(PS2Runtime &runtime);
      // espera_ociosa.cpp: PS2X_ESPERA_OCIOSA=1, a main dorme ate o vblank em vez de girar (fase 1 do plano do Celosia)
@@ -11,8 +11,8 @@ diff -ruN a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2x
  }
 diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp
 --- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	2026-12-03 19:29:41.660316920 +0000
-@@ -0,0 +1,141 @@
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	2026-12-03 19:32:08.175091474 +0000
+@@ -0,0 +1,202 @@
 +// Renderizador nativo do God Hand, passo 1: o leitor da lista de desenho (docs/receita-sotc.md).
 +//
 +// Adaptado do Vif1Walker do Celosia (amarqs182/celosia, GPL-3.0, src/lib/ps2_vif1_compact.h): a cadeia de DMA do VIF1
@@ -29,6 +29,8 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <chrono>
++#include <unordered_map>
 +#include <vector>
 +
 +namespace godhand_nativas
@@ -40,7 +42,33 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +            uint32_t origem;  // endereco na RAM do EE da 1a palavra
 +            uint32_t palavras;
 +            uint32_t inicio;  // indice da 1a palavra no fluxo
++            bool ref;         // dados de um REF (fora da cadeia montada no quadro: malha, textura)
 +        };
++
++        // Cache das malhas (passo 2): cada bloco REF lido por um UNPACK, pelo endereco + tamanho, com o conteudo.
++        struct Bloco
++        {
++            uint64_t conteudo;
++            uint32_t quadro;
++        };
++        std::unordered_map<uint64_t, Bloco> g_blocos;
++        uint32_t g_quadro = 0;
++
++        inline uint64_t hashBytes(const uint8_t *p, size_t n)
++        {
++            uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
++            size_t i = 0;
++            for (; i + 8 <= n; i += 8)
++            {
++                uint64_t v;
++                std::memcpy(&v, p + i, 8);
++                h = (h ^ v) * 0xFF51AFD7ED558CCDull;
++                h ^= h >> 29;
++            }
++            for (; i < n; ++i)
++                h = (h ^ p[i]) * 0x100000001B3ull;
++            return h;
++        }
 +
 +        FILE *arquivo()
 +        {
@@ -77,10 +105,10 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +        std::vector<Trecho> trechos;
 +        trechos.reserve(40000);
 +        uint32_t total = 0;
-+        auto junta = [&](uint32_t origem, uint32_t palavras) {
++        auto junta = [&](uint32_t origem, uint32_t palavras, bool ref = false) {
 +            if (palavras == 0)
 +                return;
-+            trechos.push_back({origem, palavras, total});
++            trechos.push_back({origem, palavras, total, ref});
 +            total += palavras;
 +        };
 +        uint32_t a = tadr;
@@ -95,13 +123,13 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +            {
 +            case 1: junta(a + 16u, qwc * 4u); a = a + 16u + qwc * 16u; break;           // CNT
 +            case 2: junta(a + 16u, qwc * 4u); a = endereco; break;                     // NEXT
-+            case 3: case 4: junta(endereco, qwc * 4u); a += 16u; break;                // REF, REFS
++            case 3: case 4: junta(endereco, qwc * 4u, true); a += 16u; break;                // REF, REFS
 +            case 5: junta(a + 16u, qwc * 4u); pilha.push_back(a + 16u + qwc * 16u); a = endereco; break; // CALL
 +            case 6:                                                                    // RET
 +                junta(a + 16u, qwc * 4u);
 +                if (pilha.empty()) fim = true; else { a = pilha.back(); pilha.pop_back(); }
 +                break;
-+            case 0: junta(endereco, qwc * 4u); fim = true; break;                      // REFE
++            case 0: junta(endereco, qwc * 4u, true); fim = true; break;                      // REFE
 +            default: junta(a + 16u, qwc * 4u); fim = true; break;                      // END
 +            }
 +            if (fim)
@@ -118,6 +146,9 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +            return trechos[t].origem + (i - trechos[t].inicio) * 4u;
 +        };
 +        std::fprintf(f, "K %x %u\n", tadr, total);
++        ++g_quadro;
++        const auto t0 = std::chrono::steady_clock::now();
++        uint64_t blocos = 0, bytesRef = 0, novos = 0, mudaram = 0, iguais = 0, repetidosNoQuadro = 0;
 +        uint32_t i = 0, ultimoPrograma = 0;
 +        while (i < total)
 +        {
@@ -147,16 +178,46 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +            {
 +                const uint32_t vn = (cmd >> 2) & 3u, vl = cmd & 3u, n = num ? num : 256u;
 +                const uint32_t bits = (32u >> vl) * (vn + 1u) * n;
-+                std::fprintf(f, "U %x %x %x %x %x\n", cmd | 0x60u, num, imm, enderecoCodigo, origemDe(i));
-+                i += (bits + 31u) / 32u;
++                const uint32_t origemDados = origemDe(i);
++                std::fprintf(f, "U %x %x %x %x %x\n", cmd | 0x60u, num, imm, enderecoCodigo, origemDados);
++                const uint32_t palavrasDados = (bits + 31u) / 32u;
++                if (i < total && trechos[t].ref && i + palavrasDados <= trechos[t].inicio + trechos[t].palavras)
++                {
++                    // malha: o bloco inteiro esta num REF (fixo na RAM). Chave = endereco + tamanho; conteudo = hash.
++                    const uint32_t bytes = palavrasDados * 4u;
++                    const uint64_t chave = (uint64_t(origemDados) << 20) ^ bytes;
++                    const uint64_t h = hashBytes(rdram + (origemDados & 0x01FFFFFCu), bytes);
++                    ++blocos;
++                    bytesRef += bytes;
++                    auto it = g_blocos.find(chave);
++                    if (it == g_blocos.end())
++                    {
++                        g_blocos.emplace(chave, Bloco{h, g_quadro});
++                        ++novos;
++                    }
++                    else if (it->second.quadro == g_quadro)
++                        ++repetidosNoQuadro;
++                    else
++                    {
++                        (it->second.conteudo == h ? iguais : mudaram) += 1;
++                        it->second.conteudo = h;
++                        it->second.quadro = g_quadro;
++                    }
++                }
++                i += palavrasDados;
 +            }
 +        }
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        std::fprintf(f, "S blocos %llu KB %llu novos %llu iguais %llu mudaram %llu repetidos_no_quadro %llu ms %.3f cache %zu\n",
++                     (unsigned long long)blocos, (unsigned long long)(bytesRef / 1024u), (unsigned long long)novos,
++                     (unsigned long long)iguais, (unsigned long long)mudaram, (unsigned long long)repetidosNoQuadro, ms,
++                     g_blocos.size());
 +        std::fflush(f);
 +    }
 +}
 diff -ruN a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
---- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:29:41.675376632 +0000
-+++ b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:29:41.653814082 +0000
+--- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:32:08.185555399 +0000
++++ b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp	2026-12-03 19:32:08.169734874 +0000
 @@ -22,6 +22,7 @@
  #include <vector>
  // R2 fase 1 (captura do VIF1, ps2_vif1_interpreter.cpp)

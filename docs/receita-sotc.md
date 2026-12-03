@@ -120,3 +120,19 @@ No God Hand, cada lote de um objeto `cd8f` é:
   dos dados de cada UNPACK).
 - **Próximo:** a partir dessas linhas, montar por lote a malha (REF de posição, cor, UV; ossos), guardar uma vez e
   desenhar em GLES com as matrizes do quadro.
+
+### Passo 2a: cache das malhas (03/12; medido no PC, luta, 40 s; linha `S` do `PS2X_NATIVO_LISTA`)
+| por quadro | valor |
+|---|---|
+| blocos de malha (UNPACK de REF) | 7.351 (1.504 KB) |
+| iguais ao quadro anterior | **6.798 (92,5%)** |
+| reaproveitados no mesmo quadro (mesmo bloco desenhado de novo) | 375 (5,1%) |
+| mudam todo quadro | 178 (2,4%) |
+| blocos no cache | 7.352 (não cresce) |
+| tempo do leitor + conferência por conteúdo (PC, com o arquivo de texto) | 2,6–3,2 ms |
+
+- **Leitura (medido):** 97,6% dos blocos de malha de um quadro já estão no cache, prontos. Só ~178 blocos mudam e
+  precisariam ser convertidos de novo a cada quadro. Falta ver quais são: malha animada pela CPU (cabelo, roupa) ou
+  efeitos (hipótese).
+- O custo no R36H ainda não foi medido. A conferência por conteúdo lê os 1,5 MB todo quadro; se pesar, dá para trocar
+  por marcação de escrita na RAM.
