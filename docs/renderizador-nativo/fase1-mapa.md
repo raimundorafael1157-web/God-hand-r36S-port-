@@ -517,3 +517,20 @@ da cabeça em `*(0x754C80 + buf*0x80)` e lê o fluxo do VIF1 e o fluxo do GIF (D
   intermediário, para o GS atual.
 - Ressalvas: os dois buffers (0 e 1) e os dumps 40/41 deram a mesma lista; falta conferir em dumps mais distantes se
   a lista muda de quadro a quadro e quantos uploads repetem bytes idênticos (próxima medição).
+
+### As texturas se repetem? (03/12; medido no PC; `otwalk.py <ramdump> 0 hashes.json`)
+Mesma luta, dumps em +40, +47, +80 e +160 fields (hash BLAKE2 dos bytes de cada upload IMAGE).
+
+| comparação | uploads | KB no 1º | mesmos bytes no 2º |
+|---|---|---|---|
+| +40 → +47 | 331 | 1.866 | **100%** |
+| +40 → +80 | 331 | 1.866 | **90,1%** |
+| +80 → +160 | 323 | 1.694 | **100%** |
+| +40 → +160 | 331 | 1.866 | **90,1%** |
+
+- Dentro de um quadro: 247 uploads distintos de 331 (1.156 de 1.866 KB): **~38% dos bytes são repetidos no próprio
+  quadro**.
+- **Leitura (medido):** o jogo reenvia quase as mesmas texturas todo quadro (90–100% dos bytes iguais entre quadros).
+  Um cache por conteúdo decodificaria cada textura uma vez e reaproveitaria nos quadros seguintes.
+- **Hipótese a medir no aparelho:** quanto dos ~213 ms/field da thread do GS é decodificação/CLUT/transferência
+  desses uploads repetidos (a rodada D do pacote 68896935 tem `[gs-ops]` por comando).

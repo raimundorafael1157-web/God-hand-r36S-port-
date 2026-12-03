@@ -1,4 +1,5 @@
-import sys, struct, collections
+import sys, struct, collections, hashlib, json
+H=[]
 ram = open(sys.argv[1],'rb').read()
 OBJ = 0x754C80
 def u32(a): return struct.unpack_from('<I', ram, a & 0x1FFFFFF)[0]
@@ -67,6 +68,9 @@ while j+3<n:
             for k in range(nloop): regs[G[j+4*k+2]&0xFF]+=1
         qw['packed']+=nloop*nreg; j+=nloop*nreg*4
     elif flg==1: qw['reglist']+=(nloop*nreg+1)//2; j+=((nloop*nreg+1)//2)*4
-    else: qw['image']+=nloop; j+=nloop*4
+    else:
+        qw['image']+=nloop; H.append((hashlib.blake2b(struct.pack(f'<{nloop*4}I',*G[j:j+nloop*4])).hexdigest()[:16], nloop*16)); j+=nloop*4
 print('gif tags', dict(cnt), {k:f"{v*16/1024:.0f}KB" for k,v in qw.items()})
 print('A+D regs', {hex(k):v for k,v in regs.most_common(12)})
+
+json.dump(H, open(sys.argv[3],'w'))
