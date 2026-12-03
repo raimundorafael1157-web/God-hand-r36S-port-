@@ -11,8 +11,8 @@ diff -ruN a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2x
  }
 diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp
 --- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	1970-01-01 00:00:00.000000000 +0000
-+++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	2026-12-03 19:36:15.144960426 +0000
-@@ -0,0 +1,375 @@
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp	2026-12-03 21:54:14.582199116 +0000
+@@ -0,0 +1,376 @@
 +// Renderizador nativo do God Hand, passo 1: o leitor da lista de desenho (docs/receita-sotc.md).
 +//
 +// Adaptado do Vif1Walker do Celosia (amarqs182/celosia, GPL-3.0, src/lib/ps2_vif1_compact.h): a cadeia de DMA do VIF1
@@ -354,7 +354,8 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp 
 +                    t = tGuardado;
 +                    origemDe(i); // volta o trecho atual para a posicao dos dados
 +                }
-+                if (i < total && trechos[t].ref && i + palavrasDados <= trechos[t].inicio + trechos[t].palavras)
++                if (i < total && trechos[t].ref && i + palavrasDados <= trechos[t].inicio + trechos[t].palavras &&
++                    (origemDados & 0x01FFFFFCu) + palavrasDados * 4u <= 0x02000000u) // dentro dos 32 MB da RAM
 +                {
 +                    // malha: o bloco inteiro esta num REF (fixo na RAM). Chave = endereco + tamanho; conteudo = hash.
 +                    const uint32_t bytes = palavrasDados * 4u;

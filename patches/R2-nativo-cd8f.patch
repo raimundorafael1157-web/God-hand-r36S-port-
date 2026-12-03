@@ -1,6 +1,6 @@
 diff -ruN a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
 --- a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-03 21:08:05.855844212 +0000
-+++ b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-03 21:45:02.477774302 +0000
++++ b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h	2026-12-03 21:54:31.158933761 +0000
 @@ -95,11 +95,89 @@
          }
          return f;
@@ -93,7 +93,7 @@ diff -ruN a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRu
          ldi(pl, 1u, h1);
 diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
 --- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-12-03 21:29:45.951709084 +0000
-+++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-12-03 21:45:02.476219382 +0000
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-12-03 21:54:31.156788433 +0000
 @@ -806,7 +806,9 @@
  layout(std430, binding = 17) readonly buffer MeshJobs { uvec4 mJob[]; };
  layout(std430, binding = 18) writeonly buffer MeshOut { float mOut[]; };
@@ -213,7 +213,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
          run.first = static_cast<uint32_t>(before);
          run.count = added;
          rasterRuns.push_back(run);
-@@ -2086,6 +2160,56 @@
+@@ -2086,6 +2160,57 @@
      size_t rMeshTmpSize = 0u;
      std::vector<uint32_t> meshIn, meshJobs;
      uint32_t meshTmpVerts = 0u;
@@ -223,7 +223,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
 +    GLuint rMeshStore = 0u;
 +    std::vector<uint32_t> meshStore;
 +    size_t meshStoreUploaded = 0u;
-+    std::unordered_map<uint64_t, uint32_t> meshStoreMap;
++    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> meshStoreMap; // hash -> (deslocamento, uints)
 +    uint64_t meshStoreHits = 0u, meshStoreMiss = 0u, meshStoreResets = 0u, meshStoreBytesUp = 0u;
 +    static uint64_t meshHash(const uint8_t *p, size_t n)
 +    {
@@ -241,13 +241,14 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
 +    uint32_t meshStoreFind(const uint8_t *rec, uint32_t bytes)
 +    {
 +        const uint64_t h = meshHash(rec, bytes);
++        const size_t words = bytes / 4u;
 +        const auto it = meshStoreMap.find(h);
-+        if (it != meshStoreMap.end())
++        if (it != meshStoreMap.end() && it->second.second == words &&
++            std::memcmp(meshStore.data() + it->second.first, rec, bytes) == 0) // confere o conteudo: colisao do hash vira malha nova
 +        {
 +            ++meshStoreHits;
-+            return it->second;
++            return it->second.first;
 +        }
-+        const size_t words = bytes / 4u;
 +        if (meshStore.size() + words > kMeshStoreCap)
 +        {
 +            if (!meshJobs.empty())
@@ -262,7 +263,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
 +        const uint32_t off = static_cast<uint32_t>(meshStore.size());
 +        meshStore.resize(meshStore.size() + words);
 +        std::memcpy(meshStore.data() + off, rec, bytes);
-+        meshStoreMap.emplace(h, off);
++        meshStoreMap[h] = {off, static_cast<uint32_t>(words)};
 +        ++meshStoreMiss;
 +        return off;
 +    }
@@ -270,7 +271,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
      bool rasterSubmitMesh(const GSPrimitiveBatch &dummy, const uint8_t *payload, uint32_t bytes)
      {
          if (!rMeshProgram || bytes < kGsNativeMeshHeaderQw * 16u)
-@@ -2094,8 +2218,30 @@
+@@ -2094,8 +2219,30 @@
          std::memcpy(&count, payload, 4);
          if (count < 3u || count > 2048u)
              return false;
@@ -302,7 +303,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
          RasterRun &last = rasterRuns.back();
          const uint32_t first = static_cast<uint32_t>(rasterVerts.size() / 11u);
          const uint32_t nv = 3u * (count - 2u);
-@@ -2115,7 +2261,7 @@
+@@ -2115,7 +2262,7 @@
          const float zmax = (c.zbuf.psm & 0xFu) == 1u ? 16777215.0f : 65535.0f;
          uint32_t fb[3];
          std::memcpy(&fb[0], &ofx, 4); std::memcpy(&fb[1], &ofy, 4); std::memcpy(&fb[2], &zmax, 4);
@@ -311,7 +312,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
          meshTmpVerts += count;
          ++meshBatches;
          meshVertsTotal += count;
-@@ -2142,6 +2288,21 @@
+@@ -2142,6 +2289,21 @@
              gl().BindBuffer(kShaderStorageBuffer, rMeshTmp);
              gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(rMeshTmpSize), nullptr, kStreamDraw);
          }
@@ -333,7 +334,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
          gl().BindBufferBase(kShaderStorageBuffer, 16u, rMeshIn);
          gl().BindBufferBase(kShaderStorageBuffer, 17u, rMeshJobBuf);
          gl().BindBufferBase(kShaderStorageBuffer, 18u, rtVbo);
-@@ -2159,6 +2320,10 @@
+@@ -2159,6 +2321,10 @@
              std::fprintf(stderr, "[gs-malha] lotes na GPU %llu (%.1f vertices cada), dispatches %llu, %.3f ms por dispatch\n",
                           (unsigned long long)meshBatches, meshBatches ? static_cast<double>(meshVertsTotal) / static_cast<double>(meshBatches) : 0.0,
                           (unsigned long long)meshDispatches, meshNs / 1e6 / static_cast<double>(meshDispatches));
@@ -346,7 +347,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xR
      // R2 (faixa nativa): triangulo seguinte de uma faixa cujo primeiro triangulo ja passou por rasterSubmit. Mesmo estado e
 diff -ruN a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 --- a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-12-03 21:45:02.479423848 +0000
-+++ b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-12-03 21:45:02.479709809 +0000
++++ b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp	2026-12-03 21:54:31.164243342 +0000
 @@ -1,3 +1,4 @@
 +#include <string>
  #include <mutex>
@@ -386,8 +387,8 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/runtime/ps2xR
                          uint64_t h = 0xCBF29CE484222325ull;
 diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:08:05.859060660 +0000
-+++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:45:02.477299532 +0000
-@@ -1603,7 +1603,151 @@
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:54:31.154555467 +0000
+@@ -1603,7 +1603,152 @@
              }
          }
      }
@@ -401,7 +402,8 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntim
 +    {
 +        std::memcpy(meshTag, vuData + qaddr(static_cast<int32_t>(top), 0), 16);
 +        const uint64_t tl = meshTag[0], th = meshTag[1];
-+        const bool shape = (tl & 0x7FFFu) == count && ((tl >> 46) & 1u) != 0u && ((tl >> 58) & 3u) == 0u &&
++        // NLOOP = count, EOP (o pacote acaba no lote), PRE, PACKED, 3 registradores ST/RGBAQ/XYZF2, faixa de triangulos
++        const bool shape = (tl & 0x7FFFu) == count && ((tl >> 15) & 1u) != 0u && ((tl >> 46) & 1u) != 0u && ((tl >> 58) & 3u) == 0u &&
 +                           ((tl >> 60) & 0xFu) == 3u && (th & 0xFFFu) == 0x412u && ((tl >> 47) & 7u) == 4u;
 +        if (shape)
 +        {
@@ -501,7 +503,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntim
 +                         (unsigned long long)calls, (unsigned long long)good, t.c_str());
 +        }
 +    }
-+    if (cd8fBuilt && ran && cd8fCheck)
++    if (cd8fBuilt && ran && cd8fCheck && n.skip == 0u) // com a conta curta a saida dos pulados nao existe
 +    {   // conferencia: a conta do GS (GSNativeMesh) contra a saida exata do VU1, vertice por vertice
 +        static uint64_t calls = 0u, verts = 0u, exact = 0u, stD = 0u, rgbD = 0u, xyD = 0u, zD = 0u, fD = 0u, adcD = 0u, big = 0u, noShape = 0u;
 +        static thread_local std::vector<uint8_t> ref;
@@ -540,7 +542,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntim
      runNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
      ++runCalls;
      verts += n.vertices;
-@@ -1746,7 +1890,7 @@
+@@ -1746,7 +1891,7 @@
      vu.m_state.status = ((n.statusIn & 0xFF0u) & ~0x30u) | nib(n.lastMac) | ((sticky & 0x3Fu) << 6);
      // Ciclos medidos contra o original no PC (formulas exatas em 3.000 chamadas cada).
      const uint64_t cycles = which == 0 ? 66ull * (n.vertices + n.skip) + (n.lastSkip ? 88u : 89u)
@@ -551,7 +553,7 @@ diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntim
      vu.m_cycle = end - 2u; // XGKICK no 0x508, dois pares antes do fim
 diff -ruN a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
 --- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-12-03 21:45:02.478760470 +0000
-+++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-12-03 21:45:02.479046416 +0000
++++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl	2026-12-03 21:54:31.162461286 +0000
 @@ -581,7 +581,7 @@
      // FMAND (0x22F8) le a MAC do OPMSUB (5 pares antes), FCAND (0x2270) le o CLIP de 0x2250 (4 pares antes), os MULq
      // de 0x21E8/0x22E8 leem o DIV 7 pares antes. n.endPath: 0 = termina em 0x2338, 1 = termina em 0x2378.

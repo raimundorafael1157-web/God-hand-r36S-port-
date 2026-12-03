@@ -229,3 +229,24 @@ assíncrono passa por `processVIF1Data`. Cada MSCAL/MSCNT chama `m_vu1.execute/r
   - `GLCHECK`: 0 problemas;
   - conta do VU1 (todos os programas nativos): 6,92 → **5,30 µs por chamada**.
   O PC é limitado pelo GS (a entrega ao GS espera a fila), então o tempo total só vale medido no aparelho.
+
+### Revisão do código (03/12; pedido do usuário)
+Revisei espera ociosa, leitor da lista e cd8f nativo (passos 3a–3d).
+- **Espera ociosa:** confere com o código do jogo (código). Os dois laços comparam o contador de vblank de 32 bits sem
+  sinal (`sltu`) com o alvo, e o do segundo é um byte (`lbu`), igual ao que o gancho faz. Nada a corrigir.
+- **Corrigidos:**
+  1. cd8f: o lote só vai ao GS como malha se o tag GIF tiver EOP. Sem EOP, o pacote continuaria depois do lote e o
+     resto seria perdido. Medido: a quantidade de lotes ficou igual.
+  2. Guarda das malhas na GPU: confere o conteúdo além do hash de 64 bits. Uma colisão vira malha nova, não malha
+     errada.
+  3. `PS2X_NATIVO_CD8F_CHECK` não confere lotes da conta curta (`SEMVU`), que não têm a saída dos vértices pulados.
+  4. Leitor da lista (só diagnóstico): o hash do bloco não lê além dos 32 MB da RAM.
+- **Limite conhecido, não corrigido:** o leitor da lista não trata UNPACK com máscara nem com cl < wl (conta em
+  `sem_suporte`; medido 0 na luta). Com cl < wl, ele também avançaria errado no fluxo. Precisa ser tratado antes de
+  o leitor substituir o VIF.
+- **Depois das correções (medido no PC):**
+  - conferência: 1.507.686 vértices, 99,94% idênticos; só a marca ADC difere;
+  - lotes na malha: 441 novos e 58.574 achados, iguais a antes;
+  - quadro 4945 **idêntico** ao de antes da revisão (0 pixels diferentes);
+  - `GLCHECK`: 0 problemas;
+  - o binário ARM compila.
