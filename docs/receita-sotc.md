@@ -52,3 +52,23 @@ Fonte: `research_notes/Shadow of the Colossus no R36S/`, `research_notes/Ports d
   - ~3,5 esperas de vblank por segundo.
   - O PC é limitado pelo GS (90% da GameThread esperando o GS), então fields/s no PC não mostram o ganho. Quem mede é o aparelho.
 - **Pacote GodHand-R2-raster-d7bbcc71.zip** (~6,5 min): N, E, EC (E + cache de texturas), N2, E2, G (perfil com a espera ligada).
+
+## Fases 2–4: a lista de desenho é quase toda estática (03/12; medido no PC; `tools/fase1/unpack_origem.py`)
+O renderizador nativo do Celosia no R36S (código, `native_renderer.h`) sobe cada malha e cada textura para a GPU
+**uma vez**, guardada por id, e a cada quadro só manda "desenhe a malha X com a matriz Y". O GS emulado não desenha
+nada (`PS2X_GS_NODRAW`). Para isso funcionar no God Hand, os dados precisam ficar parados na RAM entre quadros.
+
+| | +40 → +80 fields | +80 → +160 fields |
+|---|---|---|
+| bytes da lista por quadro | 3.777 KB | 3.632 KB |
+| vindos de REF (dados fora da cadeia: malha, textura) | **3.599 KB (95%)** | **3.449 KB (95%)** |
+| montados no quadro (CNT/NEXT/CALL: matrizes, registradores) | 178 KB | 181 KB |
+| blocos REF no mesmo endereço | 7.192 de 7.196 | 7.232 de 7.280 |
+| ... e com os mesmos bytes | **7.001 (97%)** | **7.041 (97%)** |
+
+- **Leitura (medido):** 95% do que o jogo manda por quadro são blocos fixos na RAM (malhas e texturas dos modelos),
+  97% deles iguais byte a byte entre quadros. Só ~180 KB por quadro mudam: matrizes e estado.
+- É o mesmo caso do SotC: dá para converter cada bloco **uma vez** (vértices para um VBO, textura para uma textura
+  GL), guardar pelo endereço + conteúdo e, a cada quadro, só desenhar com as matrizes novas.
+- **Próximo:** ligar cada `MSCAL` da lista ao bloco REF de vértices que ele lê e às matrizes que vieram no quadro.
+  Depois, o desenho nativo dos personagens (`4dfe`/`cd8f`) em GLES, atrás de uma variável, com o quadro 4945.
