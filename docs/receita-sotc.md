@@ -92,3 +92,21 @@ nada (`PS2X_GS_NODRAW`). Para isso funcionar no God Hand, os dados precisam fica
 3. **2D e efeitos** (GIF direto): desenhados pelo mesmo renderizador, com o estado do GS.
 4. **GS sem desenhar** (como o `PS2X_GS_NODRAW` deles): registradores, uploads e sinais continuam; o raster não.
 5. Variável `PS2X_NATIVO=1`, desligada por padrão. Prova: quadro 4945 contra a referência.
+
+### Pacote de desenho de um modelo (03/12; medido no PC; `tools/fase1/pacote.py <ramdump> <n-ésima execução> <tags>`)
+Equivale ao "Draw packet" do `native_renderer_map.md` do Celosia (CALL registradores, REF bloco de vértices, MSCAL).
+No God Hand, cada lote de um objeto `cd8f` é:
+
+| tag | dados | o que é |
+|---|---|---|
+| CNT 2 qw (na cadeia do quadro) | UNPACK V4-32 ×2 → qword 0 (+TOPS) | cabeçalho do lote (tag GIF) |
+| REF 20 qw → `0x128c0b0` (fixo) | UNPACK V4-16 ×40 → qword 2 | posições (inteiro × 0,01) |
+| REF 10 qw → `0x128c9e0` (fixo) | UNPACK V4-8 ×40 (sem sinal) → qword 3 | cores |
+| REF 10 qw → `0x128c610` (fixo) | UNPACK V2-16 ×40 → qword 4 | UV 4.12 |
+| REF 0 qw | MSCNT | roda o programa já carregado |
+
+- Os lotes de um objeto vêm em sequência. As matrizes (qwords 0–12 de `cd8f`; 192+ de `2cfd`/`4dfe`) chegam antes,
+  num UNPACK do quadro seguido de MSCAL. Os registradores de textura (TEX0, ALPHA...) chegam num DIRECT antes do
+  objeto.
+- **Para o desenho nativo:** o id da malha é o trio de endereços REF (+ o conteúdo). Ela é convertida uma vez para um
+  VBO. A cada quadro só entram as matrizes e o estado do GS.
