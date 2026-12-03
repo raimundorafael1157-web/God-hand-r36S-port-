@@ -91,18 +91,186 @@ diff -ruN a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRu
          int32_t h0[4], h1[4];
          ldi(pl, 0u, h0);
          ldi(pl, 1u, h1);
-diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp
---- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 21:08:05.859873972 +0000
-+++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_backend.cpp	2026-12-03 21:08:05.860053184 +0000
-@@ -3949,7 +3949,7 @@
-     GSPrimitiveBatch probe{};
-     probe.state = state;
-     probe.vertexCount = 3u;
--    const bool fast = gpuMesh && state.prim.type == GS_PRIM_TRISTRIP && !state.prim.fst && !g_fieldSkipping && !fallback() &&
-+    const bool fast = gpuMesh && !GSNativeMesh::isCd8f(payload, bytes) && state.prim.type == GS_PRIM_TRISTRIP && !state.prim.fst && !g_fieldSkipping && !fallback() &&
-                       !(m_shadow && m_shadow->pending) && !shadowActive() && d.ensure() && d.rasterReady && d.rasterReason(probe) < 0;
-     if (fast)
+diff -ruN a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-12-03 21:29:45.951709084 +0000
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc	2026-12-03 21:29:46.083918578 +0000
+@@ -806,7 +806,9 @@
+ layout(std430, binding = 17) readonly buffer MeshJobs { uvec4 mJob[]; };
+ layout(std430, binding = 18) writeonly buffer MeshOut { float mOut[]; };
+ layout(std430, binding = 19) buffer MeshTmp { vec4 mTmp[]; };
++layout(std430, binding = 20) readonly buffer MeshStore { uint mSt[]; };
+ uint gBase;
++ivec4 RI(uint w) { return ivec4(uvec4(mSt[w], mSt[w + 1u], mSt[w + 2u], mSt[w + 3u])); }
+ vec4 Q(uint q) { uint o = gBase + q * 4u; return uintBitsToFloat(uvec4(mIn[o], mIn[o + 1u], mIn[o + 2u], mIn[o + 3u])); }
+ ivec4 QI(uint q) { uint o = gBase + q * 4u; return ivec4(uvec4(mIn[o], mIn[o + 1u], mIn[o + 2u], mIn[o + 3u])); }
+ int s16(int v) { return (v << 16) >> 16; }
+@@ -827,6 +829,41 @@
+     uint count = ja.y, outV = ja.z, tmp = ja.w;
+     float ofx = uintBitsToFloat(jb.x), ofy = uintBitsToFloat(jb.y), zmax = uintBitsToFloat(jb.z);
+     ivec4 h0 = QI(0u), h1 = QI(1u);
++    if (jb.w != 0u)
++    {   // cd8f (cenario): mesma conta do GSNativeMesh::computeCd8f; registros na guarda (jb.w)
++        int vi6 = h0.y, cvi8 = h0.z;
++        float I = intBitsToFloat(h1.x);
++        vec4 V0 = Q(2u), V1 = Q(3u), V2 = Q(4u), V3 = Q(5u), K0 = Q(6u), K1 = Q(7u), K2 = Q(8u), K3 = Q(9u);
++        vec4 c21 = Q(10u), c23 = Q(11u), c26 = Q(12u), c27 = Q(13u), c28 = Q(14u);
++        for (uint k = gl_LocalInvocationID.x; k < count; k += 64u)
++        {
++            uint rw = jb.w + 12u * k;
++            ivec4 P = RI(rw), col = RI(rw + 4u), uv = RI(rw + 8u);
++            vec3 pos = vec3(P.xyz) * c23.xyz;
++            vec4 proj = ((V0 * pos.x + V1 * pos.y) + V2 * pos.z) + V3;
++            vec4 clipv = ((K0 * pos.x + K1 * pos.y) + K2 * pos.z) + K3;
++            float q = proj.w != 0.0 ? 1.0 / proj.w : 1.0;
++            vec4 c = min(vec4(col) * c21, vec4(I));
++            uvec4 rgba = uvec4(ivec4(ftoi(c.x), ftoi(c.y), ftoi(c.z), ftoi(c.w))) & 0xFFu;
++            vec3 s = proj.xyz * q;
++            uint X = uint(ftoi(s.x * 16.0)) & 0xFFFFu, Y = uint(ftoi(s.y * 16.0)) & 0xFFFFu;
++            uint Z = (uint(ftoi(s.z * 16.0)) >> 4u) & 0xFFFFFFu;
++            float fog = max(min(c27.w + c28.w * proj.w, I), 0.0);
++            uint F = (uint(ftoi(fog * 16.0)) >> 4u) & 0xFFu;
++            vec3 st = vec3((vec2(uv.xy) * (1.0 / 4096.0) + c26.xy) * q, (1.0 + c26.z) * q);
++            if (st.z == 0.0) st.z = 1.0;
++            float x = float(X) / 16.0 - ofx + 0.5, y = float(Y) / 16.0 - ofy + 0.5;
++            float zf = (floor(clamp(float(Z), 0.0, zmax)) + 1.0) / 16777218.0;
++            int marks = P.w & 0xFFFF;
++            uint fl = clipFlags(clipv) | ((marks & vi6) != 0 ? 0x100u : 0u) | ((marks & cvi8) != 0 ? 0x200u : 0u);
++            uint t = (tmp + k) * 4u;
++            mTmp[t] = vec4(x, y, zf, float(F) / 255.0);
++            mTmp[t + 1u] = vec4(rgba) / 255.0;
++            mTmp[t + 2u] = vec4(st, uintBitsToFloat(fl));
++            mTmp[t + 3u] = vec4(s, 0.0);
++        }
++    }
++    else {
+     int vi3 = h0.y, vi8 = h0.z, boneBase = h1.x;
+     uint boneCount = uint(h1.y);
+     vec4 V0 = Q(2u), V1 = Q(3u), V2 = Q(4u), V3 = Q(5u), K0 = Q(6u), K1 = Q(7u), K2 = Q(8u), K3 = Q(9u), v25 = Q(10u);
+@@ -880,6 +917,7 @@
+         mTmp[t + 2u] = vec4(st, uintBitsToFloat(fl));
+         mTmp[t + 3u] = vec4(s, 0.0);
+     }
++    }
+     memoryBarrierBuffer();
+     barrier();
+     for (uint k = gl_LocalInvocationID.x; k < count; k += 64u)
+@@ -2086,6 +2124,56 @@
+     size_t rMeshTmpSize = 0u;
+     std::vector<uint32_t> meshIn, meshJobs;
+     uint32_t meshTmpVerts = 0u;
++    // Receita do SotC (passo 3b): os registros das malhas do cd8f sobem para a GPU uma vez, guardados pelo conteudo
++    // (como o uploadMesh do native_renderer do Celosia); cada lote manda so o cabecalho (22 qwords).
++    static constexpr size_t kMeshStoreCap = 4u * 1024u * 1024u; // uints (16 MB)
++    GLuint rMeshStore = 0u;
++    std::vector<uint32_t> meshStore;
++    size_t meshStoreUploaded = 0u;
++    std::unordered_map<uint64_t, uint32_t> meshStoreMap;
++    uint64_t meshStoreHits = 0u, meshStoreMiss = 0u, meshStoreResets = 0u, meshStoreBytesUp = 0u;
++    static uint64_t meshHash(const uint8_t *p, size_t n)
++    {
++        uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
++        for (size_t i = 0; i + 8u <= n; i += 8u)
++        {
++            uint64_t w;
++            std::memcpy(&w, p + i, 8);
++            h = (h ^ w) * 0xFF51AFD7ED558CCDull;
++            h ^= h >> 29;
++        }
++        return h;
++    }
++    // devolve o deslocamento (em uints, nunca 0) dos registros na guarda, ou 0 se nao couber agora
++    uint32_t meshStoreFind(const uint8_t *rec, uint32_t bytes)
++    {
++        const uint64_t h = meshHash(rec, bytes);
++        const auto it = meshStoreMap.find(h);
++        if (it != meshStoreMap.end())
++        {
++            ++meshStoreHits;
++            return it->second;
++        }
++        const size_t words = bytes / 4u;
++        if (meshStore.size() + words > kMeshStoreCap)
++        {
++            if (!meshJobs.empty())
++                return 0u; // ainda ha lotes deste flush apontando para a guarda: este vai pela CPU
++            meshStore.clear();
++            meshStoreMap.clear();
++            meshStoreUploaded = 0u;
++            ++meshStoreResets;
++        }
++        if (meshStore.empty())
++            meshStore.assign(4u, 0u); // deslocamento 0 = "sem guarda" (4dfe)
++        const uint32_t off = static_cast<uint32_t>(meshStore.size());
++        meshStore.resize(meshStore.size() + words);
++        std::memcpy(meshStore.data() + off, rec, bytes);
++        meshStoreMap.emplace(h, off);
++        ++meshStoreMiss;
++        return off;
++    }
++    uint64_t meshBatches = 0u, meshVertsTotal = 0u, meshDispatches = 0u, meshNs = 0u;
+     bool rasterSubmitMesh(const GSPrimitiveBatch &dummy, const uint8_t *payload, uint32_t bytes)
      {
+         if (!rMeshProgram || bytes < kGsNativeMeshHeaderQw * 16u)
+@@ -2094,6 +2182,17 @@
+         std::memcpy(&count, payload, 4);
+         if (count < 3u || count > 2048u)
+             return false;
++        const bool cd8f = GSNativeMesh::isCd8f(payload, bytes);
++        uint32_t recOff = 0u;
++        if (cd8f)
++        {
++            if (bytes < (kGsNativeMeshHeaderQw + 3u * count) * 16u)
++                return false;
++            recOff = meshStoreFind(payload + kGsNativeMeshHeaderQw * 16u, 3u * count * 16u);
++            if (recOff == 0u)
++                return false;
++            bytes = kGsNativeMeshHeaderQw * 16u; // so o cabecalho vai por lote
++        }
+         if (!rasterSubmit(dummy) || rasterRuns.empty())
+             return false;
+         RasterRun &last = rasterRuns.back();
+@@ -2115,7 +2214,7 @@
+         const float zmax = (c.zbuf.psm & 0xFu) == 1u ? 16777215.0f : 65535.0f;
+         uint32_t fb[3];
+         std::memcpy(&fb[0], &ofx, 4); std::memcpy(&fb[1], &ofy, 4); std::memcpy(&fb[2], &zmax, 4);
+-        meshJobs.insert(meshJobs.end(), {off, count, first, meshTmpVerts, fb[0], fb[1], fb[2], 0u});
++        meshJobs.insert(meshJobs.end(), {off, count, first, meshTmpVerts, fb[0], fb[1], fb[2], recOff});
+         meshTmpVerts += count;
+         ++meshBatches;
+         meshVertsTotal += count;
+@@ -2142,6 +2241,21 @@
+             gl().BindBuffer(kShaderStorageBuffer, rMeshTmp);
+             gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(rMeshTmpSize), nullptr, kStreamDraw);
+         }
++        if (!rMeshStore)
++        {
++            gl().GenBuffers(1, &rMeshStore);
++            gl().BindBuffer(kShaderStorageBuffer, rMeshStore);
++            gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(kMeshStoreCap * 4u), nullptr, kStreamDraw);
++        }
++        if (meshStore.size() > meshStoreUploaded)
++        {
++            gl().BindBuffer(kShaderStorageBuffer, rMeshStore);
++            gl().BufferSubData(kShaderStorageBuffer, static_cast<GLintptr>(meshStoreUploaded * 4u),
++                               static_cast<GLsizeiptr>((meshStore.size() - meshStoreUploaded) * 4u), meshStore.data() + meshStoreUploaded);
++            meshStoreBytesUp += (meshStore.size() - meshStoreUploaded) * 4u;
++            meshStoreUploaded = meshStore.size();
++        }
++        gl().BindBufferBase(kShaderStorageBuffer, 20u, rMeshStore);
+         gl().BindBufferBase(kShaderStorageBuffer, 16u, rMeshIn);
+         gl().BindBufferBase(kShaderStorageBuffer, 17u, rMeshJobBuf);
+         gl().BindBufferBase(kShaderStorageBuffer, 18u, rtVbo);
+@@ -2159,6 +2273,10 @@
+             std::fprintf(stderr, "[gs-malha] lotes na GPU %llu (%.1f vertices cada), dispatches %llu, %.3f ms por dispatch\n",
+                          (unsigned long long)meshBatches, meshBatches ? static_cast<double>(meshVertsTotal) / static_cast<double>(meshBatches) : 0.0,
+                          (unsigned long long)meshDispatches, meshNs / 1e6 / static_cast<double>(meshDispatches));
++        if ((meshDispatches & 2047u) == 1u && (meshStoreHits || meshStoreMiss))
++            std::fprintf(stderr, "[gs-malha] guarda das malhas (cd8f): achadas %llu, novas %llu, %.1f MB enviados no total, %.1f MB em uso, recomecos %llu\n",
++                         (unsigned long long)meshStoreHits, (unsigned long long)meshStoreMiss, meshStoreBytesUp / 1048576.0,
++                         meshStore.size() * 4.0 / 1048576.0, (unsigned long long)meshStoreResets);
+     }
+ 
+     // R2 (faixa nativa): triangulo seguinte de uma faixa cujo primeiro triangulo ja passou por rasterSubmit. Mesmo estado e
 diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 --- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:08:05.859060660 +0000
 +++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp	2026-12-03 21:08:05.859188237 +0000

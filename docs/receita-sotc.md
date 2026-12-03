@@ -186,3 +186,22 @@ assíncrono passa por `processVIF1Data`. Cada MSCAL/MSCNT chama `m_vu1.execute/r
   - o VU1 parar de rodar a conta;
   - o leitor no lugar do VIF.
   O ganho só vem com essas peças. A malha na GPU sozinha, no 4dfe, deu −4% no aparelho (30/11).
+
+### Passo 3b: a conta do cd8f na GPU, malha guardada uma vez (03/12; mesmo patch)
+- **Código:** com `PS2X_NATIVO_CD8F=1`, o lote do cd8f vai ao compute shader da malha.
+  - Os registros dos vértices ficam numa guarda na GPU (16 MB), achados pelo conteúdo. Sobem **uma vez**, como o
+    `uploadMesh` do Celosia.
+  - Cada lote manda só o cabeçalho (22 qwords: matrizes e constantes).
+  - Quando a guarda enche, ela recomeça.
+- **Medido no PC (luta, 60 s):**
+  - lotes: 58.582 acharam a malha guardada e só 441 eram novos (**99,25%** reaproveitados);
+  - envio de malhas: 0,7 MB no total;
+  - média de 32,7 vértices por lote, 0,17 ms por dispatch;
+  - `GLCHECK`: 0 problemas em 120.000 desenhos.
+- **Imagem (medido no PC):**
+  - quadro 4945 contra a referência: 0,097% acima de 16, igual ao padrão;
+  - ligado contra o padrão: 0,06% dos pixels diferem, no máximo 9.
+- **Ainda falta:**
+  - lotes juntos num desenho só;
+  - o VU1 parar de fazer a conta (hoje ele ainda roda a exata);
+  - o leitor no lugar da cópia e do VIF.
