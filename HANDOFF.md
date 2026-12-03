@@ -5,6 +5,11 @@ Leia primeiro o `CLAUDE.md` (regras). Este arquivo diz onde estamos e o que faze
 `docs/r2/gs-tradicional-plano.md`; os da fase 2 (VU1, faixa, cauda, malha, esperas) em
 `docs/renderizador-nativo/fase1-mapa.md`; a reescrita das funções quentes em `docs/reescrita/plano.md`.
 
+## Decisão de 03/12/2026 (vale acima do resto deste arquivo)
+O usuário decidiu seguir **a receita do port do SotC no R36S**, sem trocar de método: renderizador nativo, funções
+quentes reescritas à mão, áudio no host, compilação para o Cortex-A35 e lógica travada em 30. Meta: 30 FPS de jogo.
+Ordem e detalhes em `docs/receita-sotc.md`.
+
 ## 0. Para quem assume agora (outra sessão do Claude)
 - **Ambiente:** os dados do jogo não estão no git. Num ambiente novo, a ISO, `source/godhand-recomp`, o state e o
   scratchpad **não existem**. Peça ao usuário a ISO (é o disco dele) e refaça a base pelos passos da seção 5.
