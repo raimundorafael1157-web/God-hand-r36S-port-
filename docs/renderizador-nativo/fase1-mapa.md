@@ -460,3 +460,35 @@ Memória do VU1 em qwords; `b = TOP + 2 + 6k` é o registro do vértice k; `C[n]
   relógio e CPU, e sem trabalho) e o perfil de GPU (`PS2X_GS_GPU_PROFILE=1`, agora com os desenhos do raster como
   "raster" e a decodificação de texturas como "rasterCompute"; relatório a cada 20 apresentações). PC: na janela de
   2 s a thread do GS passa ~1,4–1,9 s em `vertices` (conversão/submit) e ~0,45 s na faixa nativa.
+
+## F1 no nível do modelo (03/12; método do Celosia/SotC no R36S; código)
+Decisão do usuário em 03/12: seguir para o renderizador nativo, como o fork R36S do Celosia (amarqs182/celosia,
+GPL-3.0), que desenha os modelos direto em GLES sem VU1/GIF/GS. Referência: `reports/Ports de SotC Guitar Hero e RE4.md`.
+
+**Como o God Hand monta o quadro (código, lido no gerado):**
+- **Lista de desenho = tabela de ordenação (OT) de cadeias de DMA, em camadas, com buffer duplo.** Objeto global em
+  `0x754C80`; camadas em `+0xB00 + camada*8 + buf*4` (camada < 10; `buf` = bit 0 de `*0x7476B0`).
+- **Inserção:** `func_0031A600(lista, camada, prioridade, pacote)` e `func_0031A650(...)` chamam `func_0014FF00`:
+  a entrada da OT (`base + (tamanho − prioridade)*16`) vira um tag DMA NEXT para o pacote, e o tag final do pacote
+  recebe o "próximo" antigo (estilo OT do PS1, ordenado por prioridade/profundidade).
+- **Envio:** `func_0031A538` (chamada só pela `main`, `func_0030AC40`) escreve `D1_TADR` (0x10009030) com a cabeça da
+  lista do buffer atual e `D1_CHCR` (0x10009000) = 0x145 (cadeia, início): **o quadro inteiro vai ao VIF1 numa cadeia
+  só, uma vez por quadro**. É aí que o VU1/GIF/GS emulados entram hoje.
+- **Quem põe coisas na lista (33 funções):** malhas (`cModel_queuePacket` 0x14C6B8, `cModel_Trans`,
+  `cModel_Trans_screen`, `cModel_queueNodeKind4/6`, `cModel_Tag_set_rate`), 2D (`Gp_draw_line/poly3/poly4/polyFT4/
+  polyG4`, `BuildGifPacket_2A5930`, `GifPacket_closeAndQueue`), sombra (`cObjBase_KageDraw`) e ~20 de efeitos
+  (`func_0014B810`, `func_00150DC8`, `func_0015C410`, `func_002E83D8`, `func_002FA620`, `func_0030DAD8`...).
+- `cModel_queuePacket(modelo, ...)`: pega a malha (`cModel_getMeshPtr`), escolhe camada 1/2/13 ou `modelo+0x2AC` pelos
+  bits `0x4080` da malha (+0x380) e o tipo `modelo+0x2C0 == 10`, e insere com prioridade `modelo+0x70...`.
+
+**Desenho proposto (hipótese, a validar na F2):**
+1. Gancho em `func_0031A538`: em vez de mandar a cadeia ao VIF1, percorrer a OT na ordem (camadas e prioridades).
+2. Pacote de malha conhecido (MSCAL para `cd8f`/`4dfe`/`2cfd`): conta nativa já escrita (fase 2) e desenho GLES
+   direto, com **texturas em cache por endereço de origem na RAM + TEX0/CLUT** (sem decodificar da VRAM do GS a cada
+   quadro: é onde está o grosso dos ~213 ms/field da thread do GS).
+3. O resto (2D, efeitos raros) continua pelo GS atual enquanto não for coberto, com a ordem preservada.
+4. Prova: quadro do field 4945 contra a referência; variável desligada por padrão.
+
+**Próximos passos da F1:** formato do pacote de malha visto pela OT (registradores A+D de textura, uploads de
+textura IMAGE dentro da cadeia), lista dos tipos de pacote por quadro (contagem por produtor) e quanto da tela cada um
+cobre.
