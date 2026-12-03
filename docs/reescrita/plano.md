@@ -86,3 +86,32 @@ Rótulos: **medido**, **código**, **terceiros** (fonte externa), **hipótese**.
 - **Leitura (hipótese):** cada função vale ~1–4% do trabalho do jogo. Ganho grande exige dezenas ou centenas de
   funções, como no Celosia. O VU1 pesa mais que tudo isso junto: 13.755 amostras contra 10.958.
 - A lista certa continua sendo a do aparelho (a rodada G do pacote 68896935 mede isso no R36S).
+
+## Lote 1 (03/12, PC): `func_002A3930` e o que ela ensinou
+- **Nativa nova:** `func_002A3930` @0x2A3930, uma folha de 29 instruções. Transforma um ponto pela matriz em
+  vf4..vf7 e grava os flags de clipping em v0.
+  - Código em `patches/R2-reescrita-lote1.patch`, aplicado por cima do cumulativo:
+    `R2_EXTRA="R2-reescrita-lote1.patch" scripts/r2/r2.sh montar`.
+- **Teste diferencial (medido, PC, 90 s, `PS2X_DIFFTEST=all PS2X_DIFFTEST_ALLREGS=1`):**
+
+  | função | chamadas | checadas | diferentes |
+  |---|---|---|---|
+  | `func_002A3930` | 1.486.191 | 1.686 | **0** |
+  | `sceVu0MulMatrix` | 2.153.000 | 2.353 | **0** |
+
+- **Ganho (medido, PC, 150 s, perfil com nativas desligadas × ligadas, rodadas em paralelo):**
+
+  | função | amostras desligada | amostras ligada | mudança |
+  |---|---|---|---|
+  | `sceVu0MulMatrix` | 248 | 178 | −28% |
+  | `func_002A3930` | 124 | 123 | **0%** |
+  | trabalho próprio total (sem o laço de espera) | 14.327 | 14.123 | −1,4% (dentro do ruído) |
+
+- **Lição (código):** numa folha pequena, o código gerado já é quase o mesmo que o escrito à mão. O custo está na
+  **chamada entre funções**: todo `jal` do código gerado passa por `runtime->dispatchGuestBranch(...)`, além de gravar
+  `ctx->pc`, `in_delay_slot` e `branch_pc`.
+  - Por exemplo, `func_001F8AD8` chama `func_2A3930` várias vezes seguidas, cada uma por esse despacho.
+  - **Hipótese:** o ganho vem de reescrever as funções que **chamam** (o pai junto com as filhas, sem o despacho),
+    não de reescrever as folhas isoladas.
+- **Próximo:** reescrever `func_001F8AD8` (200 instruções, 1,41%) com `func_2A3930`, `sceVu0ApplyMatrix` e as outras
+  filhas por dentro. Depois, medir o custo do despacho por chamada (quantas chamadas por field, quanto cada uma custa).

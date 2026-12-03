@@ -1,0 +1,64 @@
+diff -ru a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h	2026-12-03 16:29:49.059156571 +0000
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h	2026-12-03 16:29:49.066572296 +0000
+@@ -13,4 +13,5 @@
+ {
+     // nativas_vu0.cpp: biblioteca matematica do SDK (VU0 em modo macro)
+     void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+ }
+diff -ru a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp	2026-12-03 16:29:49.059265122 +0000
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp	2026-12-03 16:29:49.070698905 +0000
+@@ -35,6 +35,7 @@
+         // A lista. Cada linha: endereco da funcao no jogo, nome (o do codigo gerado), a nativa.
+         Nativa g_lista[] = {
+             {0x0030A2E0u, "sceVu0MulMatrix", &nat_sceVu0MulMatrix},
++            {0x002A3930u, "func_002A3930", &nat_func_002A3930},
+         };
+         constexpr size_t kTotal = sizeof(g_lista) / sizeof(g_lista[0]);
+ 
+diff -ru a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp	2026-12-03 16:29:49.059323133 +0000
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp	2026-12-03 16:29:49.074799281 +0000
+@@ -3,6 +3,8 @@
+ 
+ #include "godhand_nativas_lista.h"
+ 
++#include <cstring>
++
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
+ 
+@@ -51,4 +53,31 @@
+         SET_GPR_S32(ctx, 4, static_cast<int32_t>(a0));
+         ctx->pc = GPR_U32(ctx, 31);
+     }
++
++    // func_002A3930 @0x2A3930 (folha, 29 instrucoes): vf12 = vf4*v.x + vf5*v.y + vf6*v.z + vf7*vf0.w com v = *(a1);
++    // vclipw.xyz vf12, vf12w; *(a0) = vf12; v0 = flags de clipping. Transforma um ponto pela matriz em vf4..vf7.
++    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const __m128 v = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 5), 0)));
++        ctx->vu0_vf[8] = v;
++        __m128 acc = PS2_VMUL(ctx->vu0_vf[4], bc(v, 0));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[5], bc(v, 1)));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[6], bc(v, 2)));
++        ctx->vu0_acc = acc;
++        const __m128 r = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[7], bc(ctx->vu0_vf[0], 3)));
++        ctx->vu0_vf[12] = r;
++        uint32_t fs[4];
++        std::memcpy(fs, &r, sizeof(fs));
++        const int32_t limit = (fs[3] & 0x7F800000u) != 0u ? static_cast<int32_t>(fs[3] & 0x7FFFFFFFu) : 0x007FFFFF;
++        uint32_t flags = 0u;
++        for (uint32_t c = 0; c < 3u; ++c)
++        {
++            if (static_cast<int32_t>(fs[c]) > limit) flags |= 1u << (c * 2u);
++            if (static_cast<int32_t>(fs[c] ^ 0x80000000u) > limit) flags |= 2u << (c * 2u);
++        }
++        ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | flags) & 0xFFFFFF;
++        WRITE128(ADD32(GPR_U32(ctx, 4), 0), _mm_castps_si128(r));
++        SET_GPR_U32(ctx, 2, ctx->vu0_clip_flags & 0x00FFFFFFu);
++        ctx->pc = GPR_U32(ctx, 31);
++    }
+ }
