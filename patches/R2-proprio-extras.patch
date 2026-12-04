@@ -1,0 +1,1907 @@
+diff --git a/runtime/ps2xIOP/src/iop_subsystem.cpp b/runtime/ps2xIOP/src/iop_subsystem.cpp
+index b478fc5..723dcf7 100644
+--- a/runtime/ps2xIOP/src/iop_subsystem.cpp
++++ b/runtime/ps2xIOP/src/iop_subsystem.cpp
+@@ -1,5 +1,6 @@
+ #include "ps2x/iop/iop_subsystem.h"
+ #include "../../ps2xRuntime/include/ps2_prof.h" // RK3326 port: GameThread section markers (bench)
++#include "../../ps2xRuntime/include/ThreadNaming.h" // R36S: PS2X_PIN fora do modo bench
+ 
+ #include "iop_service.h"
+ #include "iop_module_manager.h"
+@@ -412,7 +413,7 @@ namespace ps2x::iop
+             SetThreadDescription(GetCurrentThread(), L"IOPThread"); // shows up in profilers (URBAN_NATIVE_PROFILE, F6)
+ #elif defined(__linux__)
+             // RK3326 port: otherwise it keeps the EE thread's name and the bench lists two "GameThread"s.
+-            pthread_setname_np(pthread_self(), "IOPThread");
++            ThreadNaming::SetCurrentThreadName("IOPThread"); // nome + PS2X_PIN
+ #endif
+ #if defined(_WIN32)
+             if (!iopWaitPolicy().spinOnly)
+diff --git a/runtime/ps2xRuntime/include/ThreadNaming.h b/runtime/ps2xRuntime/include/ThreadNaming.h
+index b82ecc1..f69db9c 100644
+--- a/runtime/ps2xRuntime/include/ThreadNaming.h
++++ b/runtime/ps2xRuntime/include/ThreadNaming.h
+@@ -25,6 +25,13 @@ extern "C"
+ #elif defined(__APPLE__) || defined(__linux__)
+ #include <pthread.h>
+ #endif
++#if defined(__linux__)
++#include <sched.h>
++#include <unistd.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#endif
+ 
+ namespace ThreadNaming
+ {
+@@ -48,6 +55,36 @@ namespace ThreadNaming
+ 
+ #elif defined(__linux__)
+         pthread_setname_np(pthread_self(), name.data());
++        // R36S: PS2X_PIN=auto (ou GameThread:3,IOPThread:2,...) fixa a thread num nucleo tambem fora do modo bench.
++        // Desligado sem a variavel. auto = GameThread no ultimo nucleo, IOPThread no penultimo, GSThread no anterior.
++        if (const char *pin = std::getenv("PS2X_PIN"); pin && *pin && std::strcmp(pin, "0") != 0 && std::strcmp(pin, "off") != 0)
++        {
++            const int cores = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
++            std::string spec = pin;
++            if (spec == "auto" || spec == "1")
++                spec = cores >= 4 ? "GameThread:" + std::to_string(cores - 1) + ",IOPThread:" + std::to_string(cores - 2) +
++                                        ",GSThread:" + std::to_string(cores - 3)
++                                  : std::string();
++            size_t pos = 0;
++            while (pos < spec.size())
++            {
++                const size_t comma = spec.find(',', pos);
++                const std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++                const size_t colon = item.find(':');
++                if (colon != std::string::npos && item.compare(0, colon, name.data(), name.size()) == 0 && colon == name.size())
++                {
++                    const int core = std::atoi(item.c_str() + colon + 1);
++                    cpu_set_t set;
++                    CPU_ZERO(&set);
++                    CPU_SET(core, &set);
++                    const int r = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
++                    std::fprintf(stderr, "[pin] %.*s -> nucleo %d%s\n", static_cast<int>(name.size()), name.data(), core, r == 0 ? "" : " FALHOU");
++                }
++                if (comma == std::string::npos)
++                    break;
++                pos = comma + 1;
++            }
++        }
+ #endif
+     }
+ }
+diff --git a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
+index ae89b26..b92d5ee 100644
+--- a/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
++++ b/runtime/ps2xRuntime/include/runtime/godhand_nativas.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ 
+ // Reescrita das funcoes quentes do God Hand (docs/reescrita/plano.md, decidido em 30/11).
+ //
+@@ -26,4 +27,9 @@ namespace godhand_nativas
+ {
+     // Coloca as nativas na tabela (chamado em PS2Runtime::run, com a tabela do jogo ja completa).
+     void instalar(PS2Runtime &runtime);
++    // espera_ociosa.cpp: PS2X_ESPERA_OCIOSA=1, a main dorme ate o vblank em vez de girar (fase 1 do plano do Celosia)
++    void instalarEsperaOciosa(PS2Runtime &runtime);
++    // nativo_lista.cpp: PS2X_NATIVO_LISTA=<arquivo>, o leitor da lista de desenho (renderizador nativo, passo 1)
++    bool nativoListaLigado();
++    void nativoListaNoEnvio(const uint8_t *rdram, uint32_t tadr);
+ }
+diff --git a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
+index a88f67f..397023b 100644
+--- a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
++++ b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
+@@ -95,11 +95,89 @@ struct GSNativeMesh
+         }
+         return f;
+     }
++    // Receita do SotC (docs/receita-sotc.md, passo 3): o lote do cd8f (cenario) no mesmo formato. Cabecalho (qwords):
++    // 0 (count, vi6, vi8, 'CD8F'), 1 (registrador I), 2-5 vf1-vf4 (projecao), 6-9 vf9-vf12 (clip), 10 vf21 (cor),
++    // 11 vf23 (escala da posicao), 12 vf26 (UV), 13-14 os qwords 8 e 9 da memoria do VU1 (neblina), 19-21 a saida exata
++    // do ultimo vertice; depois 3 x count registros (posicao inteira com as marcas no w, cor, UV 4.12).
++    static constexpr int32_t kCd8fMagic = 0x43443846;
++    static uint32_t computeCd8f(const uint8_t *pl, uint32_t bytes, std::vector<uint8_t> &out)
++    {
++        constexpr uint32_t H = kGsNativeMeshHeaderQw;
++        int32_t h0[4], h1[4];
++        ldi(pl, 0u, h0);
++        ldi(pl, 1u, h1);
++        const uint32_t count = static_cast<uint32_t>(h0[0]);
++        const int32_t vi6 = h0[1], vi8 = h0[2];
++        if (count == 0u || count > 2048u || bytes < (H + 3u * count) * 16u)
++            return 0u;
++        float I;
++        std::memcpy(&I, &h1[0], 4);
++        float V[4][4], K[4][4], c21[4], c23[4], c26[4], c27[4], c28[4];
++        for (uint32_t i = 0; i < 4u; ++i) { ld(pl, 2u + i, V[i]); ld(pl, 6u + i, K[i]); }
++        ld(pl, 10u, c21); ld(pl, 11u, c23); ld(pl, 12u, c26); ld(pl, 13u, c27); ld(pl, 14u, c28);
++        out.assign(static_cast<size_t>(count) * 48u, 0u);
++        static thread_local std::vector<float> scr;
++        static thread_local std::vector<uint32_t> flg;
++        scr.resize(static_cast<size_t>(count) * 3u);
++        flg.resize(count);
++        for (uint32_t k = 0; k < count; ++k)
++        {
++            const uint32_t rb = H + 3u * k;
++            int32_t P[4], col[4], uv[4];
++            ldi(pl, rb, P); ldi(pl, rb + 1u, col); ldi(pl, rb + 2u, uv);
++            const float pos[3] = {static_cast<float>(P[0]) * c23[0], static_cast<float>(P[1]) * c23[1], static_cast<float>(P[2]) * c23[2]};
++            float proj[4], clipv[4];
++            for (uint32_t l = 0; l < 4u; ++l)
++            {
++                proj[l] = ((V[0][l] * pos[0] + V[1][l] * pos[1]) + V[2][l] * pos[2]) + V[3][l];
++                clipv[l] = ((K[0][l] * pos[0] + K[1][l] * pos[1]) + K[2][l] * pos[2]) + K[3][l];
++            }
++            const float q = proj[3] != 0.0f ? 1.0f / proj[3] : 1.0f;
++            int32_t o[12];
++            const float st[3] = {(static_cast<float>(uv[0]) * (1.0f / 4096.0f) + c26[0]) * q, (static_cast<float>(uv[1]) * (1.0f / 4096.0f) + c26[1]) * q,
++                                 (1.0f + c26[2]) * q};
++            std::memcpy(o, st, 12);
++            o[3] = 0;
++            for (uint32_t l = 0; l < 4u; ++l)
++            {
++                const float c = static_cast<float>(col[l]) * c21[l];
++                o[4 + l] = ftoi(c < I ? c : I);
++            }
++            float s[3];
++            for (uint32_t l = 0; l < 3u; ++l) { s[l] = proj[l] * q; scr[k * 3u + l] = s[l]; o[8 + l] = ftoi(s[l] * 16.0f); }
++            float fog = c27[3] + c28[3] * proj[3];
++            fog = fog < I ? fog : I;
++            fog = fog > 0.0f ? fog : 0.0f;
++            o[11] = ftoi(fog * 16.0f);
++            flg[k] = clipFlags(clipv);
++            if (k >= 2u)
++            {
++                const int32_t marks = P[3] & 0xFFFF;
++                const float *a = &scr[(k - 2u) * 3u], *b = &scr[(k - 1u) * 3u];
++                const float d20x = a[0] - b[0], d20y = a[1] - b[1], d21x = s[0] - b[0], d21y = s[1] - b[1];
++                const float z = (marks & vi8) == 0 ? d20x * d21y - d21x * d20y : d21x * d20y - d20x * d21y;
++                const bool adc = (marks & vi6) != 0 || (flg[k] | flg[k - 1u] | flg[k - 2u]) != 0u || z < 0.0f;
++                if (adc)
++                    o[11] = static_cast<int32_t>(static_cast<uint16_t>(static_cast<int16_t>(o[11] & 0xFFFF) + vi6));
++            }
++            std::memcpy(out.data() + static_cast<size_t>(k) * 48u, o, 48);
++        }
++        return count;
++    }
++    static bool isCd8f(const uint8_t *pl, uint32_t bytes)
++    {
++        int32_t m = 0;
++        if (pl && bytes >= 16u)
++            std::memcpy(&m, pl + 12, 4);
++        return m == kCd8fMagic;
++    }
+     static uint32_t compute(const uint8_t *pl, uint32_t bytes, std::vector<uint8_t> &out)
+     {
+         constexpr uint32_t H = kGsNativeMeshHeaderQw;
+         if (!pl || bytes < H * 16u)
+             return 0u;
++        if (isCd8f(pl, bytes))
++            return computeCd8f(pl, bytes, out);
+         int32_t h0[4], h1[4];
+         ldi(pl, 0u, h0);
+         ldi(pl, 1u, h1);
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
+new file mode 100644
+index 0000000..a78b299
+--- /dev/null
++++ b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
+@@ -0,0 +1,430 @@
++#pragma once
++
++// Renderizador proprio do God Hand (receita do SotC, docs/receita-sotc.md e docs/renderizador-proprio/plano.md).
++//
++// Leitor da lista de desenho, reaproveitavel: o mesmo codigo serve ao jogo (nativo_lista.cpp, no envio do canal 1) e a
++// ferramentas fora do jogo (tools/nativo/), que leem um dump da RAM. So depende da biblioteca padrao.
++//
++// Adaptado do Vif1Walker do Celosia (amarqs182/celosia, GPL-3.0, src/lib/ps2_vif1_compact.h):
++//   1. Fluxo: a cadeia de DMA do VIF1 e percorrida onde esta, sem copiar; cada palavra do fluxo tem a sua origem na RAM.
++//   2. EstadoVif + unpack(): a memoria de dados do VU1 montada com as mesmas regras do ps2_vif1_interpreter (STCYCL,
++//      OFFSET/BASE/TOPS com buffer duplo, STMOD/STROW). Conferido no passo 2b: 1.836 de 1.836 execucoes iguais ao VIF.
++//   3. percorre(): anda pelos VIFcodes e avisa o ouvinte de cada execucao do VU1, UNPACK e DIRECT.
++//   4. GifLeitor: le um pacote GIF (o que vem nos DIRECT) e entrega escritas de registrador do GS e uploads (IMAGE).
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace nativo
++{
++    inline uint32_t palavraRam(const uint8_t *rdram, uint32_t endereco)
++    {
++        uint32_t v;
++        std::memcpy(&v, rdram + (endereco & 0x01FFFFFCu), 4);
++        return v;
++    }
++
++    inline uint64_t hashBytes(const uint8_t *p, size_t n)
++    {
++        uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
++        size_t i = 0;
++        for (; i + 8 <= n; i += 8)
++        {
++            uint64_t v;
++            std::memcpy(&v, p + i, 8);
++            h = (h ^ v) * 0xFF51AFD7ED558CCDull;
++            h ^= h >> 29;
++        }
++        for (; i < n; ++i)
++            h = (h ^ p[i]) * 0x100000001B3ull;
++        return h;
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // 1. O fluxo do VIF1, sem copia
++    struct Trecho
++    {
++        uint32_t origem;   // endereco na RAM do EE da 1a palavra
++        uint32_t palavras;
++        uint32_t inicio;   // indice da 1a palavra no fluxo
++        bool ref;          // dados de um REF (fora da cadeia montada no quadro: malha, textura)
++    };
++
++    struct Fluxo
++    {
++        const uint8_t *rdram = nullptr;
++        std::vector<Trecho> trechos;
++        uint32_t total = 0;
++        uint32_t tags = 0;
++        size_t t = 0; // trecho atual (a leitura anda quase sempre para a frente)
++
++        void junta(uint32_t origem, uint32_t palavras, bool ref = false)
++        {
++            if (palavras == 0)
++                return;
++            trechos.push_back({origem, palavras, total, ref});
++            total += palavras;
++        }
++
++        // Monta a lista de trechos a partir da tag em tadr (cada tag da dois VIFcodes, a parte de cima da tag, TTE).
++        void monta(const uint8_t *ram, uint32_t tadr)
++        {
++            rdram = ram;
++            trechos.clear();
++            trechos.reserve(40000);
++            total = 0;
++            tags = 0;
++            t = 0;
++            uint32_t a = tadr;
++            std::vector<uint32_t> pilha;
++            for (int n = 0; n < (1 << 20); ++n)
++            {
++                ++tags;
++                const uint32_t lo = palavraRam(ram, a), hi = palavraRam(ram, a + 4);
++                const uint32_t qwc = lo & 0xFFFFu, id = (lo >> 28) & 7u, endereco = hi & 0x7FFFFFFFu;
++                junta(a + 8u, 2u);
++                bool fim = false;
++                switch (id)
++                {
++                case 1: junta(a + 16u, qwc * 4u); a = a + 16u + qwc * 16u; break;                       // CNT
++                case 2: junta(a + 16u, qwc * 4u); a = endereco; break;                                 // NEXT
++                case 3: case 4: junta(endereco, qwc * 4u, true); a += 16u; break;                      // REF, REFS
++                case 5: junta(a + 16u, qwc * 4u); pilha.push_back(a + 16u + qwc * 16u); a = endereco; break; // CALL
++                case 6:                                                                                // RET
++                    junta(a + 16u, qwc * 4u);
++                    if (pilha.empty()) fim = true; else { a = pilha.back(); pilha.pop_back(); }
++                    break;
++                case 0: junta(endereco, qwc * 4u, true); fim = true; break;                            // REFE
++                default: junta(a + 16u, qwc * 4u); fim = true; break;                                  // END
++                }
++                if (fim)
++                    break;
++            }
++        }
++
++        // indice no fluxo -> endereco na RAM
++        uint32_t origemDe(uint32_t i)
++        {
++            if (i >= total)
++                return 0u;
++            while (t + 1 < trechos.size() && trechos[t + 1].inicio <= i) ++t;
++            while (t > 0 && trechos[t].inicio > i) --t;
++            return trechos[t].origem + (i - trechos[t].inicio) * 4u;
++        }
++        uint32_t palavra(uint32_t i) { return palavraRam(rdram, origemDe(i)); }
++        // o trecho de i e um REF e contem [i, i + n)?
++        bool inteiroNumRef(uint32_t i, uint32_t n)
++        {
++            if (i >= total)
++                return false;
++            origemDe(i);
++            const Trecho &tr = trechos[t];
++            return tr.ref && i + n <= tr.inicio + tr.palavras && (tr.origem & 0x01FFFFFCu) + (i - tr.inicio + n) * 4u <= 0x02000000u;
++        }
++    };
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // 2. A memoria de dados do VU1, montada pelo leitor
++    struct EstadoVif
++    {
++        uint32_t cycle = 0, base = 0, ofst = 0, tops = 0, mode = 0;
++        bool dbf = false;
++        uint32_t row[4] = {0, 0, 0, 0};
++        alignas(16) uint8_t mem[16384] = {};
++        uint8_t fresco[1024] = {}; // qwords escritos desde a ultima execucao
++        uint64_t semSuporte = 0;   // UNPACK com mascara, CL < WL ou V4-5 fora do caminho comum
++
++        // Antes de uma execucao (MSCAL/MSCNT): devolve o TOP desta execucao e vira o buffer duplo.
++        uint32_t executa()
++        {
++            const uint32_t top = tops & 0x3FFu;
++            tops = dbf ? (base & 0x3FFu) : ((base + ofst) & 0x3FFu);
++            dbf = !dbf;
++            std::memset(fresco, 0, sizeof(fresco));
++            return top;
++        }
++
++        // UNPACK para a memoria do VU1. palavraNoFluxo(k) devolve a k-esima palavra do fluxo.
++        template <typename Palavra>
++        void unpack(uint32_t cmd, uint32_t num, uint32_t imm, uint32_t inicio, Palavra palavraNoFluxo)
++        {
++            const uint32_t vn = (cmd >> 2) & 3u, vl = cmd & 3u, comps = vn + 1u;
++            const bool mascara = (cmd & 0x10u) != 0u;
++            const uint32_t n = num ? num : 256u;
++            uint32_t cl = cycle & 0xFFu, wl = (cycle >> 8) & 0xFFu;
++            if (cl == 0u) cl = 1u;
++            if (wl == 0u) wl = 1u;
++            if (mascara || cl < wl || (vl == 3u && vn != 3u))
++            {
++                ++semSuporte;
++                return;
++            }
++            const uint32_t bitsComp = vl == 0 ? 32u : vl == 1 ? 16u : vl == 2 ? 8u : 16u;
++            const uint32_t bytesVetor = (vl == 3u) ? 2u : (comps * bitsComp) / 8u;
++            uint32_t vuAddr = imm & 0x3FFu;
++            if (imm & 0x8000u)
++                vuAddr = (vuAddr + (tops & 0x3FFu)) & 0x3FFu;
++            const bool zero = (imm & 0x4000u) != 0u;
++            const uint32_t modo = mode & 3u;
++            const bool soma = (vl != 3u || vn != 3u) && (modo == 1u || modo == 2u);
++            auto byteFonte = [&](uint32_t b) -> uint8_t {
++                const uint32_t w = palavraNoFluxo(inicio + b / 4u);
++                return static_cast<uint8_t>(w >> (8u * (b & 3u)));
++            };
++            for (uint32_t k = 0; k < n; ++k)
++            {
++                const uint32_t dest = (vuAddr + (k / wl) * cl + k % wl) & 0x3FFu;
++                uint8_t *dst = mem + dest * 16u;
++                const uint32_t b0 = k * bytesVetor;
++                uint32_t v[4];
++                std::memcpy(v, dst, sizeof(v));
++                if (vl == 3u)
++                {
++                    const uint32_t packed = byteFonte(b0) | (uint32_t(byteFonte(b0 + 1)) << 8);
++                    v[0] = (packed & 0x001Fu) << 3u;
++                    v[1] = (packed & 0x03E0u) >> 2u;
++                    v[2] = (packed & 0x7C00u) >> 7u;
++                    v[3] = (packed & 0x8000u) >> 8u;
++                }
++                else
++                {
++                    for (uint32_t c = 0; c < comps; ++c)
++                    {
++                        const uint32_t bc = b0 + c * (bitsComp / 8u);
++                        if (vl == 0u)
++                            v[c] = byteFonte(bc) | (uint32_t(byteFonte(bc + 1)) << 8) | (uint32_t(byteFonte(bc + 2)) << 16) | (uint32_t(byteFonte(bc + 3)) << 24);
++                        else if (vl == 1u)
++                        {
++                            const uint16_t raw = static_cast<uint16_t>(byteFonte(bc) | (uint32_t(byteFonte(bc + 1)) << 8));
++                            v[c] = zero ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
++                        }
++                        else
++                        {
++                            const uint8_t raw = byteFonte(bc);
++                            v[c] = zero ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
++                        }
++                    }
++                    if (comps == 1)
++                        v[1] = v[2] = v[3] = v[0];
++                    if (comps == 2)
++                    {
++                        v[2] = v[0];
++                        v[3] = v[1];
++                    }
++                }
++                if (soma)
++                    for (uint32_t c = 0; c < 4u; ++c)
++                    {
++                        v[c] += row[c];
++                        if (modo == 2u)
++                            row[c] = v[c];
++                    }
++                std::memcpy(dst, v, sizeof(v));
++                fresco[dest] = 1u;
++            }
++        }
++    };
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // 3. A caminhada pelos VIFcodes
++    struct InfoUnpack
++    {
++        uint32_t cmd, num, imm;   // VIFcode
++        uint32_t codigo;          // endereco do VIFcode na RAM
++        uint32_t dados;           // endereco dos dados na RAM
++        uint32_t inicio;          // indice da 1a palavra de dados no fluxo
++        uint32_t palavras;        // tamanho dos dados
++        bool ref;                 // os dados inteiros estao num REF (fixos na RAM: malha)
++    };
++
++    // Ouvinte: qualquer tipo com estes metodos (todos chamados na ordem do fluxo):
++    //   void exec(char tipo, uint32_t startPC, uint32_t codigo, uint32_t top);  // 'M' MSCAL/MSCALF, 'C' MSCNT
++    //                                                                          // (chamado ANTES de virar o buffer)
++    //   void unpack(const InfoUnpack &u);                                      // chamado DEPOIS de aplicar na memoria
++    //   void direct(uint32_t inicio, uint32_t qwords);                          // pacote GIF no fluxo
++    // O startPC de 'C' e 0xFFFFFFFF (continua de onde o programa parou).
++    template <typename Ouvinte>
++    void percorre(Fluxo &fl, EstadoVif &vif, Ouvinte &o)
++    {
++        uint32_t i = 0;
++        const uint32_t total = fl.total;
++        auto palavraNoFluxo = [&](uint32_t k) -> uint32_t { return fl.palavra(k); };
++        while (i < total)
++        {
++            const uint32_t enderecoCodigo = fl.origemDe(i);
++            const uint32_t c = palavraRam(fl.rdram, enderecoCodigo);
++            const uint32_t cmd = (c >> 24) & 0x7Fu, imm = c & 0xFFFFu, num = (c >> 16) & 0xFFu;
++            ++i;
++            if (cmd == 0x14 || cmd == 0x15) // MSCAL, MSCALF
++            {
++                o.exec('M', imm * 8u, enderecoCodigo, vif.tops & 0x3FFu);
++                vif.executa();
++            }
++            else if (cmd == 0x17) // MSCNT
++            {
++                o.exec('C', 0xFFFFFFFFu, enderecoCodigo, vif.tops & 0x3FFu);
++                vif.executa();
++            }
++            else if (cmd == 0x01) // STCYCL
++                vif.cycle = imm;
++            else if (cmd == 0x02) // OFFSET
++            {
++                vif.ofst = imm & 0x3FFu;
++                vif.tops = vif.base & 0x3FFu;
++                vif.dbf = false;
++            }
++            else if (cmd == 0x03) // BASE
++                vif.base = imm & 0x3FFu;
++            else if (cmd == 0x05) // STMOD
++                vif.mode = imm & 3u;
++            else if (cmd == 0x4A) // MPG
++                i += (num ? num : 256u) * 2u;
++            else if (cmd == 0x50 || cmd == 0x51) // DIRECT, DIRECTHL: os dados comecam no proximo qword
++            {
++                while (i < total && ((fl.origemDe(i) >> 2) & 3u) != 0u) ++i;
++                const uint32_t qw = imm ? imm : 65536u;
++                o.direct(i, qw);
++                i += qw * 4u;
++            }
++            else if (cmd == 0x20) // STMASK
++                i += 1u;
++            else if (cmd == 0x30 || cmd == 0x31) // STROW, STCOL
++            {
++                if (cmd == 0x30)
++                    for (uint32_t k = 0; k < 4u; ++k)
++                        vif.row[k] = fl.palavra(i + k);
++                i += 4u;
++            }
++            else if (cmd >= 0x60) // UNPACK
++            {
++                const uint32_t vn = (cmd >> 2) & 3u, vl = cmd & 3u, n = num ? num : 256u;
++                const uint32_t bits = (32u >> vl) * (vn + 1u) * n;
++                const uint32_t palavrasDados = (bits + 31u) / 32u;
++                InfoUnpack u{cmd | 0x60u, num, imm, enderecoCodigo, fl.origemDe(i), i, palavrasDados, false};
++                vif.unpack(cmd, num, imm, i, palavraNoFluxo);
++                u.ref = fl.inteiroNumRef(i, palavrasDados);
++                o.unpack(u);
++                i += palavrasDados;
++            }
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // 4. Leitor de pacotes GIF (o que vem nos DIRECT)
++    //
++    // Ouvinte:
++    //   void reg(uint8_t reg, uint64_t valor);           // escrita num registrador do GS (PACKED convertido, REGLIST,
++    //                                                    // A+D); para 0x00 PRIM tambem vem o PRIM do tag (PRE=1)
++    //   void imagem(uint32_t inicio, uint32_t qwords);   // dados de um upload (IMAGE), no fluxo; um upload que
++    //                                                    // continua no DIRECT seguinte chega em mais de uma chamada
++    //   void tag(uint64_t lo, uint64_t hi);              // cada tag GIF (opcional para o uso, mas obrigatorio no tipo)
++    // Le um DIRECT inteiro; a tag que nao terminou continua na proxima chamada com o mesmo EstadoGif.
++    enum RegGS : uint8_t
++    {
++        PRIM = 0x00, RGBAQ = 0x01, ST = 0x02, UV = 0x03, XYZF2 = 0x04, XYZ2 = 0x05, TEX0_1 = 0x06, TEX0_2 = 0x07,
++        CLAMP_1 = 0x08, CLAMP_2 = 0x09, FOG = 0x0A, XYZF3 = 0x0C, XYZ3 = 0x0D, TEX1_1 = 0x14, TEX1_2 = 0x15,
++        TEX2_1 = 0x16, TEX2_2 = 0x17, XYOFFSET_1 = 0x18, XYOFFSET_2 = 0x19, PRMODECONT = 0x1A, PRMODE = 0x1B,
++        TEXCLUT = 0x1C, SCANMSK = 0x22, MIPTBP1_1 = 0x34, MIPTBP1_2 = 0x35, MIPTBP2_1 = 0x36, MIPTBP2_2 = 0x37,
++        TEXA = 0x3B, FOGCOL = 0x3D, TEXFLUSH = 0x3F, SCISSOR_1 = 0x40, SCISSOR_2 = 0x41, ALPHA_1 = 0x42,
++        ALPHA_2 = 0x43, DIMX = 0x44, DTHE = 0x45, COLCLAMP = 0x46, TEST_1 = 0x47, TEST_2 = 0x48, PABE = 0x49,
++        FBA_1 = 0x4A, FBA_2 = 0x4B, FRAME_1 = 0x4C, FRAME_2 = 0x4D, ZBUF_1 = 0x4E, ZBUF_2 = 0x4F, BITBLTBUF = 0x50,
++        TRXPOS = 0x51, TRXREG = 0x52, TRXDIR = 0x53, FINISH = 0x61, SIGNAL = 0x60, LABEL = 0x62,
++    };
++
++    // O GIF guarda a tag em andamento entre transferencias: um upload IMAGE (e, em tese, um PACKED/REGLIST longo)
++    // continua no DIRECT seguinte. Medido no ramdump-30 (04/12): 330 de 339 tags IMAGE passam do fim do DIRECT onde
++    // comecam. Por isso o estado fica aqui e persiste entre chamadas de leGif.
++    struct EstadoGif
++    {
++        uint32_t loops = 0;   // NLOOP que falta (PACKED: ciclos completos; IMAGE: qwords; REGLIST: registradores)
++        uint32_t flg = 0, nreg = 0, r = 0; // r: proximo registrador dentro do ciclo (PACKED) ou da lista (REGLIST)
++        uint64_t hi = 0;
++        bool reglistMeio = false; // REGLIST: a metade de cima do qword atual ainda nao foi lida
++    };
++
++    template <typename Ouvinte>
++    uint32_t leGif(Fluxo &fl, uint32_t inicio, uint32_t qwords, Ouvinte &o, EstadoGif &e)
++    {
++        uint32_t q = 0;
++        auto w = [&](uint32_t qi, uint32_t k) { return fl.palavra(inicio + qi * 4u + k); };
++        auto dw = [&](uint32_t qi, uint32_t k) { return uint64_t(w(qi, k)) | (uint64_t(w(qi, k + 1)) << 32); };
++        while (q < qwords)
++        {
++            if (e.loops == 0)
++            {
++                const uint64_t lo = dw(q, 0), hi = dw(q, 2);
++                o.tag(lo, hi);
++                ++q;
++                const uint32_t nloop = lo & 0x7FFFu;
++                const bool pre = (lo >> 46) & 1u;
++                e.flg = (lo >> 58) & 3u;
++                e.nreg = (lo >> 60) & 0xFu;
++                if (e.nreg == 0)
++                    e.nreg = 16;
++                e.hi = hi;
++                e.r = 0;
++                e.reglistMeio = false;
++                if (pre && e.flg == 0)
++                    o.reg(PRIM, (lo >> 47) & 0x7FFu);
++                e.loops = e.flg == 1 ? nloop * e.nreg : nloop;
++                if (e.flg == 3)
++                    e.flg = 2;
++                continue;
++            }
++            if (e.flg == 0) // PACKED: um qword por registrador
++            {
++                const uint32_t d = (e.hi >> (4u * e.r)) & 0xFu;
++                const uint32_t x = w(q, 0), y = w(q, 1), z = w(q, 2), a = w(q, 3);
++                ++q;
++                if (++e.r == e.nreg)
++                {
++                    e.r = 0;
++                    --e.loops;
++                }
++                switch (d)
++                {
++                case 0x0: o.reg(PRIM, x & 0x7FFu); break;
++                case 0x1: o.reg(RGBAQ, uint64_t(x & 0xFFu) | (uint64_t(y & 0xFFu) << 8) | (uint64_t(z & 0xFFu) << 16) | (uint64_t(a & 0xFFu) << 24)); break;
++                case 0x2: o.reg(ST, uint64_t(x) | (uint64_t(y) << 32)); break; // Q (z) fica de fora
++                case 0x3: o.reg(UV, uint64_t(x & 0x3FFFu) | (uint64_t(y & 0x3FFFu) << 16)); break;
++                case 0x4:
++                    o.reg((a >> 15) & 1u ? XYZF3 : XYZF2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) |
++                                                             (uint64_t((z >> 4) & 0xFFFFFFu) << 32) | (uint64_t((a >> 4) & 0xFFu) << 56));
++                    break;
++                case 0x5:
++                    o.reg((a >> 15) & 1u ? XYZ3 : XYZ2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) | (uint64_t(z) << 32));
++                    break;
++                case 0xA: o.reg(FOG, uint64_t((a >> 4) & 0xFFu) << 56); break;
++                case 0xE: o.reg(static_cast<uint8_t>(z & 0xFFu), uint64_t(x) | (uint64_t(y) << 32)); break;
++                case 0xF: break; // NOP
++                default: o.reg(static_cast<uint8_t>(d), uint64_t(x) | (uint64_t(y) << 32)); break; // TEX0, CLAMP...
++                }
++            }
++            else if (e.flg == 1) // REGLIST: 64 bits por registrador; com quantidade impar, o ultimo qword e completado
++            {
++                const uint32_t d = (e.hi >> (4u * e.r)) & 0xFu;
++                if (d != 0xE && d != 0xF)
++                    o.reg(static_cast<uint8_t>(d), dw(q, e.reglistMeio ? 2u : 0u));
++                if (++e.r == e.nreg)
++                    e.r = 0;
++                --e.loops;
++                if (e.reglistMeio || e.loops == 0)
++                {
++                    ++q;
++                    e.reglistMeio = false;
++                }
++                else
++                    e.reglistMeio = true;
++            }
++            else // IMAGE
++            {
++                const uint32_t n = e.loops < qwords - q ? e.loops : qwords - q;
++                o.imagem(inicio + q * 4u, n);
++                q += n;
++                e.loops -= n;
++            }
++        }
++        return q;
++    }
++}
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp
+new file mode 100644
+index 0000000..979e1ca
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/espera_ociosa.cpp
+@@ -0,0 +1,90 @@
++// Fase 1 do plano do Celosia (docs/native_port_plan.md do amarqs182/celosia, GPL-3.0): "no core spun by the idle loop".
++// No SotC o laco ocioso era a thread idle do jogo; o EeScheduler::idleWait deles dorme ate o proximo evento em vez de
++// girar. No God Hand quem gira e a propria main (func_0030AC40): em 0x30AD98-0x30ADAC ela chama func_002B4BC0 (o servico
++// do middleware) e confere o contador de vblank em 0x753D80 contra o alvo em s0+0x570, sem parar, ate o alvo chegar.
++// O mesmo em 0x30ADD8-0x30ADEC, com o alvo no byte em s0+0x569 (o laco que gira na luta, medido no PC).
++//
++// Adaptacao: func_002B4BC0 passa por aqui. Ela roda igual (a recompilada); se quem chamou foi um desses lacos
++// e o contador ainda nao chegou ao alvo, a thread do jogo dorme ate o proximo vblank (eeWaitVSyncTicks, o mesmo caminho
++// da syscall de espera de vblank) e volta no jal do laco: chama o servico de novo e confere outra vez, como o laco faria.
++//
++//   PS2X_ESPERA_OCIOSA=1   liga (desligada por padrao)
++
++#include "runtime/godhand_nativas.h"
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        constexpr uint32_t kServico = 0x002B4BC0u;    // func_002B4BC0
++        // os dois lacos da main que chamam o servico e conferem o contador de vblank
++        constexpr uint32_t kInicioLaco1 = 0x0030AD98u, kRetornoLaco1 = 0x0030ADA0u;
++        constexpr uint32_t kInicioLaco2 = 0x0030ADD8u, kRetornoLaco2 = 0x0030ADE0u;
++        constexpr uint32_t kContador = 0x00753D80u; // lw $v0, 0x3D80($s1), s1 = 0x750000
++
++        PS2Runtime::RecompiledFunction g_original = nullptr;
++        std::atomic<uint64_t> g_voltas{0}, g_esperas{0};
++
++        void relatorio()
++        {
++            static auto ultimo = std::chrono::steady_clock::now();
++            const auto agora = std::chrono::steady_clock::now();
++            if (agora - ultimo < std::chrono::seconds(10))
++                return;
++            ultimo = agora;
++            std::fprintf(stderr, "[espera-ociosa] voltas do laco %llu, esperas de vblank %llu (ultimos 10 s)\n",
++                         (unsigned long long)g_voltas.exchange(0), (unsigned long long)g_esperas.exchange(0));
++        }
++
++        void servicoComEspera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            const uint32_t ra = GPR_U32(ctx, 31);
++            g_original(rdram, ctx, runtime);
++            if (ctx->pc != ra) // a recompilada parou no meio (o agendador pediu): volta depois pelo mesmo pc
++                return;
++            uint32_t alvo, inicio;
++            if (ra == kRetornoLaco1) // 0x30AD98: espera o contador chegar ao alvo em s0+0x570 (palavra)
++            {
++                alvo = READ32(ADD32(GPR_U32(ctx, 16), 0x570u));
++                inicio = kInicioLaco1;
++            }
++            else if (ra == kRetornoLaco2) // 0x30ADD8: espera o contador chegar ao byte em s0+0x569
++            {
++                alvo = READ8(ADD32(GPR_U32(ctx, 16), 0x569u));
++                inicio = kInicioLaco2;
++            }
++            else
++                return; // outra chamada do servico: segue igual
++            g_voltas.fetch_add(1, std::memory_order_relaxed);
++            relatorio();
++            if (READ32(kContador) < alvo)
++            {
++                g_esperas.fetch_add(1, std::memory_order_relaxed);
++                runtime->eeWaitVSyncTicks(1u, inicio); // nao volta: a thread dorme e retoma no jal do laco
++            }
++        }
++    }
++
++    void instalarEsperaOciosa(PS2Runtime &runtime)
++    {
++        const char *v = std::getenv("PS2X_ESPERA_OCIOSA");
++        if (!(v && *v == '1'))
++            return;
++        g_original = runtime.lookupFunction(kServico);
++        if (!g_original)
++        {
++            std::fprintf(stderr, "[espera-ociosa] sem func_002B4BC0 na tabela, desligada\n");
++            return;
++        }
++        runtime.registerFunction(kServico, &servicoComEspera);
++        std::fprintf(stderr, "[espera-ociosa] ligada: a main dorme ate o vblank em vez de girar em 0x30AD98\n");
++    }
++}
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+index 06fc6ac..769692b 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+@@ -13,4 +13,5 @@ namespace godhand_nativas
+ {
+     // nativas_vu0.cpp: biblioteca matematica do SDK (VU0 em modo macro)
+     void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+ }
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+index e4af441..9dba800 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+@@ -35,6 +35,7 @@ namespace godhand_nativas
+         // A lista. Cada linha: endereco da funcao no jogo, nome (o do codigo gerado), a nativa.
+         Nativa g_lista[] = {
+             {0x0030A2E0u, "sceVu0MulMatrix", &nat_sceVu0MulMatrix},
++            {0x002A3930u, "func_002A3930", &nat_func_002A3930},
+         };
+         constexpr size_t kTotal = sizeof(g_lista) / sizeof(g_lista[0]);
+ 
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+index b71bf79..9a61c7f 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "godhand_nativas_lista.h"
+ 
++#include <cstring>
++
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
+ 
+@@ -51,4 +53,31 @@ namespace godhand_nativas
+         SET_GPR_S32(ctx, 4, static_cast<int32_t>(a0));
+         ctx->pc = GPR_U32(ctx, 31);
+     }
++
++    // func_002A3930 @0x2A3930 (folha, 29 instrucoes): vf12 = vf4*v.x + vf5*v.y + vf6*v.z + vf7*vf0.w com v = *(a1);
++    // vclipw.xyz vf12, vf12w; *(a0) = vf12; v0 = flags de clipping. Transforma um ponto pela matriz em vf4..vf7.
++    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const __m128 v = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 5), 0)));
++        ctx->vu0_vf[8] = v;
++        __m128 acc = PS2_VMUL(ctx->vu0_vf[4], bc(v, 0));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[5], bc(v, 1)));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[6], bc(v, 2)));
++        ctx->vu0_acc = acc;
++        const __m128 r = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[7], bc(ctx->vu0_vf[0], 3)));
++        ctx->vu0_vf[12] = r;
++        uint32_t fs[4];
++        std::memcpy(fs, &r, sizeof(fs));
++        const int32_t limit = (fs[3] & 0x7F800000u) != 0u ? static_cast<int32_t>(fs[3] & 0x7FFFFFFFu) : 0x007FFFFF;
++        uint32_t flags = 0u;
++        for (uint32_t c = 0; c < 3u; ++c)
++        {
++            if (static_cast<int32_t>(fs[c]) > limit) flags |= 1u << (c * 2u);
++            if (static_cast<int32_t>(fs[c] ^ 0x80000000u) > limit) flags |= 2u << (c * 2u);
++        }
++        ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | flags) & 0xFFFFFF;
++        WRITE128(ADD32(GPR_U32(ctx, 4), 0), _mm_castps_si128(r));
++        SET_GPR_U32(ctx, 2, ctx->vu0_clip_flags & 0x00FFFFFFu);
++        ctx->pc = GPR_U32(ctx, 31);
++    }
+ }
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp
+new file mode 100644
+index 0000000..315787c
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp
+@@ -0,0 +1,163 @@
++// Renderizador nativo do God Hand, passo 1: o leitor da lista de desenho (docs/receita-sotc.md).
++//
++// Adaptado do Vif1Walker do Celosia (amarqs182/celosia, GPL-3.0, src/lib/ps2_vif1_compact.h): a cadeia de DMA do VIF1
++// e percorrida onde esta, sem copiar nada. Aqui, por enquanto, so para conferir: para cada execucao do VU1 (MSCAL,
++// MSCALF, MSCNT) e cada UNPACK grava uma linha no mesmo formato do rastreio do interpretador (PS2X_VU1_TRACE):
++//   M <startPC> <endereco do codigo>        C <endereco do codigo>        U <opcode> <num> <imm> <codigo> <dados>
++// (sem TOP/ITOP, que o leitor nao calcula). tools/fase1/compara_lista.py compara os dois arquivos.
++//
++//   PS2X_NATIVO_LISTA=<arquivo>   liga o leitor (desligado por padrao); PS2X_NATIVO_LISTA_MAX=<n> envios (padrao 60)
++
++#include "runtime/godhand_nativas.h"
++#include "runtime/nativo/vif1_leitor.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <chrono>
++#include <unordered_map>
++#include <vector>
++
++uint64_t ps2xVu1SnapTickNow(); // ps2_vif1_interpreter.cpp: o field atual (com PS2X_VU1_SNAP ligado)
++
++// O leitor em si (fluxo sem copia, memoria do VU1, VIFcodes) fica em include/runtime/nativo/vif1_leitor.h, que as
++// ferramentas fora do jogo (tools/nativo/) tambem usam. Aqui ficam so o texto de conferencia, o snap e o cache.
++namespace godhand_nativas
++{
++    namespace
++    {
++        // Cache das malhas (passo 2): cada bloco REF lido por um UNPACK, pelo endereco + tamanho, com o conteudo.
++        struct Bloco
++        {
++            uint64_t conteudo;
++            uint32_t quadro;
++        };
++        std::unordered_map<uint64_t, Bloco> g_blocos;
++        uint32_t g_quadro = 0;
++
++        // Passo 2b: a memoria de dados do VU1 montada pelo proprio leitor. Persiste entre envios, como o VIF1.
++        nativo::EstadoVif g_vif;
++
++        FILE *arquivoSnap()
++        {
++            static FILE *f = []() -> FILE * {
++                const char *p = std::getenv("PS2X_NATIVO_SNAP");
++                return (p && *p) ? std::fopen(p, "wb") : nullptr;
++            }();
++            return f;
++        }
++
++        bool snapNesteEnvio()
++        {
++            if (!arquivoSnap())
++                return false;
++            const char *v = std::getenv("PS2X_NATIVO_SNAP_FIELDS");
++            unsigned long long de = 0, ate = 0;
++            if (!v || std::sscanf(v, "%llu,%llu", &de, &ate) != 2)
++                return false;
++            const uint64_t tick = ps2xVu1SnapTickNow();
++            return tick >= de && tick <= ate;
++        }
++
++        // Grava a memoria antes de uma execucao: o registro do PS2X_VU1_SNAP ('V','S',tipo,0, startPC, top, itop, hash,
++        // 16 KB) seguido dos 1024 bytes "fresco" (1 = qword escrito por UNPACK desde a execucao anterior).
++        void gravaSnap(char tipo, uint32_t startPC, uint32_t top)
++        {
++            FILE *f = arquivoSnap();
++            const uint8_t head[4] = {'V', 'S', static_cast<uint8_t>(tipo), 0u};
++            const uint32_t itop = 0;
++            const uint64_t h = 0;
++            std::fwrite(head, 1, 4, f);
++            std::fwrite(&startPC, 4, 1, f);
++            std::fwrite(&top, 4, 1, f);
++            std::fwrite(&itop, 4, 1, f);
++            std::fwrite(&h, 8, 1, f);
++            std::fwrite(g_vif.mem, 1, sizeof(g_vif.mem), f);
++            std::fwrite(g_vif.fresco, 1, sizeof(g_vif.fresco), f);
++        }
++
++        FILE *arquivo()
++        {
++            static FILE *f = []() -> FILE * {
++                const char *p = std::getenv("PS2X_NATIVO_LISTA");
++                return (p && *p) ? std::fopen(p, "w") : nullptr;
++            }();
++            return f;
++        }
++
++        // O mesmo texto de antes da mudanca para o leitor reaproveitavel (compara_lista.py segue valendo).
++        struct OuvinteTexto
++        {
++            FILE *f;
++            const uint8_t *rdram;
++            bool snap;
++            uint64_t blocos = 0, bytesRef = 0, novos = 0, mudaram = 0, iguais = 0, repetidosNoQuadro = 0;
++
++            void exec(char tipo, uint32_t startPC, uint32_t codigo, uint32_t top)
++            {
++                if (tipo == 'M')
++                    std::fprintf(f, "M %x %x\n", startPC, codigo);
++                else
++                    std::fprintf(f, "C %x\n", codigo);
++                if (snap)
++                    gravaSnap(tipo, startPC, top);
++            }
++            void direct(uint32_t, uint32_t) {}
++            void unpack(const nativo::InfoUnpack &u)
++            {
++                std::fprintf(f, "U %x %x %x %x %x\n", u.cmd, u.num, u.imm, u.codigo, u.dados);
++                if (!u.ref)
++                    return;
++                // malha: o bloco inteiro esta num REF (fixo na RAM). Chave = endereco + tamanho; conteudo = hash.
++                const uint32_t bytes = u.palavras * 4u;
++                const uint64_t chave = (uint64_t(u.dados) << 20) ^ bytes;
++                const uint64_t h = nativo::hashBytes(rdram + (u.dados & 0x01FFFFFCu), bytes);
++                ++blocos;
++                bytesRef += bytes;
++                auto it = g_blocos.find(chave);
++                if (it == g_blocos.end())
++                {
++                    g_blocos.emplace(chave, Bloco{h, g_quadro});
++                    ++novos;
++                }
++                else if (it->second.quadro == g_quadro)
++                    ++repetidosNoQuadro;
++                else
++                {
++                    (it->second.conteudo == h ? iguais : mudaram) += 1;
++                    it->second.conteudo = h;
++                    it->second.quadro = g_quadro;
++                }
++            }
++        };
++    }
++
++    bool nativoListaLigado() { return arquivo() != nullptr; }
++
++    void nativoListaNoEnvio(const uint8_t *rdram, uint32_t tadr)
++    {
++        FILE *f = arquivo();
++        if (!f || !rdram)
++            return;
++        static long envios = 0;
++        static const long maxEnvios = [] { const char *v = std::getenv("PS2X_NATIVO_LISTA_MAX"); return v ? std::atol(v) : 60L; }();
++        if (envios >= maxEnvios)
++            return;
++        ++envios;
++
++        static nativo::Fluxo fl;
++        fl.monta(rdram, tadr);
++        std::fprintf(f, "K %x %u\n", tadr, fl.total);
++        ++g_quadro;
++        const auto t0 = std::chrono::steady_clock::now();
++        OuvinteTexto o{f, rdram, snapNesteEnvio()};
++        nativo::percorre(fl, g_vif, o);
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        std::fprintf(f, "S blocos %llu KB %llu novos %llu iguais %llu mudaram %llu repetidos_no_quadro %llu ms %.3f cache %zu sem_suporte %llu\n",
++                     (unsigned long long)o.blocos, (unsigned long long)(o.bytesRef / 1024u), (unsigned long long)o.novos,
++                     (unsigned long long)o.iguais, (unsigned long long)o.mudaram, (unsigned long long)o.repetidosNoQuadro, ms,
++                     g_blocos.size(), (unsigned long long)g_vif.semSuporte);
++        std::fflush(f);
++    }
++}
+diff --git a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+index f3d9147..6a27ba3 100644
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -71,6 +71,151 @@
+     }
+     std::bitset<kBlocks> xferBlocks;
+     bool xferBlocksValid = false;
++    // F2 (03/12): PS2X_GS_RASTER_CONTENTGEN=1: a geracao de cada bloco de 256 bytes escrito por inteiro numa
++    // transferencia passa a ser um hash do conteudo (bytes + geometria da transferencia + bloco), nao um contador.
++    // Quando o jogo reenvia a mesma textura para o mesmo lugar depois de outra ter passado por ali (texturas em
++    // fluxo pela VRAM, ~1,9 MB por quadro, 90-100% iguais entre quadros), as geracoes voltam aos valores de antes e
++    // a textura ja decodificada (e a identidade da CLUT) e reaproveitada. Blocos escritos em parte (bordas, formatos
++    // que so trocam alguns bits: CT24, Z24, T8H, T4HL, T4HH) recebem um valor novo e unico, como antes.
++    uint32_t xferPsm = 0u, xferBase = 0u, xferBw = 1u;
++    int xferX0 = 0, xferY0 = 0, xferX1 = -1, xferY1 = -1;
++    uint64_t genUnique = 0u, contentRestores = 0u, contentBlocks = 0u, partialBlocks = 0u, clutExact = 0u, clutCoarse = 0u;
++    std::unordered_map<uint64_t, uint64_t> partialGeom;
++    // blocos escritos em parte (ex.: paletas de 16 cores CT32 8x2, 4 por bloco): a identidade do bloco e a do conteudo
++    // de fora (base) mais a lista dos pedacos escritos (retangulo + hash), na ordem do retangulo. Pedaco que cobre
++    // outro por inteiro o substitui; sobreposicao parcial ou outro formato/base/largura: base nova e unica.
++    struct SubWrite { uint64_t geom = 0u, content = 0u; int x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
++    struct BlockSubs { uint64_t base = 0u; std::vector<SubWrite> parts; };
++    std::unordered_map<uint32_t, BlockSubs> blockSubs;
++    std::array<uint8_t, kPages> coarseWhy{};
++    uint8_t coarseWhyNow = 2u;
++    uint64_t cgCoarseWhy[8]{}, storeBlockPages = 0u;
++    uint64_t subRestores = 0u, subCollapses = 0u, cgWhyCoarse = 0u, cgWhyBlocks = 0u, cgBumpFallback = 0u, cgNoBlocks = 0u;
++    uint64_t partialBlockGen(uint32_t b, const SubWrite &w)
++    {
++        auto found = blockSubs.find(b);
++        if (found == blockSubs.end())
++        {
++            found = blockSubs.emplace(b, BlockSubs{}).first;
++            found->second.base = blockGen[b];
++        }
++        BlockSubs &bs = found->second;
++        bool collapse = false;
++        for (auto it = bs.parts.begin(); it != bs.parts.end();)
++        {
++            const bool overlap = !(it->x1 < w.x0 || w.x1 < it->x0 || it->y1 < w.y0 || w.y1 < it->y0);
++            if (it->geom != w.geom)
++            {   // coordenadas de outro formato/base/largura: nao da para saber se sobrepoe
++                collapse = true;
++                break;
++            }
++            if (!overlap) { ++it; continue; }
++            if (it->x0 >= w.x0 && it->x1 <= w.x1 && it->y0 >= w.y0 && it->y1 <= w.y1)
++                it = bs.parts.erase(it);
++            else { collapse = true; break; }
++        }
++        if (collapse || bs.parts.size() >= 16u)
++        {
++            ++subCollapses;
++            bs.base = nextUniqueGen();
++            bs.parts.clear();
++        }
++        bs.parts.push_back(w);
++        std::sort(bs.parts.begin(), bs.parts.end(), [](const SubWrite &a, const SubWrite &c) { return a.y0 != c.y0 ? a.y0 < c.y0 : a.x0 < c.x0; });
++        uint64_t h = mix64(0x5Bu, bs.base);
++        for (const SubWrite &part : bs.parts)
++            h = mix64(mix64(h, part.content), (static_cast<uint64_t>(part.x0) << 48) | (static_cast<uint64_t>(part.y0) << 32) |
++                                                  (static_cast<uint64_t>(part.x1) << 16) | static_cast<uint64_t>(part.y1));
++        if (blockGen[b] == h)
++            ++subRestores;
++        return h;
++    }
++    static bool contentGenOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_CONTENTGEN"); return e && *e == '1'; }();
++        return v;
++    }
++    uint64_t nextUniqueGen() { return mix64(0xD1B54A32D192ED03ull, ++genUnique); }
++    static bool blockCell(uint32_t psm, int &cw, int &ch)
++    {
++        switch (psm)
++        {
++        case 0x00u: case 0x30u: cw = 8; ch = 8; return true;                         // CT32, Z32
++        case 0x02u: case 0x0Au: case 0x32u: case 0x3Au: cw = 16; ch = 8; return true; // CT16, CT16S, Z16, Z16S
++        case 0x13u: cw = 16; ch = 16; return true;                                    // T8
++        case 0x14u: cw = 32; ch = 16; return true;                                    // T4
++        default: return false;                                                        // escrita parcial dos bytes do bloco
++        }
++    }
++    void derivePageGen(uint32_t page)
++    {
++        uint64_t h = mix64(0x7Au, pageGenCoarse[page]);
++        for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
++            h = mix64(h, blockGen[b]);
++        pageGen[page] = h;
++    }
++    // chamada no lugar de bumpPages(xferPages) quando a transferencia nao foi pulada
++    void contentBumpTransfer(uint64_t contentHash)
++    {
++        int cw = 0, ch = 0;
++        const bool fullFormat = blockCell(xferPsm, cw, ch);
++        if (!xferBlocksValid || !fullFormat || xferX1 < xferX0 || xferY1 < xferY0)
++        {
++            ++cgBumpFallback;
++            bumpPages(xferPages);
++            return;
++        }
++        const GSSwizzle::Format &format = GSSwizzle::GetFormat(xferPsm);
++        const bool inRange = xferX1 < 2048 && xferY1 < 2048;
++        std::bitset<kPages> touched;
++        for (int cy = (xferY0 / ch) * ch; cy <= xferY1; cy += ch)
++            for (int cx = (xferX0 / cw) * cw; cx <= xferX1; cx += cw)
++            {
++                const GSSwizzle::Location loc = GSSwizzle::Locate(format, xferBase, xferBw, static_cast<uint32_t>(cx) & 2047u,
++                                                                  static_cast<uint32_t>(cy) & 2047u);
++                const uint32_t b = (loc.byte >> 8u) % kBlocks;
++                const bool cover = inRange && cx >= xferX0 && cy >= xferY0 && cx + cw - 1 <= xferX1 && cy + ch - 1 <= xferY1;
++                uint64_t g;
++                if (cover)
++                {
++                    g = mix64(mix64(contentHash, xferKey), b);
++                    blockSubs.erase(b);
++                }
++                else if (inRange)
++                {
++                    SubWrite w;
++                    w.geom = (static_cast<uint64_t>(xferPsm) << 48) | (static_cast<uint64_t>(xferBw) << 32) | xferBase;
++                    w.content = mix64(contentHash, xferKey);
++                    w.x0 = std::max(cx, xferX0);
++                    w.y0 = std::max(cy, xferY0);
++                    w.x1 = std::min(cx + cw - 1, xferX1);
++                    w.y1 = std::min(cy + ch - 1, xferY1);
++                    g = partialBlockGen(b, w);
++                }
++                else
++                {
++                    g = nextUniqueGen();
++                    blockSubs.erase(b);
++                }
++                if (cover)
++                {
++                    ++contentBlocks;
++                    if (blockGen[b] == g)
++                        ++contentRestores; // ja tinha esse conteudo (o atalho xferLast nao viu)
++                }
++                else
++                {
++                    ++partialBlocks;
++                    ++partialGeom[(static_cast<uint64_t>(xferPsm) << 32) | (static_cast<uint64_t>(xferX1 - xferX0 + 1) << 16) | static_cast<uint64_t>(xferY1 - xferY0 + 1)];
++                }
++                blockGen[b] = g;
++                touched.set(b / 32u);
++            }
++        for (uint32_t page = 0; page < kPages; ++page)
++            if (touched.test(page))
++                derivePageGen(page);
++        ++pageGenAll;
++    }
+     void bumpPages(const std::bitset<kPages> &pages)
+     {
+         for (uint32_t page = 0; page < kPages; ++page)
+@@ -81,10 +226,19 @@
+                 {
+                     for (uint32_t b = page * 32u; b < page * 32u + 32u && b < kBlocks; ++b)
+                         if (xferBlocks.test(b))
+-                            ++blockGen[b];
++                        {
++                            blockGen[b] = contentGenOn() ? nextUniqueGen() : blockGen[b] + 1u;
++                            if (contentGenOn())
++                                blockSubs.erase(b);
++                        }
+                 }
+                 else
+-                    ++pageGenCoarse[page];
++                {
++                    pageGenCoarse[page] = contentGenOn() ? nextUniqueGen() : pageGenCoarse[page] + 1u;
++                    coarseWhy[page] = 5u;
++                }
++                if (contentGenOn())
++                    derivePageGen(page);
+             }
+         ++pageGenAll;
+     }
+@@ -98,6 +252,8 @@
+         auto it = xferLast.find(xferKey);
+         if (it != xferLast.end() && it->second.hash == h && it->second.genSig == pagesGenSig(xferPages))
+             ++xferSkipped;
++        else if (contentGenOn())
++            contentBumpTransfer(h);
+         else
+             bumpPages(xferPages);
+         if (xferLast.size() > 4096u)
+@@ -126,6 +282,13 @@
+             const int x0 = static_cast<int>(command.trxpos.dsax), y0 = static_cast<int>(command.trxpos.dsay);
+             xferBlocksValid = markBlocks(xferBlocks, b.dpsm, b.dbp, std::max<uint32_t>(b.dbw, 1u), x0, y0,
+                                          x0 + std::max<int>(command.trxreg.rrw, 1) - 1, y0 + std::max<int>(command.trxreg.rrh, 1) - 1);
++            xferPsm = b.dpsm;
++            xferBase = b.dbp;
++            xferBw = std::max<uint32_t>(b.dbw, 1u);
++            xferX0 = x0;
++            xferY0 = y0;
++            xferX1 = x0 + static_cast<int>(command.trxreg.rrw) - 1;
++            xferY1 = y0 + static_cast<int>(command.trxreg.rrh) - 1;
+         }
+         xferTrack = true;
+         xferDecided = false;
+@@ -214,6 +377,7 @@
+                     if (blocks.test(b))
+                         id = mix64(id, (static_cast<uint64_t>(b) << 32) | blockGen[b]);
+             }
++        ++(exact ? clutExact : clutCoarse);
+         const uint32_t mask = clutBlockMask(psm, cpsm, csm, csa);
+         for (uint32_t b = 0; b < 32u; ++b)
+             if (mask & (1u << b))
+@@ -225,9 +389,9 @@
+         for (auto &b : clutBlockId)
+             b = mix64(0xC1u, ++clutUnique);
+     }
+-    std::array<uint32_t, kPages> pageGen{};
+-    std::array<uint32_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
+-    std::vector<uint32_t> blockGen = std::vector<uint32_t>(kBlocks, 0u); // escritas de transferencia, por bloco de 256 bytes
++    std::array<uint64_t, kPages> pageGen{};
++    std::array<uint64_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
++    std::vector<uint64_t> blockGen = std::vector<uint64_t>(kBlocks, 0u); // escritas de transferencia, por bloco de 256 bytes
+     uint64_t pageGenAll = 0u; // sobe a cada mudanca em pageGen (atalho do cache de texturas)
+     uint64_t lastTexKey = ~0ull, lastTexGenAll = ~0ull;
+     GLuint lastTex = 0u;
+@@ -241,6 +405,9 @@
+         uint64_t lastUse = 0u;
+         std::bitset<kPages> pages;
+         std::vector<uint16_t> pageList; // paginas lidas (dependem so da chave): calculadas uma vez
++        std::vector<uint32_t> blockList; // contentgen: blocos lidos (vazio = so paginas)
++        uint64_t genCoarse = 0u;
++        std::vector<uint64_t> coarseSeen;
+         uint32_t orig[4]{};
+         uint32_t listW = 0u, listH = 0u;
+     };
+@@ -639,7 +806,9 @@ layout(std430, binding = 16) readonly buffer MeshIn { uint mIn[]; };
+ layout(std430, binding = 17) readonly buffer MeshJobs { uvec4 mJob[]; };
+ layout(std430, binding = 18) writeonly buffer MeshOut { float mOut[]; };
+ layout(std430, binding = 19) buffer MeshTmp { vec4 mTmp[]; };
++layout(std430, binding = 20) readonly buffer MeshStore { uint mSt[]; };
+ uint gBase;
++ivec4 RI(uint w) { return ivec4(uvec4(mSt[w], mSt[w + 1u], mSt[w + 2u], mSt[w + 3u])); }
+ vec4 Q(uint q) { uint o = gBase + q * 4u; return uintBitsToFloat(uvec4(mIn[o], mIn[o + 1u], mIn[o + 2u], mIn[o + 3u])); }
+ ivec4 QI(uint q) { uint o = gBase + q * 4u; return ivec4(uvec4(mIn[o], mIn[o + 1u], mIn[o + 2u], mIn[o + 3u])); }
+ int s16(int v) { return (v << 16) >> 16; }
+@@ -660,6 +829,41 @@ void main()
+     uint count = ja.y, outV = ja.z, tmp = ja.w;
+     float ofx = uintBitsToFloat(jb.x), ofy = uintBitsToFloat(jb.y), zmax = uintBitsToFloat(jb.z);
+     ivec4 h0 = QI(0u), h1 = QI(1u);
++    if (jb.w != 0u)
++    {   // cd8f (cenario): mesma conta do GSNativeMesh::computeCd8f; registros na guarda (jb.w)
++        int vi6 = h0.y, cvi8 = h0.z;
++        float I = intBitsToFloat(h1.x);
++        vec4 V0 = Q(2u), V1 = Q(3u), V2 = Q(4u), V3 = Q(5u), K0 = Q(6u), K1 = Q(7u), K2 = Q(8u), K3 = Q(9u);
++        vec4 c21 = Q(10u), c23 = Q(11u), c26 = Q(12u), c27 = Q(13u), c28 = Q(14u);
++        for (uint k = gl_LocalInvocationID.x; k < count; k += 64u)
++        {
++            uint rw = jb.w + 12u * k;
++            ivec4 P = RI(rw), col = RI(rw + 4u), uv = RI(rw + 8u);
++            vec3 pos = vec3(P.xyz) * c23.xyz;
++            vec4 proj = ((V0 * pos.x + V1 * pos.y) + V2 * pos.z) + V3;
++            vec4 clipv = ((K0 * pos.x + K1 * pos.y) + K2 * pos.z) + K3;
++            float q = proj.w != 0.0 ? 1.0 / proj.w : 1.0;
++            vec4 c = min(vec4(col) * c21, vec4(I));
++            uvec4 rgba = uvec4(ivec4(ftoi(c.x), ftoi(c.y), ftoi(c.z), ftoi(c.w))) & 0xFFu;
++            vec3 s = proj.xyz * q;
++            uint X = uint(ftoi(s.x * 16.0)) & 0xFFFFu, Y = uint(ftoi(s.y * 16.0)) & 0xFFFFu;
++            uint Z = (uint(ftoi(s.z * 16.0)) >> 4u) & 0xFFFFFFu;
++            float fog = max(min(c27.w + c28.w * proj.w, I), 0.0);
++            uint F = (uint(ftoi(fog * 16.0)) >> 4u) & 0xFFu;
++            vec3 st = vec3((vec2(uv.xy) * (1.0 / 4096.0) + c26.xy) * q, (1.0 + c26.z) * q);
++            if (st.z == 0.0) st.z = 1.0;
++            float x = float(X) / 16.0 - ofx + 0.5, y = float(Y) / 16.0 - ofy + 0.5;
++            float zf = (floor(clamp(float(Z), 0.0, zmax)) + 1.0) / 16777218.0;
++            int marks = P.w & 0xFFFF;
++            uint fl = clipFlags(clipv) | ((marks & vi6) != 0 ? 0x100u : 0u) | ((marks & cvi8) != 0 ? 0x200u : 0u);
++            uint t = (tmp + k) * 4u;
++            mTmp[t] = vec4(x, y, zf, float(F) / 255.0);
++            mTmp[t + 1u] = vec4(rgba) / 255.0;
++            mTmp[t + 2u] = vec4(st, uintBitsToFloat(fl));
++            mTmp[t + 3u] = vec4(s, 0.0);
++        }
++    }
++    else {
+     int vi3 = h0.y, vi8 = h0.z, boneBase = h1.x;
+     uint boneCount = uint(h1.y);
+     vec4 V0 = Q(2u), V1 = Q(3u), V2 = Q(4u), V3 = Q(5u), K0 = Q(6u), K1 = Q(7u), K2 = Q(8u), K3 = Q(9u), v25 = Q(10u);
+@@ -713,6 +917,7 @@ void main()
+         mTmp[t + 2u] = vec4(st, uintBitsToFloat(fl));
+         mTmp[t + 3u] = vec4(s, 0.0);
+     }
++    }
+     memoryBarrierBuffer();
+     barrier();
+     for (uint k = gl_LocalInvocationID.x; k < count; k += 64u)
+@@ -1107,6 +1312,12 @@ void main()
+                 {
+                     ++pageGen[page];
+                     ++pageGenCoarse[page];
++                    if (contentGenOn())
++                    {
++                        pageGenCoarse[page] = nextUniqueGen();
++                        derivePageGen(page);
++                        coarseWhy[page] = 1u; // store do alvo
++                    }
+                 }
+             ++pageGenAll;
+         }
+@@ -1123,7 +1334,18 @@ void main()
+         rasterXferDecide();
+         bool any = false;
+         for (uint32_t page = 0; page < kPages; ++page)
+-            if (pages.test(page)) { ++pageGen[page]; ++pageGenCoarse[page]; any = true; }
++            if (pages.test(page))
++            {
++                ++pageGen[page];
++                ++pageGenCoarse[page];
++                if (contentGenOn())
++                {
++                    pageGenCoarse[page] = nextUniqueGen();
++                    derivePageGen(page);
++                    coarseWhy[page] = coarseWhyNow;
++                }
++                any = true;
++            }
+         if (any)
+             ++pageGenAll;
+     }
+@@ -1136,7 +1358,9 @@ void main()
+         markPages(pages, c.frame.psm, c.frame.fbp << 5u, std::max<uint32_t>(c.frame.fbw, 1u), 0, 0, w - 1, h - 1);
+         if (((c.test >> 16) & 1u) != 0u && !c.zbuf.zmask)
+             markPages(pages, 0x30u | (c.zbuf.psm & 0xFu), c.zbuf.zbp << 5u, std::max<uint32_t>(c.frame.fbw, 1u), 0, 0, w - 1, h - 1);
++        coarseWhyNow = 3u;
+         rasterTouchPages(pages);
++        coarseWhyNow = 2u;
+     }
+ 
+     void rasterTouchAll()
+@@ -1149,6 +1373,13 @@ void main()
+             ++g;
+         for (auto &g : pageGenCoarse)
+             ++g;
++        if (contentGenOn())
++            for (uint32_t page = 0; page < kPages; ++page)
++            {
++                pageGenCoarse[page] = nextUniqueGen();
++                derivePageGen(page);
++                coarseWhy[page] = 4u;
++            }
+         ++pageGenAll;
+         rasterClutUnknown();
+     }
+@@ -1474,6 +1705,18 @@ void main()
+             for (uint32_t page = 0; page < kPages; ++page)
+                 if (marked.test(page))
+                     e.pageList.push_back(static_cast<uint16_t>(page));
++            e.blockList.clear();
++            if (contentGenOn())
++            {
++                std::bitset<kBlocks> blocks;
++                if (markBlocks(blocks, t.psm, t.tbp0, std::max<uint32_t>(t.tbw, 1u), static_cast<int>(org[0]), static_cast<int>(org[1]),
++                               static_cast<int>(org[0] + org[2]) - 1, static_cast<int>(org[1] + org[3]) - 1))
++                    for (uint32_t b = 0; b < kBlocks; ++b)
++                        if (blocks.test(b))
++                            e.blockList.push_back(b);
++                if (e.blockList.empty())
++                    ++cgNoBlocks;
++            }
+             e.pages = marked;
+             e.listW = w;
+             e.listH = h;
+@@ -1490,8 +1733,33 @@ void main()
+             texOrig[i] = e.orig[i];
+         const std::bitset<kPages> &pages = e.pages;
+         uint64_t gen = 0u;
+-        for (uint16_t page : e.pageList)
+-            gen += pageGen[page] * (page + 1u);
++        if (!e.blockList.empty())
++        {   // contentgen: so os blocos que a textura le (outras texturas na mesma pagina nao contam)
++            gen = 0x3Du;
++            for (uint16_t page : e.pageList)
++                gen = mix64(gen, pageGenCoarse[page]);
++            const uint64_t coarseOnly = gen;
++            for (uint32_t b : e.blockList)
++                gen = mix64(gen, blockGen[b]);
++            if (e.tex && e.genSum != gen)
++            {
++                ++(e.genCoarse != coarseOnly ? cgWhyCoarse : cgWhyBlocks);
++                if (e.genCoarse != coarseOnly && e.coarseSeen.size() == e.pageList.size())
++                    for (size_t i = 0; i < e.pageList.size(); ++i)
++                        if (e.coarseSeen[i] != pageGenCoarse[e.pageList[i]])
++                        {
++                            ++cgCoarseWhy[coarseWhy[e.pageList[i]] & 7u];
++                            break;
++                        }
++            }
++            e.coarseSeen.resize(e.pageList.size());
++            for (size_t i = 0; i < e.pageList.size(); ++i)
++                e.coarseSeen[i] = pageGenCoarse[e.pageList[i]];
++            e.genCoarse = coarseOnly;
++        }
++        else
++            for (uint16_t page : e.pageList)
++                gen += pageGen[page] * (page + 1u);
+         e.lastUse = ++rasterUse;
+         lastTexKey = key;
+         lastTexGenAll = pageGenAll;
+@@ -1624,6 +1892,22 @@ void main()
+         rasterVerts.insert(rasterVerts.end(), {x, y, z, v.r / 255.0f, v.g / 255.0f, v.b / 255.0f, v.a / 255.0f, s, t, q, fog});
+     }
+ 
++    const bool runWhyOn = [] { const char *v = std::getenv("PS2X_GS_RASTER_RUNWHY"); return v && *v == '1'; }();
++    uint64_t runWhy[2][9] = {};
++    uint64_t runWhyMeshCalls = 0u, runWhyMeshNew = 0u;
++    bool meshSubmitting = false;
++    void runWhyReport()
++    {
++        static const char *nm[9] = {"primeiro", "pendencia", "textura", "scissor", "blend", "testes", "modo/neblina", "amostragem", "outro"};
++        for (int m = 0; m < 2; ++m)
++        {
++            std::string t;
++            for (int i = 0; i < 9; ++i) { char b[48]; std::snprintf(b, sizeof b, " %s %llu", nm[i], (unsigned long long)runWhy[m][i]); t += b; }
++            std::fprintf(stderr, "[gs-runwhy] %s: run novo por%s\n", m ? "lotes de malha" : "outros pedidos", t.c_str());
++        }
++        std::fprintf(stderr, "[gs-runwhy] lotes de malha %llu, abriram run novo %llu (%.1f%%)\n", (unsigned long long)runWhyMeshCalls,
++                     (unsigned long long)runWhyMeshNew, runWhyMeshCalls ? 100.0 * runWhyMeshNew / runWhyMeshCalls : 0.0);
++    }
+     bool rasterSubmit(const GSPrimitiveBatch &batch)
+     {
+         const uint64_t t0 = rnow();
+@@ -1650,7 +1934,10 @@ void main()
+         const bool eagerFlush = flushMode == 0;
+         static const int lazyProbe0 = [] { const char *v = std::getenv("PS2X_GS_RASTER_LAZYPROBE"); return v ? std::atoi(v) : 0; }();
+         const int lazyProbe = flushMode >= 2 ? 1 : lazyProbe0;
+-        if (!eagerFlush && lazyProbe && rasterClutPending && s.prim.tme && pendingDrawnEpoch != pendingEpoch)
++        // Receita do SotC (passo 3c, PS2X_NATIVO_JUNTA=1): lote de malha nao fecha o run na pendencia; junta com o
++        // anterior se o estado for o mesmo (o proximo pedido comum ainda fecha).
++        static const bool juntaMalha = [] { const char *v = std::getenv("PS2X_NATIVO_JUNTA"); return v && *v == '1'; }();
++        if (!eagerFlush && lazyProbe && rasterClutPending && s.prim.tme && pendingDrawnEpoch != pendingEpoch && !(juntaMalha && meshSubmitting))
+         {
+             pendingDrawnEpoch = pendingEpoch; // como o antigo: uma vez por nova pendencia   // diagnostico: no modo adiado, faz so parte do que o flush antigo fazia (1 = desenho, 2 = fila do compute)
+             if ((lazyProbe & 1) && flushMode == 3)
+@@ -1814,6 +2101,23 @@ void main()
+                 return true;
+             }
+         }
++        if (runWhyOn)
++        {   // diagnostico (PS2X_GS_RASTER_RUNWHY=1): por que este pedido nao entrou no run anterior
++            int why = 0; // 0 primeiro run do flush
++            if (!rasterRuns.empty())
++            {
++                const RasterRun &l = rasterRuns.back();
++                if (rasterRunBreak) why = 1;
++                else if (run.tex != l.tex || run.texW != l.texW || run.texH != l.texH || std::memcmp(run.orig, l.orig, sizeof run.orig)) why = 2;
++                else if (run.sx0 != l.sx0 || run.sy0 != l.sy0 || run.sx1 != l.sx1 || run.sy1 != l.sy1) why = 3;
++                else if (run.blend != l.blend || run.blendFix != l.blendFix || run.colorMask != l.colorMask) why = 4;
++                else if (std::memcmp(run.test, l.test, sizeof run.test) || run.zfunc != l.zfunc || run.zwrite != l.zwrite) why = 5;
++                else if (std::memcmp(run.mode, l.mode, sizeof run.mode) || std::memcmp(run.fog, l.fog, sizeof run.fog) || run.iip != l.iip) why = 6;
++                else if (run.linear != l.linear || run.wrapS != l.wrapS || run.wrapT != l.wrapT || std::memcmp(run.reg, l.reg, sizeof run.reg)) why = 7;
++                else why = 8;
++            }
++            ++runWhy[meshSubmitting ? 1 : 0][why];
++        }
+         run.first = static_cast<uint32_t>(before);
+         run.count = added;
+         rasterRuns.push_back(run);
+@@ -1856,6 +2160,56 @@ void main()
+     size_t rMeshTmpSize = 0u;
+     std::vector<uint32_t> meshIn, meshJobs;
+     uint32_t meshTmpVerts = 0u;
++    // Receita do SotC (passo 3b): os registros das malhas do cd8f sobem para a GPU uma vez, guardados pelo conteudo
++    // (como o uploadMesh do native_renderer do Celosia); cada lote manda so o cabecalho (22 qwords).
++    static constexpr size_t kMeshStoreCap = 4u * 1024u * 1024u; // uints (16 MB)
++    GLuint rMeshStore = 0u;
++    std::vector<uint32_t> meshStore;
++    size_t meshStoreUploaded = 0u;
++    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> meshStoreMap; // hash -> (deslocamento, uints)
++    uint64_t meshStoreHits = 0u, meshStoreMiss = 0u, meshStoreResets = 0u, meshStoreBytesUp = 0u;
++    static uint64_t meshHash(const uint8_t *p, size_t n)
++    {
++        uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
++        for (size_t i = 0; i + 8u <= n; i += 8u)
++        {
++            uint64_t w;
++            std::memcpy(&w, p + i, 8);
++            h = (h ^ w) * 0xFF51AFD7ED558CCDull;
++            h ^= h >> 29;
++        }
++        return h;
++    }
++    // devolve o deslocamento (em uints, nunca 0) dos registros na guarda, ou 0 se nao couber agora
++    uint32_t meshStoreFind(const uint8_t *rec, uint32_t bytes)
++    {
++        const uint64_t h = meshHash(rec, bytes);
++        const size_t words = bytes / 4u;
++        const auto it = meshStoreMap.find(h);
++        if (it != meshStoreMap.end() && it->second.second == words &&
++            std::memcmp(meshStore.data() + it->second.first, rec, bytes) == 0) // confere o conteudo: colisao do hash vira malha nova
++        {
++            ++meshStoreHits;
++            return it->second.first;
++        }
++        if (meshStore.size() + words > kMeshStoreCap)
++        {
++            if (!meshJobs.empty())
++                return 0u; // ainda ha lotes deste flush apontando para a guarda: este vai pela CPU
++            meshStore.clear();
++            meshStoreMap.clear();
++            meshStoreUploaded = 0u;
++            ++meshStoreResets;
++        }
++        if (meshStore.empty())
++            meshStore.assign(4u, 0u); // deslocamento 0 = "sem guarda" (4dfe)
++        const uint32_t off = static_cast<uint32_t>(meshStore.size());
++        meshStore.resize(meshStore.size() + words);
++        std::memcpy(meshStore.data() + off, rec, bytes);
++        meshStoreMap[h] = {off, static_cast<uint32_t>(words)};
++        ++meshStoreMiss;
++        return off;
++    }
+     uint64_t meshBatches = 0u, meshVertsTotal = 0u, meshDispatches = 0u, meshNs = 0u;
+     bool rasterSubmitMesh(const GSPrimitiveBatch &dummy, const uint8_t *payload, uint32_t bytes)
+     {
+@@ -1865,8 +2219,30 @@ void main()
+         std::memcpy(&count, payload, 4);
+         if (count < 3u || count > 2048u)
+             return false;
+-        if (!rasterSubmit(dummy) || rasterRuns.empty())
++        const bool cd8f = GSNativeMesh::isCd8f(payload, bytes);
++        uint32_t recOff = 0u;
++        if (cd8f)
++        {
++            if (bytes < (kGsNativeMeshHeaderQw + 3u * count) * 16u)
++                return false;
++            recOff = meshStoreFind(payload + kGsNativeMeshHeaderQw * 16u, 3u * count * 16u);
++            if (recOff == 0u)
++                return false;
++            bytes = kGsNativeMeshHeaderQw * 16u; // so o cabecalho vai por lote
++        }
++        const size_t runsBefore = rasterRuns.size();
++        meshSubmitting = true;
++        const bool okSubmit = rasterSubmit(dummy);
++        meshSubmitting = false;
++        if (!okSubmit || rasterRuns.empty())
+             return false;
++        if (runWhyOn)
++        {
++            ++runWhyMeshCalls;
++            runWhyMeshNew += rasterRuns.size() != runsBefore ? 1u : 0u;
++            if ((runWhyMeshCalls & 16383u) == 0u)
++                runWhyReport();
++        }
+         RasterRun &last = rasterRuns.back();
+         const uint32_t first = static_cast<uint32_t>(rasterVerts.size() / 11u);
+         const uint32_t nv = 3u * (count - 2u);
+@@ -1886,7 +2262,7 @@ void main()
+         const float zmax = (c.zbuf.psm & 0xFu) == 1u ? 16777215.0f : 65535.0f;
+         uint32_t fb[3];
+         std::memcpy(&fb[0], &ofx, 4); std::memcpy(&fb[1], &ofy, 4); std::memcpy(&fb[2], &zmax, 4);
+-        meshJobs.insert(meshJobs.end(), {off, count, first, meshTmpVerts, fb[0], fb[1], fb[2], 0u});
++        meshJobs.insert(meshJobs.end(), {off, count, first, meshTmpVerts, fb[0], fb[1], fb[2], recOff});
+         meshTmpVerts += count;
+         ++meshBatches;
+         meshVertsTotal += count;
+@@ -1913,6 +2289,21 @@ void main()
+             gl().BindBuffer(kShaderStorageBuffer, rMeshTmp);
+             gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(rMeshTmpSize), nullptr, kStreamDraw);
+         }
++        if (!rMeshStore)
++        {
++            gl().GenBuffers(1, &rMeshStore);
++            gl().BindBuffer(kShaderStorageBuffer, rMeshStore);
++            gl().BufferData(kShaderStorageBuffer, static_cast<GLsizeiptr>(kMeshStoreCap * 4u), nullptr, kStreamDraw);
++        }
++        if (meshStore.size() > meshStoreUploaded)
++        {
++            gl().BindBuffer(kShaderStorageBuffer, rMeshStore);
++            gl().BufferSubData(kShaderStorageBuffer, static_cast<GLintptr>(meshStoreUploaded * 4u),
++                               static_cast<GLsizeiptr>((meshStore.size() - meshStoreUploaded) * 4u), meshStore.data() + meshStoreUploaded);
++            meshStoreBytesUp += (meshStore.size() - meshStoreUploaded) * 4u;
++            meshStoreUploaded = meshStore.size();
++        }
++        gl().BindBufferBase(kShaderStorageBuffer, 20u, rMeshStore);
+         gl().BindBufferBase(kShaderStorageBuffer, 16u, rMeshIn);
+         gl().BindBufferBase(kShaderStorageBuffer, 17u, rMeshJobBuf);
+         gl().BindBufferBase(kShaderStorageBuffer, 18u, rtVbo);
+@@ -1930,6 +2321,10 @@ void main()
+             std::fprintf(stderr, "[gs-malha] lotes na GPU %llu (%.1f vertices cada), dispatches %llu, %.3f ms por dispatch\n",
+                          (unsigned long long)meshBatches, meshBatches ? static_cast<double>(meshVertsTotal) / static_cast<double>(meshBatches) : 0.0,
+                          (unsigned long long)meshDispatches, meshNs / 1e6 / static_cast<double>(meshDispatches));
++        if ((meshDispatches & 2047u) == 1u && (meshStoreHits || meshStoreMiss))
++            std::fprintf(stderr, "[gs-malha] guarda das malhas (cd8f): achadas %llu, novas %llu, %.1f MB enviados no total, %.1f MB em uso, recomecos %llu\n",
++                         (unsigned long long)meshStoreHits, (unsigned long long)meshStoreMiss, meshStoreBytesUp / 1048576.0,
++                         meshStore.size() * 4.0 / 1048576.0, (unsigned long long)meshStoreResets);
+     }
+ 
+     // R2 (faixa nativa): triangulo seguinte de uma faixa cujo primeiro triangulo ja passou por rasterSubmit. Mesmo estado e
+@@ -2237,6 +2632,27 @@ void main()
+                      (unsigned long long)texLookups, texLookupNs / 1e6, (unsigned long long)pageListBuilds);
+         std::fprintf(stderr, "[gs-raster] transferencias repetidas sem invalidar: %llu de %llu%s\n", (unsigned long long)xferSkipped,
+                      (unsigned long long)xferTotal, xferDedupOff() ? " (desligado: PS2X_GS_RASTER_XFERDEDUP=0)" : "");
++        if (contentGenOn())
++            std::fprintf(stderr, "[gs-raster] contentgen: blocos inteiros %llu (ja com o mesmo conteudo %llu), blocos parciais %llu\n",
++                         (unsigned long long)contentBlocks, (unsigned long long)contentRestores, (unsigned long long)partialBlocks);
++        if (contentGenOn())
++        {
++            std::fprintf(stderr, "[gs-raster] contentgen: blocos parciais que voltaram ao mesmo conteudo %llu, bases novas %llu\n",
++                         (unsigned long long)subRestores, (unsigned long long)subCollapses);
++            std::fprintf(stderr, "[gs-raster] contentgen: redecodificacao por paginas: desenho/escrita grossa %llu, blocos %llu; transferencias sem bloco %llu; texturas sem lista de blocos %llu\n",
++                         (unsigned long long)cgWhyCoarse, (unsigned long long)cgWhyBlocks, (unsigned long long)cgBumpFallback, (unsigned long long)cgNoBlocks);
++            std::fprintf(stderr, "[gs-raster] contentgen: escrita grossa por origem: store %llu, touchPages %llu, desenho no compute %llu, touchAll %llu, transferencia sem bloco %llu, nenhuma %llu\n",
++                         (unsigned long long)cgCoarseWhy[1], (unsigned long long)cgCoarseWhy[2], (unsigned long long)cgCoarseWhy[3],
++                         (unsigned long long)cgCoarseWhy[4], (unsigned long long)cgCoarseWhy[5], (unsigned long long)cgCoarseWhy[0]);
++            std::fprintf(stderr, "[gs-raster] contentgen: cargas de CLUT exatas %llu, por pagina %llu; parciais por formato/tamanho:",
++                         (unsigned long long)clutExact, (unsigned long long)clutCoarse);
++            std::vector<std::pair<uint64_t, uint64_t>> v(partialGeom.begin(), partialGeom.end());
++            std::sort(v.begin(), v.end(), [](auto &a, auto &b) { return a.second > b.second; });
++            for (size_t i = 0; i < v.size() && i < 8; ++i)
++                std::fprintf(stderr, " psm%02llx %llux%llu=%llu", (unsigned long long)(v[i].first >> 32), (unsigned long long)((v[i].first >> 16) & 0xFFFF),
++                             (unsigned long long)(v[i].first & 0xFFFF), (unsigned long long)v[i].second);
++            std::fprintf(stderr, "\n");
++        }
+         for (int i = 0; i < 10; ++i)
+             std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
+         std::fprintf(stderr, "\n");
+diff --git a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
+index 29de7db..54013e3 100644
+--- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
++++ b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
+@@ -22,6 +22,7 @@ void ps2xGsReleaseStall();
+ #include <vector>
+ // R2 fase 1 (captura do VIF1, ps2_vif1_interpreter.cpp)
+ void ps2xVu1TraceSeg(uint32_t bufPos, uint32_t srcAddr);
++#include "runtime/godhand_nativas.h"
+ void ps2xVu1TraceDrop();
+ void ps2xVu1TraceCommit(const uint8_t *buf);
+ 
+@@ -2255,6 +2256,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 else if (mode == 1)
+                 {
+                     uint32_t tagAddr = m_ioRegisters[channelBase + 0x30];
++                    if (channelBase == 0x10009000u && godhand_nativas::nativoListaLigado()) // renderizador nativo, passo 1
++                        godhand_nativas::nativoListaNoEnvio(m_rdram, tagAddr);
+                     uint32_t asr0 = m_ioRegisters[channelBase + 0x40];
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+diff --git a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+index 0b09d9f..85a463b 100644
+--- a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -2987,6 +2987,7 @@ void PS2Runtime::run()
+     ps2_stubs::resetMpegStubState();
+     initializeEeKernelState(m_memory.getRDRAM());
+     godhand_nativas::instalar(*this); // a tabela do jogo ja esta completa aqui
++    godhand_nativas::instalarEsperaOciosa(*this);
+     m_cpuContext.r[4] = _mm_setzero_si128();
+     m_cpuContext.r[5] = _mm_setzero_si128();
+     m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));
+diff --git a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+index 66c4974..46b63ea 100644
+--- a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
++++ b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
+@@ -1,3 +1,4 @@
++#include <string>
+ #include <mutex>
+ #include <vector>
+ #include <chrono>
+@@ -634,9 +635,33 @@ void vu1SnapDirect(const uint8_t *packet, uint32_t bytes)
+     std::memcpy(buf.data(), packet, std::min<uint32_t>(bytes, PS2_VU1_DATA_SIZE));
+     vu1SnapWrite('D', 0u, bytes, 0u, g_vu1ProgHash, buf.data());
+ }
++// Renderizador proprio (docs/renderizador-proprio/plano.md, etapa 2): PS2X_VU1_SNAP_REGS=1 grava tambem os
++// registradores do VU1 no comeco de cada execucao (registro 'R', logo depois do 'M'/'C' da mesma execucao). Para o
++// MSCNT, sao os registradores que o MSCAL deixou (matrizes, constantes): o que o renderizador fora do jogo precisa para
++// montar a malha sem rodar o VU1. Corpo: o VU1State cru, completado com zeros ate 16 KB (mesmo tamanho dos outros).
++bool vu1SnapRegsOn()
++{
++    static const bool on = [] { const char *v = std::getenv("PS2X_VU1_SNAP_REGS"); return v && *v == '1'; }();
++    return on && vu1SnapFile();
++}
+ } // namespace
+ 
++void ps2xVu1SnapRegs(const void *state, uint32_t bytes, uint32_t pc)
++{
++    if (!vu1SnapRegsOn())
++        return;
++    std::lock_guard<std::mutex> lock(g_snapMutex);
++    uint64_t from = 0u, to = 0u;
++    if (!vu1SnapFieldsSet(from, to) || g_snapTick < from || g_snapTick > to)
++        return;
++    std::vector<uint8_t> buf(PS2_VU1_DATA_SIZE, 0u);
++    std::memcpy(buf.data(), state, std::min<uint32_t>(bytes, PS2_VU1_DATA_SIZE));
++    vu1SnapWrite('R', pc, bytes, 0u, g_vu1ProgHash, buf.data());
++}
++
+ // chamado pelo agendador a cada vblank (EeScheduler, junto do PS2X_GS_FIELD_DUMP): marca o fim do field
++uint64_t ps2xVu1SnapTickNow() { return g_snapTick; } // renderizador nativo: o leitor usa o mesmo field
++
+ void ps2xVu1SnapVblank(uint64_t tick)
+ {
+     if (!vu1SnapFile())
+@@ -832,6 +857,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+                 {
+                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
+                     markVU1CodeModified();
++                    {   // diagnostico (PS2X_VU1_FSCAN=1): programas que leem o status acumulado (FSAND/FSEQ/FSOR) ou o escrevem (FSSET)
++                        static const bool fscan = [] { const char *v = std::getenv("PS2X_VU1_FSCAN"); return v && *v == '1'; }();
++                        if (fscan)
++                        {
++                            uint64_t h = 0xCBF29CE484222325ull;
++                            for (uint32_t i = 0; i < PS2_VU1_CODE_SIZE; ++i) { h ^= m_vu1Code[i]; h *= 0x100000001B3ull; }
++                            static std::vector<uint64_t> seen;
++                            if (std::find(seen.begin(), seen.end(), h) == seen.end())
++                            {
++                                seen.push_back(h);
++                                uint32_t c[4] = {0u, 0u, 0u, 0u};
++                                std::string where;
++                                for (uint32_t a = 0; a + 8u <= PS2_VU1_CODE_SIZE; a += 8u)
++                                {
++                                    uint32_t lo; std::memcpy(&lo, m_vu1Code + a, 4);
++                                    uint32_t up; std::memcpy(&up, m_vu1Code + a + 4, 4);
++                                    if (up & 0x80000000u) continue; // bit I: o lower e uma constante
++                                    const uint32_t op = lo >> 25;
++                                    const int k = op == 0x2Cu ? 0 : op == 0x2Au ? 1 : op == 0x2Eu ? 2 : op == 0x2Bu ? 3 : -1;
++                                    if (k >= 0) { ++c[k]; if (where.size() < 200) { char b[16]; std::snprintf(b, sizeof b, " %x", a); where += b; } }
++                                }
++                                std::fprintf(stderr, "[vu1-fscan] programa %016llx: FSAND %u FSEQ %u FSOR %u FSSET %u em%s\n", (unsigned long long)h, c[0], c[1], c[2], c[3], where.c_str());
++                            }
++                        }
++                    }
+                     if (vu1SnapFile() || vu1TraceFile())
+                     {   // mesmo hash do registro de programas compilados (FNV-1a 64 da memoria de codigo inteira)
+                         uint64_t h = 0xCBF29CE484222325ull;
+diff --git a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+index 343f804..d08e739 100644
+--- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -1361,6 +1361,8 @@ namespace
+     }
+ }
+ 
++void ps2xVu1SnapRegs(const void *state, uint32_t bytes, uint32_t pc); // ps2_vif1_interpreter.cpp (PS2X_VU1_SNAP_REGS)
++
+ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+                              uint8_t *vuData, uint32_t dataSize,
+                              GS &gs, PS2Memory *memory,
+@@ -1384,6 +1386,8 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
+     m_state.vf[0][1] = 0.0f;
+     m_state.vf[0][2] = 0.0f;
+     m_state.vf[0][3] = 1.0f;
++    if (m_unit == Unit::VU1)
++        ps2xVu1SnapRegs(&m_state, sizeof(m_state), m_state.pc);
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
+@@ -1396,6 +1400,8 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
+     m_state.itop = itop;
+     m_state.stoppedByD = false;
+     m_state.stoppedByT = false;
++    if (m_unit == Unit::VU1)
++        ps2xVu1SnapRegs(&m_state, sizeof(m_state), m_state.pc);
+     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
+ }
+ 
+@@ -1603,7 +1609,152 @@ bool VU1InterpreterAccess::native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData
+             }
+         }
+     }
+-    const bool ran = which == 0 ? native4dfeRun(vu, n) : nativeCd8fRun(vu, n, endPath);
++    // Receita do SotC (docs/receita-sotc.md, passo 3): o lote do cd8f (cenario) vai ao GS como malha nativa
++    // (PS2X_NATIVO_CD8F=1). PS2X_NATIVO_CD8F_CHECK=1 so confere a conta do GS contra a saida exata do VU1.
++    static const bool cd8fMeshOn = [] { const char *v = std::getenv("PS2X_NATIVO_CD8F"); return v && *v == '1'; }();
++    static const bool cd8fCheck = [] { const char *v = std::getenv("PS2X_NATIVO_CD8F_CHECK"); return v && *v == '1'; }();
++    bool cd8fBuilt = false;
++    if (which == 1 && (cd8fMeshOn || cd8fCheck) && vu1NativeStripEnabled() && vu.m_activeMemory && count >= 3u)
++    {
++        std::memcpy(meshTag, vuData + qaddr(static_cast<int32_t>(top), 0), 16);
++        const uint64_t tl = meshTag[0], th = meshTag[1];
++        // NLOOP = count, EOP (o pacote acaba no lote), PRE, PACKED, 3 registradores ST/RGBAQ/XYZF2, faixa de triangulos
++        const bool shape = (tl & 0x7FFFu) == count && ((tl >> 15) & 1u) != 0u && ((tl >> 46) & 1u) != 0u && ((tl >> 58) & 3u) == 0u &&
++                           ((tl >> 60) & 0xFu) == 3u && (th & 0xFFFu) == 0x412u && ((tl >> 47) & 7u) == 4u;
++        if (shape)
++        {
++            constexpr uint32_t H = kGsNativeMeshHeaderQw;
++            meshPayload.assign(static_cast<size_t>(H + 3u * count) * 16u, 0u);
++            uint8_t *pl = meshPayload.data();
++            int32_t h0[4] = {static_cast<int32_t>(count), static_cast<int32_t>(static_cast<uint16_t>(n.vi[6])),
++                             static_cast<int32_t>(static_cast<uint16_t>(n.vi[8])), GSNativeMesh::kCd8fMagic};
++            uint32_t h1[4] = {0u, 0u, 0u, 0u};
++            std::memcpy(&h1[0], &n.i, 4);
++            std::memcpy(pl, h0, 16);
++            std::memcpy(pl + 16, h1, 16);
++            static const int regs[11] = {1, 2, 3, 4, 9, 10, 11, 12, 21, 23, 26};
++            for (int i = 0; i < 11; ++i)
++                _mm_storeu_ps(reinterpret_cast<float *>(pl + (2 + i) * 16), n.R[regs[i]]);
++            std::memcpy(pl + 13 * 16, vuData + qaddr(8, 0), 16);
++            std::memcpy(pl + 14 * 16, vuData + qaddr(9, 0), 16);
++            for (uint32_t q = 0; q < 3u * count; ++q)
++                std::memcpy(pl + static_cast<size_t>(H + q) * 16u, vuData + qaddr(static_cast<int32_t>(top + 2u + q), 0), 16);
++            cd8fBuilt = true;
++            meshMode = cd8fMeshOn;
++        }
++    }
++    // Receita do SotC (passo 3d): com o lote na GPU, o VU1 so roda a conta exata nos ultimos kCd8fCauda vertices (o
++    // estado final depende so deles: telas em 20/21, clip dos ultimos 4, registradores). PS2X_NATIVO_SEMVU=1 liga;
++    // PS2X_NATIVO_SEMVU_CHECK=1 roda a curta numa copia e compara o estado final com o da inteira.
++    static const bool semVu = [] { const char *v = std::getenv("PS2X_NATIVO_SEMVU"); return v && *v == '1'; }();
++    static const bool semVuCheck = [] { const char *v = std::getenv("PS2X_NATIVO_SEMVU_CHECK"); return v && *v == '1'; }();
++    constexpr uint32_t kCd8fCauda = 4u;
++    const uint32_t cd8fSkip = which == 1 && cd8fBuilt && count > kCd8fCauda + 2u ? count - kCd8fCauda : 0u;
++    alignas(16) static thread_local Native4dfe semCopy;
++    static thread_local std::vector<uint8_t> semMem;
++    const bool semCheckNow = cd8fSkip != 0u && semVuCheck;
++    if (semCheckNow)
++    {
++        semCopy = n;
++        semMem.assign(vuData, vuData + 0x4000u);
++        semCopy.mem = semMem.data();
++    }
++    bool ran;
++    if (cd8fSkip != 0u && semVu && meshMode && !semVuCheck)
++    {
++        ran = nativeCd8fRun(vu, n, endPath, cd8fSkip);
++        n.skip = cd8fSkip;
++    }
++    else
++        ran = which == 0 ? native4dfeRun(vu, n) : nativeCd8fRun(vu, n, endPath);
++    if (semCheckNow && ran)
++    {
++        static uint64_t calls = 0u, good = 0u, bad[9] = {};
++        static const char *nm[9] = {"abortou", "vf", "vi", "acc", "q/p/i", "clip", "mac", "status", "memoria"};
++        uint32_t ep2 = 0u;
++        ++calls;
++        bool ok = nativeCd8fRun(vu, semCopy, ep2, cd8fSkip) && semCopy.vertices + cd8fSkip == count && ep2 == endPath;
++        if (!ok)
++            ++bad[0];
++        else
++        {
++            bool b[9] = {};
++            for (uint32_t r = 1; r < 32u; ++r) b[1] |= std::memcmp(&semCopy.R[r], &n.R[r], 16) != 0;
++            for (uint32_t r = 1; r < 16u; ++r) b[2] |= static_cast<int16_t>(semCopy.vi[r]) != static_cast<int16_t>(n.vi[r]);
++            b[3] = std::memcmp(&semCopy.R[32], &n.R[32], 16) != 0;
++            b[4] = std::memcmp(&semCopy.q, &n.q, 4) || std::memcmp(&semCopy.p, &n.p, 4) || std::memcmp(&semCopy.i, &n.i, 4);
++            b[5] = semCopy.clip != n.clip;
++            b[6] = semCopy.lastMac != n.lastMac;
++            b[7] = semCopy.stickyScalar != n.stickyScalar || _mm_movemask_ps(semCopy.stickyZero) != _mm_movemask_ps(n.stickyZero) ||
++                   _mm_movemask_ps(semCopy.stickySign) != _mm_movemask_ps(n.stickySign);
++            const uint32_t outFrom = static_cast<uint32_t>(static_cast<uint16_t>(n.vi[5])) + 1u;
++            for (uint32_t q = 0; q < 1024u; ++q)
++            {
++                const uint32_t rel = (q + 1024u - (outFrom & 1023u)) & 1023u;
++                if (rel < 3u * count)
++                    continue; // saida do lote (no modo de malha o GS nao a le: a conta vai pela GPU)
++                if (std::memcmp(semMem.data() + q * 16u, vuData + q * 16u, 16) != 0)
++                {
++                    b[8] = true;
++                    static int shown = 0;
++                    if (shown < 12)
++                    {
++                        ++shown;
++                        uint32_t x[4], y[4]; std::memcpy(x, semMem.data() + q * 16u, 16); std::memcpy(y, vuData + q * 16u, 16);
++                        std::fprintf(stderr, "[nativo-semvu-mem] qw %u (top %u, saida %u, n %u, rel %u): curta %08x %08x %08x %08x / inteira %08x %08x %08x %08x\n",
++                                     q, vu.m_state.top & 0x3FFu, outFrom, count, rel, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
++                    }
++                    break;
++                }
++            }
++            for (int k = 1; k < 9; ++k)
++                if (b[k]) { ++bad[k]; ok = false; }
++        }
++        good += ok ? 1u : 0u;
++        if ((calls & 4095u) == 0u)
++        {
++            std::string t;
++            for (int k = 0; k < 9; ++k) { char bb[40]; std::snprintf(bb, sizeof bb, " %s %llu", nm[k], (unsigned long long)bad[k]); t += bb; }
++            std::fprintf(stderr, "[nativo-semvu] conferencia (cauda %u): lotes %llu estado final identico %llu |%s\n", kCd8fCauda,
++                         (unsigned long long)calls, (unsigned long long)good, t.c_str());
++        }
++    }
++    if (cd8fBuilt && ran && cd8fCheck && n.skip == 0u) // com a conta curta a saida dos pulados nao existe
++    {   // conferencia: a conta do GS (GSNativeMesh) contra a saida exata do VU1, vertice por vertice
++        static uint64_t calls = 0u, verts = 0u, exact = 0u, stD = 0u, rgbD = 0u, xyD = 0u, zD = 0u, fD = 0u, adcD = 0u, big = 0u, noShape = 0u;
++        static thread_local std::vector<uint8_t> ref;
++        ++calls;
++        if (GSNativeMesh::compute(meshPayload.data(), static_cast<uint32_t>(meshPayload.size()), ref) == count)
++        {
++            const uint32_t out = static_cast<uint32_t>(static_cast<uint16_t>(n.vi[5])) + 1u;
++            for (uint32_t k = 2; k < count; ++k)
++            {
++                int32_t a[12], b[12];
++                std::memcpy(a, ref.data() + static_cast<size_t>(k) * 48u, 48);
++                for (uint32_t j = 0; j < 3u; ++j)
++                    std::memcpy(b + 4 * j, vuData + qaddr(static_cast<int32_t>(out + 3u * k + j), 0), 16);
++                ++verts;
++                const bool st = std::memcmp(a, b, 12) == 0, rgb = std::memcmp(a + 4, b + 4, 16) == 0, xy = a[8] == b[8] && a[9] == b[9];
++                const bool z = a[10] == b[10], f = ((a[11] >> 4) & 0xFF) == ((b[11] >> 4) & 0xFF), ad = (a[11] & 0x8000) == (b[11] & 0x8000);
++                if (st && rgb && xy && z && f && ad) { ++exact; continue; }
++                bool bg = !ad;
++                if (!st) { ++stD; for (int j = 0; j < 3; ++j) { float fa, fb; std::memcpy(&fa, a + j, 4); std::memcpy(&fb, b + j, 4); if (std::fabs(fa - fb) > 1e-4f * std::max(1.0f, std::fabs(fb))) bg = true; } }
++                if (!rgb) { ++rgbD; for (int j = 4; j < 8; ++j) if (std::abs(a[j] - b[j]) > 1) bg = true; }
++                if (!xy) { ++xyD; for (int j = 8; j < 10; ++j) if (std::abs((a[j] & 0xFFFF) - (b[j] & 0xFFFF)) > 1) bg = true; }
++                if (!z) { ++zD; if (std::abs(a[10] - b[10]) > 16) bg = true; }
++                if (!f) ++fD;
++                if (!ad) ++adcD;
++                if (bg) ++big;
++            }
++        }
++        else
++            ++noShape;
++        if ((calls & 4095u) == 0u)
++            std::fprintf(stderr, "[nativo-cd8f] conferencia: lotes %llu vertices %llu identicos %llu (%.4f%%) | difere ST %llu RGBA %llu XY %llu Z %llu F %llu ADC %llu | grandes %llu | sem conta %llu\n",
++                         (unsigned long long)calls, (unsigned long long)verts, (unsigned long long)exact, 100.0 * exact / std::max<uint64_t>(verts, 1u),
++                         (unsigned long long)stD, (unsigned long long)rgbD, (unsigned long long)xyD, (unsigned long long)zD, (unsigned long long)fD,
++                         (unsigned long long)adcD, (unsigned long long)big, (unsigned long long)noShape);
++    }
+     runNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
+     ++runCalls;
+     verts += n.vertices;
+@@ -1746,7 +1897,7 @@ bool VU1InterpreterAccess::native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData
+     vu.m_state.status = ((n.statusIn & 0xFF0u) & ~0x30u) | nib(n.lastMac) | ((sticky & 0x3Fu) << 6);
+     // Ciclos medidos contra o original no PC (formulas exatas em 3.000 chamadas cada).
+     const uint64_t cycles = which == 0 ? 66ull * (n.vertices + n.skip) + (n.lastSkip ? 88u : 89u)
+-                                       : 52ull + 30ull * n.paths[0] + 32ull * n.paths[1] + 34ull * n.paths[2] + 33ull * n.paths[3] +
++                                       : 52ull + 30ull * n.paths[0] + 32ull * n.paths[1] + 34ull * n.paths[2] + 33ull * n.paths[3] + 32ull * n.skip +
+                                              (startPc != 0x20C0u ? 2u : 0u);
+     const uint64_t end = vu.m_cycle + cycles;
+     vu.m_cycle = end - 2u; // XGKICK no 0x508, dois pares antes do fim
+diff --git a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
+index f29998b..2a88fa3 100644
+--- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
+@@ -581,7 +581,7 @@
+     // FMAND (0x22F8) le a MAC do OPMSUB (5 pares antes), FCAND (0x2270) le o CLIP de 0x2250 (4 pares antes), os MULq
+     // de 0x21E8/0x22E8 leem o DIV 7 pares antes. n.endPath: 0 = termina em 0x2338, 1 = termina em 0x2378.
+     // ---------------------------------------------------------------------------------------------------------------
+-    static bool nativeCd8fRun(const VU1Interpreter &vu, Native4dfe &n, uint32_t &endPath)
++    static bool nativeCd8fRun(const VU1Interpreter &vu, Native4dfe &n, uint32_t &endPath, uint32_t skip = 0u)
+     {
+         constexpr uint32_t XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
+         __m128 &A = n.R[32];
+@@ -610,6 +610,12 @@
+         vi[7] = static_cast<int16_t>(ldw(n.mem, qaddr(vi[4], 0)) & 0xFFFFu); // 0x2100
+         vi[7] = i16(vi[8] & vi[7]);                 // 0x2108
+         vi[4] = i16(vi[4] + 2);                     // 0x2110
++        if (skip != 0u)
++        {   // receita do SotC (passo 3d): pula os primeiros vertices (a GPU faz a conta deles); o resto roda exato
++            vi[4] = i16(vi[4] + static_cast<int32_t>(3u * skip));
++            vi[3] = i16(vi[3] + static_cast<int32_t>(3u * skip));
++            vi[7] = i16(vi[7] - static_cast<int32_t>(skip));
++        }
+         nLQ(n, 5, vi[4], 0, XYZW);                  // 0x2118
+         nW(n, 6, _mm_set1_ps(1.0f), Z);             // 0x2120 MR32.z vf6,vf0
+         nW(n, 5, itof<0u>(n.R[5]), XYZ);            // 0x2138

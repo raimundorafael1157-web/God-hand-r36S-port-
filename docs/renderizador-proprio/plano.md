@@ -17,9 +17,23 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
      1.836/1.836), caminhada pelos VIFcodes com ouvinte, e leitor de pacotes GIF (PACKED, REGLIST, IMAGE).
    - `nativo_lista.cpp` passou a usar o header; o texto do `PS2X_NATIVO_LISTA` é o mesmo de antes (código).
    - `tools/nativo/quadro.cpp`: inventário de um quadro a partir de um `PS2X_RAMDUMP`, com o mesmo leitor.
-   - **Falta (PC do usuário):** conferir os números contra o `otwalk.py` no dump +40 (1.901 execuções, 9.012 UNPACK,
-     1.728 DIRECT, 331 IMAGE, PRIM 613, TEX0_1 395) e o `compara_lista.py` contra o `PS2X_VU1_TRACE`.
-2. **Renderizador fora do jogo:** captura do quadro 4945 (`PS2X_RAMDUMP` + `PS2X_GS_VRAM_DUMP` do field anterior).
+   - **Conferido no PC (04/12, medido; ramdump-30 e ramdump-25 novo, buffers 0 e 1):** tags de DMA, palavras,
+     execuções do VU1 (1.901), UNPACK (9.012), DIRECT (1.756), tags GIF por tipo (1.463/339/110) e volume IMAGE
+     (1.878 KB) iguais ao `otwalk.py`; registradores somados por caminho (A+D, REGLIST, PRE) iguais a um script à parte.
+     A 1ª versão errava: 330 de 339 uploads IMAGE continuam no DIRECT seguinte e o leitor do GIF recomeçava a cada
+     DIRECT. Corrigido com `EstadoGif` (a tag em andamento persiste).
+   - Inventário do quadro (ramdump-30): 131 texturas distintas, 178 estados de desenho, **325 desenhos** juntando
+     execuções seguidas com o mesmo estado (de 1.901 execuções do VU1), 651 vértices desenhados direto pelo DIRECT.
+   - `compara_lista.py` não foi refeito: a árvore do WSL é de 30/11.
+2. **Renderizador fora do jogo.** Captura (código, `PS2X_VU1_SNAP_REGS=1` junto do `PS2X_VU1_SNAP`): além da memória
+   antes de cada execução ('M'/'C') e dos DIRECT ('D'), grava os registradores do VU1 no começo de cada execução ('R',
+   o `VU1State` cru). Para o MSCNT são os que o MSCAL deixou (matrizes e constantes): com eles a ferramenta monta o
+   mesmo pacote do `GSNativeMesh` (cd8f e 4dfe) sem rodar o VU1. Ideia para o jogo (hipótese): o VU1 roda só os
+   ~157 MSCAL por quadro (preparação) e os ~1.744 MSCNT viram desenho nativo.
+   Para montar a árvore no WSL: `R2_EXTRA="R2-proprio-extras.patch" scripts/r2/r2.sh montar` (o patch junta tudo o que
+   veio depois do cumulativo de 30/11: reescrita lote 1, espera ociosa, leitor, cd8f, cache de texturas, threads fixas,
+   leitor reaproveitável e o snap dos registradores).
+   Depois: captura do quadro 4945 (`PS2X_RAMDUMP` + `PS2X_GS_VRAM_DUMP` do field anterior).
    Desenhar com GLES (EGL sem janela): malhas dos REF guardadas uma vez, conta do cd8f/4dfe/2cfd/390a no vertex shader
    (as contas já existem em C++ no `vu1_native_4dfe.inl` e em GLSL no compute da malha), texturas decodificadas dos
    uploads IMAGE (e da VRAM do quadro anterior para as 57% que não sobem no quadro) para texturas GL, por conteúdo.
