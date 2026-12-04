@@ -49,27 +49,32 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# DURACAO: ~8 min no total (8 rodadas de 55 s)
-# Receita do SotC (docs/receita-sotc.md). Cada mudanca atras da propria variavel, desligada por padrao:
+# DURACAO: ~10 min no total (10 rodadas de 55 s). Pedido do usuario em 04/12: tudo o que da para testar num pacote so.
+# Cada mudanca atras da propria variavel, desligada por padrao (todas passaram no PC: quadro 4945 + GLCHECK):
 #   N  : padrao (controle)
-#   E  : espera ociosa (PS2X_ESPERA_OCIOSA=1, fase 1)
-#   C  : lote do cd8f (cenario) como malha na GPU, malha guardada uma vez (PS2X_NATIVO_CD8F=1, passos 3a/3b)
-#   CJ : C + lotes de malha juntos no mesmo desenho (PS2X_NATIVO_JUNTA=1, passo 3c)
-#   CS : C + VU1 sem a conta do lote (PS2X_NATIVO_SEMVU=1, passo 3d)
-#   T  : tudo junto (E + C + J + S)
-#   N2, T2 : repeticao do controle e de tudo junto (ruido A/A); quadro 4945 em todas
+#   T  : tudo junto (receita SotC + G + V + P + M)
+#   G  : cache de texturas por conteudo (PS2X_GS_RASTER_CONTENTGEN=1, F2 passo 1)
+#   V  : funcoes reescritas (PS2X_NATIVAS=1: sceVu0MulMatrix, func_002A3930)
+#   P  : threads fixas em nucleos (PS2X_PIN=auto: GameThread 3, IOPThread 2, GSThread 1)
+#   M  : VU1 em thread propria (PS2X_MTVU=1)
+#   N2, T2 : repeticao do controle e de tudo junto (ruido A/A)
+#   D  : diagnostico (nao conta para velocidade): GameThread por secao (PS2X_PROF=2) e thread do GS por comando
+#        e espera (PS2X_GS_WAIT_STATS=1: [gs-wait], [gs-ops])
+#   F  : diagnostico: perfil das funcoes do jogo no aparelho (PS2X_GUEST_PROFILE, a partir de 25 s)
 B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
-TUDO="PS2X_ESPERA_OCIOSA=1 PS2X_NATIVO_CD8F=1 PS2X_NATIVO_JUNTA=1 PS2X_NATIVO_SEMVU=1"
-RODADAS="N E C CJ CS T N2 T2"
+TUDO="PS2X_ESPERA_OCIOSA=1 PS2X_NATIVO_CD8F=1 PS2X_NATIVO_JUNTA=1 PS2X_NATIVO_SEMVU=1 PS2X_GS_RASTER_CONTENTGEN=1 PS2X_NATIVAS=1 PS2X_PIN=auto PS2X_MTVU=1"
+RODADAS="N T G V P M N2 T2 D F"
 for t in $RODADAS; do mkdir -p "$DIR/dump-$t"; done
 runone N 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
-runone E 55 $B PS2X_ESPERA_OCIOSA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-E"
-runone C 55 $B PS2X_NATIVO_CD8F=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-C"
-runone CJ 55 $B PS2X_NATIVO_CD8F=1 PS2X_NATIVO_JUNTA=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-CJ"
-runone CS 55 $B PS2X_NATIVO_CD8F=1 PS2X_NATIVO_SEMVU=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-CS"
 runone T 55 $B $TUDO PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-T"
+runone G 55 $B PS2X_GS_RASTER_CONTENTGEN=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-G"
+runone V 55 $B PS2X_NATIVAS=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-V"
+runone P 55 $B PS2X_PIN=auto PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-P"
+runone M 55 $B PS2X_MTVU=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-M"
 runone N2 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
 runone T2 55 $B $TUDO PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-T2"
+runone D 55 $B PS2X_PROF=2 PS2X_GS_WAIT_STATS=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-D"
+runone F 55 $B PS2X_PROF=2 PS2X_GUEST_PROFILE="$DIR/r1-F-perfil.txt" PS2X_GUEST_PROFILE_START=25 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-F"
 # sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
 {
     echo "== meminfo"; head -20 /proc/meminfo
@@ -83,7 +88,7 @@ runone T2 55 $B $TUDO PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-T2"
 {
     for t in $RODADAS; do
         echo "=================== $t"
-        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gs-malha|nativo-|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
+        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gs-malha|nativo-|pin\]|mtvu|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
     done
     echo "=================== extensoes GL"; grep -a -m1 "extensoes" "$DIR/r1-R.log" 2>/dev/null
 } > "$DIR/r1-resumo.txt" 2>&1
@@ -92,7 +97,7 @@ for pair in $SAVED; do echo "${pair#*=}" > "${pair%%=*}" 2>/dev/null || true; do
 OUTDIR="$PKG/ENVIAR"
 rm -rf "$OUTDIR"; mkdir -p "$OUTDIR"
 (cd "$DIR" && tar czf - $(ls -d dump-* 2>/dev/null) 2>/dev/null | split -b 4000000 - "$OUTDIR/r1-dumps.tar.gz.part-")
-cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/r1-sistema.txt "$DIR"/r1-resumo.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
+cp "$DIR"/r1-*.log "$DIR"/r1-*.csv "$DIR"/r1-*-monitor.txt "$DIR"/r1-ambiente-*.txt "$DIR"/r1-sistema.txt "$DIR"/r1-resumo.txt "$DIR"/r1-*-perfil.txt "$DIR"/field-*.png "$OUTDIR/" 2>/dev/null
 rm -rf "$DIR"/ram-* 2>/dev/null # 32 MB cada: só a comparação vai para o ENVIAR
 note "resultados em $OUTDIR"
 cp "$RUNLOG" "$OUTDIR/" 2>/dev/null

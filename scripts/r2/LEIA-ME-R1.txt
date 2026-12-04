@@ -1,4 +1,4 @@
-[Atualizado 03/12: receita do SotC - espera ociosa e cenario (cd8f) na GPU. Teste: 8 rodadas de 55 s (N, E, C, CJ, CS, T, N2, T2), só luta, ~8 min. Traga o cartão de volta ao PC.]
+[Atualizado 04/12: pacote com tudo - controle, tudo junto, cache de texturas, funcoes reescritas, threads fixas, VU1 em thread propria, repeticoes e 2 diagnosticos. 10 rodadas de 55 s (N, T, G, V, P, M, N2, T2, D, F), so luta, ~10 min. Mande a pasta ENVIAR.]
 GOD HAND R36H - TESTE R1-A (GS na GPU Mali, OpenGL ES 3.2) - PACOTE COMPLETO - EXPERIMENTAL
 
 Tudo o que o teste precisa está aqui. Só a ISO do jogo não vem (já está no cartão):
@@ -16,7 +16,7 @@ INSTALAR
 3. Ejete o cartão com segurança.
 
 RODAR
-Ports -> "GodHand - 9 GS GPU R1". Leva ~8 minutos no total.
+Ports -> "GodHand - 9 GS GPU R1". Leva ~10 minutos no total.
 Não mexa no console até voltar ao menu.
 
 MANDAR
