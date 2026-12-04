@@ -1,0 +1,73 @@
+diff -ruN a/runtime/ps2xIOP/src/iop_subsystem.cpp b/runtime/ps2xIOP/src/iop_subsystem.cpp
+--- a/runtime/ps2xIOP/src/iop_subsystem.cpp	2026-12-04 22:14:41.469356194 +0000
++++ b/runtime/ps2xIOP/src/iop_subsystem.cpp	2026-12-04 22:14:41.454155216 +0000
+@@ -1,5 +1,6 @@
+ #include "ps2x/iop/iop_subsystem.h"
+ #include "../../ps2xRuntime/include/ps2_prof.h" // RK3326 port: GameThread section markers (bench)
++#include "../../ps2xRuntime/include/ThreadNaming.h" // R36S: PS2X_PIN fora do modo bench
+ 
+ #include "iop_service.h"
+ #include "iop_module_manager.h"
+@@ -412,7 +413,7 @@
+             SetThreadDescription(GetCurrentThread(), L"IOPThread"); // shows up in profilers (URBAN_NATIVE_PROFILE, F6)
+ #elif defined(__linux__)
+             // RK3326 port: otherwise it keeps the EE thread's name and the bench lists two "GameThread"s.
+-            pthread_setname_np(pthread_self(), "IOPThread");
++            ThreadNaming::SetCurrentThreadName("IOPThread"); // nome + PS2X_PIN
+ #endif
+ #if defined(_WIN32)
+             if (!iopWaitPolicy().spinOnly)
+diff -ruN a/runtime/ps2xRuntime/include/ThreadNaming.h b/runtime/ps2xRuntime/include/ThreadNaming.h
+--- a/runtime/ps2xRuntime/include/ThreadNaming.h	2026-12-04 22:14:41.469208195 +0000
++++ b/runtime/ps2xRuntime/include/ThreadNaming.h	2026-12-04 22:14:41.452797712 +0000
+@@ -25,6 +25,13 @@
+ #elif defined(__APPLE__) || defined(__linux__)
+ #include <pthread.h>
+ #endif
++#if defined(__linux__)
++#include <sched.h>
++#include <unistd.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#endif
+ 
+ namespace ThreadNaming
+ {
+@@ -48,6 +55,36 @@
+ 
+ #elif defined(__linux__)
+         pthread_setname_np(pthread_self(), name.data());
++        // R36S: PS2X_PIN=auto (ou GameThread:3,IOPThread:2,...) fixa a thread num nucleo tambem fora do modo bench.
++        // Desligado sem a variavel. auto = GameThread no ultimo nucleo, IOPThread no penultimo, GSThread no anterior.
++        if (const char *pin = std::getenv("PS2X_PIN"); pin && *pin && std::strcmp(pin, "0") != 0 && std::strcmp(pin, "off") != 0)
++        {
++            const int cores = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
++            std::string spec = pin;
++            if (spec == "auto" || spec == "1")
++                spec = cores >= 4 ? "GameThread:" + std::to_string(cores - 1) + ",IOPThread:" + std::to_string(cores - 2) +
++                                        ",GSThread:" + std::to_string(cores - 3)
++                                  : std::string();
++            size_t pos = 0;
++            while (pos < spec.size())
++            {
++                const size_t comma = spec.find(',', pos);
++                const std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++                const size_t colon = item.find(':');
++                if (colon != std::string::npos && item.compare(0, colon, name.data(), name.size()) == 0 && colon == name.size())
++                {
++                    const int core = std::atoi(item.c_str() + colon + 1);
++                    cpu_set_t set;
++                    CPU_ZERO(&set);
++                    CPU_SET(core, &set);
++                    const int r = pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
++                    std::fprintf(stderr, "[pin] %.*s -> nucleo %d%s\n", static_cast<int>(name.size()), name.data(), core, r == 0 ? "" : " FALHOU");
++                }
++                if (comma == std::string::npos)
++                    break;
++                pos = comma + 1;
++            }
++        }
+ #endif
+     }
+ }

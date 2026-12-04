@@ -273,3 +273,20 @@ Rodadas de 55 s, janela a partir do field 4945. Tudo **medido**.
 - SEMVU corta a conta da VU de cerca de 72 para cerca de 60 µs por chamada (−17%), mas o ganho some no custo acima.
 - Temperatura: N e E rodaram com a CPU a 1512 MHz o tempo todo. Do CJ em diante, a temperatura passou de 80 °C e a CPU caiu às vezes para 1008–1296 MHz. As rodadas finais estão penalizadas; o par A/A ajuda a medir isso.
 - Falta o `r1-C-monitor.txt` desta rodada. O que estava no upload era de 29/11 e foi descartado.
+
+## Pacote com tudo: a6b0d3bc (04/12)
+Pedido do usuário: juntar num pacote só tudo o que dá para testar. São 10 rodadas de 55 s (~10 min), na ordem N, T, G, V, P, M, N2, T2, D, F.
+
+| rodada | variável | PC: quadro 4945 contra N (medido) | GLCHECK |
+|---|---|---|---|
+| G | `PS2X_GS_RASTER_CONTENTGEN=1` (cache de texturas por conteúdo) | idêntico | 0 problemas |
+| V | `PS2X_NATIVAS=1` (`sceVu0MulMatrix`, `func_002A3930`) | 0,01% dos pixels, máx 8, 0% > 16 | 0 |
+| P | `PS2X_PIN=auto` (novo fora do modo bench; `patches/R2-pin-janela.patch`) | máx 1 (ruído) | 0 |
+| M | `PS2X_MTVU=1` (VU1 em thread própria) | idêntico | 0 |
+| T | receita SotC + G + V + P + M | 0,05–0,06% dos pixels, máx 9–20, 0% > 16; contra a referência 0,097% > 16 (igual ao N) | 0 |
+
+- **D (diagnóstico):** `PS2X_PROF=2` + `PS2X_GS_WAIT_STATS=1`. Mostra a GameThread por seção e a thread do GS por comando e espera.
+- **F (diagnóstico):** `PS2X_GUEST_PROFILE` a partir de 25 s. É o perfil das funções do jogo, medido no próprio aparelho, e vai para o arquivo `r1-F-perfil.txt`.
+- **P:** fixa a GameThread e a GSThread. A IOPThread não é fixada, porque a biblioteca do IOP não é recompilada pelo `build-arm` (código). O patch fica registrado.
+- **M no PC (medido; o PC não é o R36S):** a conta do 4dfe vai a 6,4 µs por chamada, contra ~150 µs no N, onde ela inclui a espera da fila do GS. Na mesma duração, o M fez 3,7x mais chamadas.
+- **Hipótese:** o VU1 em thread própria tira a espera do GS de dentro da GameThread. No PC isso piorou em 28/11, mas na época ainda não havia o VU1 nativo.
