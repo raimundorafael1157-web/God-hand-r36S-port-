@@ -51,6 +51,7 @@ namespace
     {
         nativo::Fluxo &fl;
         Estado gs;
+        nativo::EstadoGif gif; // a tag em andamento continua no DIRECT seguinte
         uint64_t texflushDesdeExec = 0;
         // contagens
         std::map<uint32_t, uint64_t> mscalPorPrograma;
@@ -97,7 +98,7 @@ namespace
         {
             ++directs;
             bytesDirect += qw * 16u;
-            nativo::leGif(fl, inicio, qw, *this);
+            nativo::leGif(fl, inicio, qw, *this, gif);
         }
         // GIF
         void tag(uint64_t lo, uint64_t)
@@ -106,10 +107,10 @@ namespace
             const uint32_t flg = (lo >> 58) & 3u;
             packed += flg == 0;
             reglist += flg == 1;
+            imagens += flg >= 2;
         }
         void imagem(uint32_t, uint32_t qw)
         {
-            ++imagens;
             bytesImagem += qw * 16u;
         }
         void reg(uint8_t r, uint64_t v)

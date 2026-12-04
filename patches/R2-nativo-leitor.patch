@@ -10,10 +10,10 @@ index 87cd068..b92d5ee 100644
  //
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
 new file mode 100644
-index 0000000..50164fc
+index 0000000..a78b299
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,430 @@
 +#pragma once
 +
 +// Renderizador proprio do God Hand (receita do SotC, docs/receita-sotc.md e docs/renderizador-proprio/plano.md).
@@ -332,9 +332,10 @@ index 0000000..50164fc
 +    // Ouvinte:
 +    //   void reg(uint8_t reg, uint64_t valor);           // escrita num registrador do GS (PACKED convertido, REGLIST,
 +    //                                                    // A+D); para 0x00 PRIM tambem vem o PRIM do tag (PRE=1)
-+    //   void imagem(uint32_t inicio, uint32_t qwords);   // dados de um upload (IMAGE), no fluxo
++    //   void imagem(uint32_t inicio, uint32_t qwords);   // dados de um upload (IMAGE), no fluxo; um upload que
++    //                                                    // continua no DIRECT seguinte chega em mais de uma chamada
 +    //   void tag(uint64_t lo, uint64_t hi);              // cada tag GIF (opcional para o uso, mas obrigatorio no tipo)
-+    // Devolve quantos qwords leu (para de ler no fim do DIRECT, mesmo que o NLOOP passe dele).
++    // Le um DIRECT inteiro; a tag que nao terminou continua na proxima chamada com o mesmo EstadoGif.
 +    enum RegGS : uint8_t
 +    {
 +        PRIM = 0x00, RGBAQ = 0x01, ST = 0x02, UV = 0x03, XYZF2 = 0x04, XYZ2 = 0x05, TEX0_1 = 0x06, TEX0_2 = 0x07,
@@ -347,71 +348,97 @@ index 0000000..50164fc
 +        TRXPOS = 0x51, TRXREG = 0x52, TRXDIR = 0x53, FINISH = 0x61, SIGNAL = 0x60, LABEL = 0x62,
 +    };
 +
++    // O GIF guarda a tag em andamento entre transferencias: um upload IMAGE (e, em tese, um PACKED/REGLIST longo)
++    // continua no DIRECT seguinte. Medido no ramdump-30 (04/12): 330 de 339 tags IMAGE passam do fim do DIRECT onde
++    // comecam. Por isso o estado fica aqui e persiste entre chamadas de leGif.
++    struct EstadoGif
++    {
++        uint32_t loops = 0;   // NLOOP que falta (PACKED: ciclos completos; IMAGE: qwords; REGLIST: registradores)
++        uint32_t flg = 0, nreg = 0, r = 0; // r: proximo registrador dentro do ciclo (PACKED) ou da lista (REGLIST)
++        uint64_t hi = 0;
++        bool reglistMeio = false; // REGLIST: a metade de cima do qword atual ainda nao foi lida
++    };
++
 +    template <typename Ouvinte>
-+    uint32_t leGif(Fluxo &fl, uint32_t inicio, uint32_t qwords, Ouvinte &o)
++    uint32_t leGif(Fluxo &fl, uint32_t inicio, uint32_t qwords, Ouvinte &o, EstadoGif &e)
 +    {
 +        uint32_t q = 0;
 +        auto w = [&](uint32_t qi, uint32_t k) { return fl.palavra(inicio + qi * 4u + k); };
 +        auto dw = [&](uint32_t qi, uint32_t k) { return uint64_t(w(qi, k)) | (uint64_t(w(qi, k + 1)) << 32); };
 +        while (q < qwords)
 +        {
-+            const uint64_t lo = dw(q, 0), hi = dw(q, 2);
-+            o.tag(lo, hi);
-+            ++q;
-+            const uint32_t nloop = lo & 0x7FFFu;
-+            const bool pre = (lo >> 46) & 1u;
-+            const uint32_t flg = (lo >> 58) & 3u;
-+            uint32_t nreg = (lo >> 60) & 0xFu;
-+            if (nreg == 0)
-+                nreg = 16;
-+            if (pre && flg == 0)
-+                o.reg(PRIM, (lo >> 47) & 0x7FFu);
-+            if (flg == 0) // PACKED
++            if (e.loops == 0)
 +            {
-+                for (uint32_t l = 0; l < nloop && q < qwords; ++l)
-+                    for (uint32_t r = 0; r < nreg && q < qwords; ++r, ++q)
-+                    {
-+                        const uint32_t d = (hi >> (4u * r)) & 0xFu;
-+                        const uint32_t x = w(q, 0), y = w(q, 1), z = w(q, 2), a = w(q, 3);
-+                        switch (d)
-+                        {
-+                        case 0x0: o.reg(PRIM, x & 0x7FFu); break;
-+                        case 0x1: o.reg(RGBAQ, uint64_t(x & 0xFFu) | (uint64_t(y & 0xFFu) << 8) | (uint64_t(z & 0xFFu) << 16) | (uint64_t(a & 0xFFu) << 24)); break;
-+                        case 0x2: o.reg(ST, uint64_t(x) | (uint64_t(y) << 32)); break; // Q (z) fica de fora
-+                        case 0x3: o.reg(UV, uint64_t(x & 0x3FFFu) | (uint64_t(y & 0x3FFFu) << 16)); break;
-+                        case 0x4:
-+                            o.reg((a >> 15) & 1u ? XYZF3 : XYZF2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) |
-+                                                                     (uint64_t((z >> 4) & 0xFFFFFFu) << 32) | (uint64_t((a >> 4) & 0xFFu) << 56));
-+                            break;
-+                        case 0x5:
-+                            o.reg((a >> 15) & 1u ? XYZ3 : XYZ2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) | (uint64_t(z) << 32));
-+                            break;
-+                        case 0xA: o.reg(FOG, uint64_t((a >> 4) & 0xFFu) << 56); break;
-+                        case 0xE: o.reg(static_cast<uint8_t>(z & 0xFFu), uint64_t(x) | (uint64_t(y) << 32)); break;
-+                        case 0xF: break; // NOP
-+                        default: o.reg(static_cast<uint8_t>(d), uint64_t(x) | (uint64_t(y) << 32)); break; // TEX0, CLAMP, XYZF3...
-+                        }
-+                    }
++                const uint64_t lo = dw(q, 0), hi = dw(q, 2);
++                o.tag(lo, hi);
++                ++q;
++                const uint32_t nloop = lo & 0x7FFFu;
++                const bool pre = (lo >> 46) & 1u;
++                e.flg = (lo >> 58) & 3u;
++                e.nreg = (lo >> 60) & 0xFu;
++                if (e.nreg == 0)
++                    e.nreg = 16;
++                e.hi = hi;
++                e.r = 0;
++                e.reglistMeio = false;
++                if (pre && e.flg == 0)
++                    o.reg(PRIM, (lo >> 47) & 0x7FFu);
++                e.loops = e.flg == 1 ? nloop * e.nreg : nloop;
++                if (e.flg == 3)
++                    e.flg = 2;
++                continue;
 +            }
-+            else if (flg == 1) // REGLIST: 64 bits por registrador, qword completado no fim
++            if (e.flg == 0) // PACKED: um qword por registrador
 +            {
-+                const uint32_t n = nloop * nreg;
-+                for (uint32_t k = 0; k < n; ++k)
++                const uint32_t d = (e.hi >> (4u * e.r)) & 0xFu;
++                const uint32_t x = w(q, 0), y = w(q, 1), z = w(q, 2), a = w(q, 3);
++                ++q;
++                if (++e.r == e.nreg)
 +                {
-+                    const uint32_t qi = q + k / 2u;
-+                    if (qi >= qwords)
-+                        break;
-+                    const uint32_t d = (hi >> (4u * (k % nreg))) & 0xFu;
-+                    if (d != 0xE && d != 0xF)
-+                        o.reg(static_cast<uint8_t>(d), dw(qi, (k & 1u) * 2u));
++                    e.r = 0;
++                    --e.loops;
 +                }
-+                q += (n + 1u) / 2u;
++                switch (d)
++                {
++                case 0x0: o.reg(PRIM, x & 0x7FFu); break;
++                case 0x1: o.reg(RGBAQ, uint64_t(x & 0xFFu) | (uint64_t(y & 0xFFu) << 8) | (uint64_t(z & 0xFFu) << 16) | (uint64_t(a & 0xFFu) << 24)); break;
++                case 0x2: o.reg(ST, uint64_t(x) | (uint64_t(y) << 32)); break; // Q (z) fica de fora
++                case 0x3: o.reg(UV, uint64_t(x & 0x3FFFu) | (uint64_t(y & 0x3FFFu) << 16)); break;
++                case 0x4:
++                    o.reg((a >> 15) & 1u ? XYZF3 : XYZF2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) |
++                                                             (uint64_t((z >> 4) & 0xFFFFFFu) << 32) | (uint64_t((a >> 4) & 0xFFu) << 56));
++                    break;
++                case 0x5:
++                    o.reg((a >> 15) & 1u ? XYZ3 : XYZ2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) | (uint64_t(z) << 32));
++                    break;
++                case 0xA: o.reg(FOG, uint64_t((a >> 4) & 0xFFu) << 56); break;
++                case 0xE: o.reg(static_cast<uint8_t>(z & 0xFFu), uint64_t(x) | (uint64_t(y) << 32)); break;
++                case 0xF: break; // NOP
++                default: o.reg(static_cast<uint8_t>(d), uint64_t(x) | (uint64_t(y) << 32)); break; // TEX0, CLAMP...
++                }
 +            }
-+            else // IMAGE (2 e 3)
++            else if (e.flg == 1) // REGLIST: 64 bits por registrador; com quantidade impar, o ultimo qword e completado
 +            {
-+                const uint32_t n = nloop < qwords - q ? nloop : qwords - q;
++                const uint32_t d = (e.hi >> (4u * e.r)) & 0xFu;
++                if (d != 0xE && d != 0xF)
++                    o.reg(static_cast<uint8_t>(d), dw(q, e.reglistMeio ? 2u : 0u));
++                if (++e.r == e.nreg)
++                    e.r = 0;
++                --e.loops;
++                if (e.reglistMeio || e.loops == 0)
++                {
++                    ++q;
++                    e.reglistMeio = false;
++                }
++                else
++                    e.reglistMeio = true;
++            }
++            else // IMAGE
++            {
++                const uint32_t n = e.loops < qwords - q ? e.loops : qwords - q;
 +                o.imagem(inicio + q * 4u, n);
 +                q += n;
++                e.loops -= n;
 +            }
 +        }
 +        return q;
