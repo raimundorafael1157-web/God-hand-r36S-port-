@@ -1588,6 +1588,25 @@ index f3d9147..6a27ba3 100644
          for (int i = 0; i < 10; ++i)
              std::fprintf(stderr, " %d=%llu", i, (unsigned long long)rstat.reasons[i]);
          std::fprintf(stderr, "\n");
+diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+index 6090b29..0bbcf40 100644
+--- a/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
++++ b/runtime/ps2xRuntime/src/lib/gs/gs_frontend.cpp
+@@ -1614,8 +1614,14 @@ void GS::vblank()
+     m_backend->VSync(regs);
+ }
+ 
++// Renderizador proprio (etapa 2, diagnostico): o ultimo valor cru escrito em cada registrador do GS. O PS2X_VU1_SNAP
++// grava esta tabela no comeco da captura (registro 'G'), para o renderizador fora do jogo partir do mesmo estado (o jogo
++// nao reescreve todo quadro, por exemplo, XYOFFSET_1, SCISSOR_1 e FRAME_2). Custo: uma escrita por registrador.
++uint64_t g_ps2xGsRegsCrus[128] = {};
++
+ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ {
++    g_ps2xGsRegsCrus[regAddr & 0x7Fu] = value;
+     const bool interestingReg =
+         regAddr == GS_REG_PRIM ||
+         regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
 index 29de7db..54013e3 100644
 --- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
@@ -1622,7 +1641,7 @@ index 0b09d9f..85a463b 100644
      m_cpuContext.r[5] = _mm_setzero_si128();
      m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));
 diff --git a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index 66c4974..46b63ea 100644
+index 66c4974..59cdeca 100644
 --- a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 @@ -1,3 +1,4 @@
@@ -1664,7 +1683,21 @@ index 66c4974..46b63ea 100644
  void ps2xVu1SnapVblank(uint64_t tick)
  {
      if (!vu1SnapFile())
-@@ -832,6 +857,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -647,6 +672,13 @@ void ps2xVu1SnapVblank(uint64_t tick)
+     if (vu1SnapFieldsSet(from, to) && tick >= from && tick <= to + 1u)
+     {
+         vu1SnapWrite('V', static_cast<uint32_t>(tick), 0u, 0u, 0u, nullptr);
++        if (tick == from && vu1SnapRegsOn())
++        {   // renderizador proprio: o estado dos registradores do GS no comeco da captura (128 x u64 crus)
++            extern uint64_t g_ps2xGsRegsCrus[128];
++            std::vector<uint8_t> buf(PS2_VU1_DATA_SIZE, 0u);
++            std::memcpy(buf.data(), g_ps2xGsRegsCrus, sizeof(uint64_t) * 128u);
++            vu1SnapWrite('G', static_cast<uint32_t>(tick), 128u * 8u, 0u, 0u, buf.data());
++        }
+         if (tick == to + 1u)
+             std::fflush(vu1SnapFile());
+     }
+@@ -832,6 +864,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  {
                      std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                      markVU1CodeModified();

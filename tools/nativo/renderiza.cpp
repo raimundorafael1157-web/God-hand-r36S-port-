@@ -123,10 +123,10 @@ namespace
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             // Vertice: posicao ja em pixels (GS), z em [0,1], cor 0..255, STQ (ou UV em texels com FST), neblina 0..255.
             const char *vs = R"(#version 300 es
-layout(location=0) in vec3 aPos; layout(location=1) in vec4 aCor; layout(location=2) in vec3 aStq; layout(location=3) in float aFog;
+layout(location=0) in vec4 aPos; layout(location=1) in vec4 aCor; layout(location=2) in vec3 aStq; layout(location=3) in float aFog;
 uniform vec2 uTela;
 out vec4 vCor; out vec3 vStq; out float vFog;
-void main(){ vec2 p = aPos.xy / uTela * 2.0 - 1.0; gl_Position = vec4(p.x, p.y, aPos.z * 2.0 - 1.0, 1.0);
+void main(){ float w = aPos.w; gl_Position = vec4(aPos.x / uTela.x * 2.0 - w, aPos.y / uTela.y * 2.0 - w, aPos.z * 2.0 - w, w);
   vCor = aCor; vStq = aStq; vFog = aFog; })";
             // Fragmento: TFX (0 modulate, 1 decal, 2/3 highlight), TCC, teste de alfa (ATST), neblina. Alfa do GS: 0x80 = 1.
             const char *fs = R"(#version 300 es
@@ -195,11 +195,11 @@ void main(){
             glBindVertexArray(vao);
             glGenBuffers(1, &vbo);
             glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            constexpr GLsizei passo = 11 * 4;
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(0));
-            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(12));
-            glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(28));
-            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(40));
+            constexpr GLsizei passo = 12 * 4; // x y z w | r g b a | s t q | neblina
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(0));
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(16));
+            glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(32));
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(44));
             for (int i = 0; i < 4; ++i)
                 glEnableVertexAttribArray(i);
             return true;
@@ -226,6 +226,7 @@ void main(){
     struct Vert
     {
         float x, y, z, r, g, b, a, s, t, q, fog;
+        float w = 1.0f; // 1 = ja na tela (GS); senao x, y, z vem multiplicados por w e a GPU recorta e divide
     };
 
     struct Gs
@@ -579,7 +580,7 @@ void main(){
             glScissor(x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0);
             glBindBuffer(GL_ARRAY_BUFFER, gl.vbo);
             glBufferData(GL_ARRAY_BUFFER, lote.size() * 4, lote.data(), GL_STREAM_DRAW);
-            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(lote.size() / 11));
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(lote.size() / 12));
             ++desenhos;
             lote.clear();
         }
@@ -605,8 +606,8 @@ void main(){
             for (const Vert *v : vs)
             {
                 const Vert &cor = plano ? c3 : *v; // IIP = 0: a cor do ultimo vertice
-                const float val[11] = {v->x, v->y, v->z, cor.r, cor.g, cor.b, cor.a, v->s, v->t, v->q, v->fog};
-                lote.insert(lote.end(), val, val + 11);
+                const float val[12] = {v->x, v->y, v->z, v->w, cor.r, cor.g, cor.b, cor.a, v->s, v->t, v->q, v->fog};
+                lote.insert(lote.end(), val, val + 12);
             }
             ++trisDesenhados;
         }
@@ -729,6 +730,79 @@ void main(){
     {
         gs.fonteImagem = p;
         nativo::leGifPalavras([&](uint32_t k) { uint32_t w; std::memcpy(&w, p + k * 4u, 4); return w; }, 0u, bytes / 16u, gs, e);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // RENDERIZA_CLIP=1: o lote do cd8f desenhado em espaco de recorte, a conta do GSNativeMesh::computeCd8f sem a divisao:
+    // a GPU recorta e divide (como no renderizador do jogo vai ser, no vertex shader). Os triangulos que o VU1 pula por
+    // recorte (CLIP) passam a ser desenhados (recortados pela GPU); o pulo por marca (vi6) e por costas continua.
+    // Serve tambem para a entrada 0x358 (a com recorte, que nao tem versao nativa): RENDERIZA_358=1.
+    uint32_t desenhaCd8fRecorte(Gs &gs, const uint8_t *pl, const uint64_t tag[2])
+    {
+        constexpr uint32_t H = kGsNativeMeshHeaderQw;
+        int32_t h0[4], h1[4];
+        std::memcpy(h0, pl, 16);
+        std::memcpy(h1, pl + 16, 16);
+        const uint32_t count = static_cast<uint32_t>(h0[0]);
+        const int32_t vi6 = h0[1], vi8 = h0[2];
+        float I;
+        std::memcpy(&I, &h1[0], 4);
+        float V[4][4], c21[4], c23[4], c26[4], c27[4], c28[4];
+        auto ld = [&](uint32_t q, float o[4]) { std::memcpy(o, pl + q * 16u, 16); };
+        for (uint32_t i = 0; i < 4u; ++i) ld(2u + i, V[i]);
+        ld(10u, c21); ld(11u, c23); ld(12u, c26); ld(13u, c27); ld(14u, c28);
+        gs.reg(nativo::PRIM, (tag[0] >> 47) & 0x7FFu);
+        const int c = gs.ctx();
+        const float ofx = float(bits(gs.xyoff[c], 0, 16)) / 16.0f, ofy = float(bits(gs.xyoff[c], 32, 16)) / 16.0f;
+        const uint32_t zpsm = bits(gs.zbuf[c], 24, 4);
+        const double zmax = zpsm == 0 ? 4294967295.0 : zpsm == 1 ? 16777215.0 : 65535.0;
+        std::vector<Vert> vs(count);
+        std::vector<float> hom(count * 3u);
+        uint32_t tris = 0;
+        for (uint32_t k = 0; k < count; ++k)
+        {
+            const uint32_t rb = H + 3u * k;
+            int32_t P[4], col[4], uv[4];
+            std::memcpy(P, pl + rb * 16u, 16);
+            std::memcpy(col, pl + (rb + 1u) * 16u, 16);
+            std::memcpy(uv, pl + (rb + 2u) * 16u, 16);
+            const float pos[3] = {float(P[0]) * c23[0], float(P[1]) * c23[1], float(P[2]) * c23[2]};
+            float pr[4];
+            for (uint32_t l = 0; l < 4u; ++l)
+                pr[l] = ((V[0][l] * pos[0] + V[1][l] * pos[1]) + V[2][l] * pos[2]) + V[3][l];
+            Vert &v = vs[k];
+            v.w = pr[3];
+            v.x = pr[0] - ofx * pr[3];
+            v.y = pr[1] - ofy * pr[3];
+            v.z = static_cast<float>(double(pr[2]) * 16.0 / 16.0 / zmax); // a conta do GS: Z = proj.z / w (x16 >> 4)
+            float cc[4];
+            for (uint32_t l = 0; l < 4u; ++l) { const float x = float(col[l]) * c21[l]; cc[l] = std::floor(std::max(0.0f, x < I ? x : I)); }
+            v.r = cc[0]; v.g = cc[1]; v.b = cc[2]; v.a = cc[3];
+            v.s = float(uv[0]) / 4096.0f + c26[0];
+            v.t = float(uv[1]) / 4096.0f + c26[1];
+            v.q = 1.0f + c26[2];
+            float fg = c27[3] + c28[3] * pr[3];
+            fg = std::max(0.0f, std::min(fg, I));
+            v.fog = std::min(255.0f, std::floor(fg));
+            hom[k * 3u] = v.x; hom[k * 3u + 1u] = v.y; hom[k * 3u + 2u] = v.w;
+            if (k >= 2u)
+            {
+                const int32_t marcas = P[3] & 0xFFFF;
+                if ((marcas & vi6) != 0)
+                    continue;
+                const float *a = &hom[(k - 2u) * 3u], *b = &hom[(k - 1u) * 3u], *s3 = &hom[k * 3u];
+                const float det = a[0] * (b[1] * s3[2] - b[2] * s3[1]) - a[1] * (b[0] * s3[2] - b[2] * s3[0]) + a[2] * (b[0] * s3[1] - b[1] * s3[0]);
+                const float ws = a[2] * b[2] * s3[2];
+                float z = -det * (ws < 0.0f ? -1.0f : 1.0f); // o mesmo sinal do produto vetorial na tela (com w > 0)
+                if ((marcas & vi8) != 0)
+                    z = -z;
+                if (z < 0.0f)
+                    continue;
+                gs.triangulo(vs[k - 2u], vs[k - 1u], vs[k], !bits(gs.primEf(), 3, 1));
+                ++tris;
+            }
+        }
+        return tris;
     }
 
     // ---------------------------------------------------------------------------------------------------------------
@@ -870,6 +944,19 @@ namespace
                 execsFora += contar;
                 return;
             }
+            static const bool recorte = [] { const char *v = std::getenv("RENDERIZA_CLIP"); return v && *v == '1'; }();
+            if (recorte && GSNativeMesh::isCd8f(pl.data(), static_cast<uint32_t>(pl.size())))
+            {
+                int32_t n0;
+                std::memcpy(&n0, pl.data(), 4);
+                desenhaCd8fRecorte(gs, pl.data(), tag);
+                if (contar)
+                {
+                    ++lotesNativos;
+                    verticesNativos += static_cast<uint32_t>(n0);
+                }
+                return;
+            }
             const uint32_t n = GSNativeMesh::compute(pl.data(), static_cast<uint32_t>(pl.size()), saida);
             if (n == 0)
                 return;
@@ -906,6 +993,7 @@ int main(int argc, char **argv)
     ram.resize(0x02000000u, 0u);
     constexpr size_t kReg = 24u + kCorpo; // cabecalho: VS, tipo, 0, startPC, top, itop, hash
     std::vector<Registro> execs;
+    const uint8_t *regsGs = nullptr; // registro 'G' (PS2X_VU1_SNAP_REGS): o estado do GS no comeco da captura
     uint32_t tick = 0;
     std::map<char, uint64_t> porTipo;
     for (size_t o = 0; o + kReg <= snap.size(); o += kReg)
@@ -926,12 +1014,15 @@ int main(int argc, char **argv)
             tick = r.startPC;
             continue;
         }
+        if (r.tipo == 'G' && tick <= field)
+            regsGs = r.corpo;
         if (tick != field)
             continue;
         ++porTipo[r.tipo];
         if (r.tipo == 'M' || r.tipo == 'C' || r.tipo == 'R')
             execs.push_back(r);
     }
+    std::printf("estado inicial do GS: %s\n", regsGs ? "gravado (registro G)" : "suposto (XYOFFSET/SCISSOR da tela, resto zero)");
     std::printf("field %u no snap:", field);
     for (auto &[t, n] : porTipo)
         std::printf(" %c %llu", t, (unsigned long long)n);
@@ -951,6 +1042,18 @@ int main(int argc, char **argv)
         gs.xyoff[0] = gs.xyoff[1] = (uint64_t((2048u - larg / 2u) * 16u)) | (uint64_t((2048u - alt / 2u) * 16u) << 32);
         gs.scissor[0] = gs.scissor[1] = uint64_t(larg - 1u) << 16 | (uint64_t(alt - 1u) << 48);
         gs.zbuf[0] = gs.zbuf[1] = 0;
+        if (regsGs)
+        {   // o estado gravado vale por cima (so registradores de estado: nada de vertice, transferencia ou sinal)
+            for (uint32_t r = 0; r < 0x60u; ++r)
+            {
+                if (r == nativo::XYZF2 || r == nativo::XYZ2 || r == nativo::XYZF3 || r == nativo::XYZ3 || r == nativo::TEXFLUSH ||
+                    (r >= nativo::BITBLTBUF && r <= nativo::TRXDIR) || r == 0x54)
+                    continue;
+                uint64_t v;
+                std::memcpy(&v, regsGs + r * 8u, 8);
+                gs.reg(static_cast<uint8_t>(r), v);
+            }
+        }
         std::memcpy(gs.vram.data(), vram0.data(), GSSwizzle::kMemorySize);
         gs.texturas.clear();
     };
