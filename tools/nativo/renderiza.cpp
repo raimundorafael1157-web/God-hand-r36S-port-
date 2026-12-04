@@ -1,10 +1,12 @@
 // Renderizador proprio, etapa 2a: desenha um quadro fora do jogo, em GLES 3 (EGL sem janela), a partir da captura.
 //
-// Entrada (gravada pelo jogo no PC, nunca vai para o git):
+// Entrada (gravada pelo jogo no PC, nunca vai para o git; uso no fim do arquivo):
 //   - snap: PS2X_VU1_SNAP + PS2X_VU1_SNAP_FIELDS=<de>,<ate> + PS2X_VU1_SNAP_REGS=1. Registros de 16 KB + 24 bytes:
 //       'V' marca de field (startPC = field), 'D' pacote DIRECT (top = bytes), 'M'/'C' memoria do VU1 antes de uma
 //       execucao, 'R' registradores do VU1 no comeco de uma execucao (startPC = pc de entrada; corpo = VU1State).
 //   - VRAM: PS2X_GS_VRAM_DUMP do field anterior (4 MB), para as texturas que nao sobem no quadro.
+//   - RAM: PS2X_RAMDUMP do mesmo quadro. Os DIRECT saem dela inteiros (o snap corta cada pacote em 16 KB, e os
+//     uploads passam disso); a lista e percorrida com o mesmo leitor do jogo, e cada execucao do VU1 pega o seu M/C + R.
 // Saida: PPM do alvo principal (o FRAME_1 com mais desenhos).
 //
 // O que faz (etapa 2a, para provar o caminho; a conta ainda na CPU, como o GSNativeMesh):
@@ -20,7 +22,8 @@
 //   g++ -O2 -std=c++20 -I $R/include tools/nativo/renderiza.cpp $R/src/lib/gs/gs_swizzle.cpp
 //       $R/src/lib/gs/ps2_gs_memory.cpp -lEGL -lGLESv2 -o renderiza            (numa linha so)
 // Usar:
-//   ./renderiza <snap.bin> <field> <gsvram.bin> <saida.ppm>        (EGL_PLATFORM=surfaceless se nao houver tela)
+//   ./renderiza <snap.bin> <field> <gsvram.bin> <ramdump.bin> <buf> <saida.ppm> [larg alt]
+//   (EGL_PLATFORM=surfaceless se nao houver tela; 512x448 por padrao, o tamanho do quadro de referencia)
 #include "runtime/nativo/vif1_leitor.h"
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_swizzle.h"
@@ -686,28 +689,113 @@ void main(){
     }
 }
 
+namespace
+{
+    std::vector<uint8_t> leArquivo(const char *caminho)
+    {
+        std::vector<uint8_t> d;
+        FILE *f = std::fopen(caminho, "rb");
+        if (!f)
+        {
+            std::perror(caminho);
+            return d;
+        }
+        std::fseek(f, 0, SEEK_END);
+        d.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        if (std::fread(d.data(), 1, d.size(), f) != d.size())
+            d.clear();
+        std::fclose(f);
+        return d;
+    }
+
+    // A caminhada pela lista do dump da RAM: os DIRECT saem inteiros da RAM (o snap corta cada pacote em 16 KB, e um
+    // upload passa disso); cada execucao do VU1 pega, na ordem, o par M/C + R do snap.
+    struct Caminhada
+    {
+        nativo::Fluxo &fl;
+        Gs &gs;
+        const std::vector<Registro> &execs; // so M/C e R, na ordem
+        size_t proxima = 0;
+        nativo::EstadoGif eDirect;
+        std::vector<uint8_t> buf, pl, saida, pacote;
+        std::map<std::string, uint64_t> programas;
+        uint64_t lotesNativos = 0, verticesNativos = 0, execsFora = 0, foraDeOrdem = 0;
+        bool contar = false;
+
+        void unpack(const nativo::InfoUnpack &) {}
+        void direct(uint32_t inicio, uint32_t qw)
+        {   // copia o pacote para um buffer continuo (os IMAGE podem cruzar trechos da cadeia)
+            buf.resize(static_cast<size_t>(qw) * 16u);
+            for (uint32_t k = 0; k < qw * 4u; ++k)
+            {
+                const uint32_t w = fl.palavra(inicio + k);
+                std::memcpy(buf.data() + k * 4u, &w, 4);
+            }
+            lePacote(gs, eDirect, buf.data(), static_cast<uint32_t>(buf.size()));
+        }
+        void exec(char tipo, uint32_t startPC, uint32_t, uint32_t)
+        {
+            if (proxima + 1 >= execs.size())
+            {
+                ++foraDeOrdem;
+                return;
+            }
+            const Registro &m = execs[proxima], &r = execs[proxima + 1];
+            proxima += 2;
+            if (m.tipo != tipo || r.tipo != 'R' || (tipo == 'M' && m.startPC != startPC))
+            {
+                ++foraDeOrdem;
+                return;
+            }
+            EstadoVu vu;
+            std::memcpy(&vu, r.corpo, sizeof(vu));
+            char nome[48];
+            std::snprintf(nome, sizeof(nome), "%04llx:%x", (unsigned long long)(r.hash >> 48), r.startPC);
+            if (contar)
+                ++programas[nome];
+            uint64_t tag[2];
+            if (!montaPacote(r.hash, r.startPC, vu, m.corpo, m.top, pl, tag))
+            {
+                execsFora += contar;
+                return;
+            }
+            const uint32_t n = GSNativeMesh::compute(pl.data(), static_cast<uint32_t>(pl.size()), saida);
+            if (n == 0)
+                return;
+            if (contar)
+            {
+                ++lotesNativos;
+                verticesNativos += n;
+            }
+            // a saida vai pelo mesmo decodificador PACKED (tag do VU1 + 3 qwords por vertice)
+            pacote.resize(16u + saida.size());
+            std::memcpy(pacote.data(), tag, 16);
+            std::memcpy(pacote.data() + 16, saida.data(), saida.size());
+            nativo::EstadoGif ev;
+            lePacote(gs, ev, pacote.data(), static_cast<uint32_t>(pacote.size()));
+        }
+    };
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 5)
+    if (argc < 7)
     {
-        std::fprintf(stderr, "uso: %s <snap.bin> <field> <gsvram.bin> <saida.ppm> [largura altura]\n", argv[0]);
+        std::fprintf(stderr, "uso: %s <snap.bin> <field> <gsvram.bin> <ramdump.bin> <buf 0|1> <saida.ppm> [largura altura]\n", argv[0]);
         return 1;
     }
     const uint32_t field = static_cast<uint32_t>(std::atoi(argv[2]));
-    const uint32_t larg = argc > 6 ? std::atoi(argv[5]) : 640, alt = argc > 6 ? std::atoi(argv[6]) : 448;
+    const uint32_t larg = argc > 8 ? std::atoi(argv[7]) : 512, alt = argc > 8 ? std::atoi(argv[8]) : 448;
 
-    FILE *f = std::fopen(argv[1], "rb");
-    if (!f) { std::perror(argv[1]); return 1; }
-    std::vector<uint8_t> snap;
-    {
-        std::fseek(f, 0, SEEK_END);
-        snap.resize(static_cast<size_t>(std::ftell(f)));
-        std::fseek(f, 0, SEEK_SET);
-        if (std::fread(snap.data(), 1, snap.size(), f) != snap.size()) { std::fclose(f); return 1; }
-        std::fclose(f);
-    }
+    const std::vector<uint8_t> snap = leArquivo(argv[1]);
+    const std::vector<uint8_t> vram0 = leArquivo(argv[3]);
+    std::vector<uint8_t> ram = leArquivo(argv[4]);
+    if (snap.empty() || vram0.size() < GSSwizzle::kMemorySize || ram.size() < 0x01000000u)
+        return 1;
+    ram.resize(0x02000000u, 0u);
     constexpr size_t kReg = 24u + kCorpo; // cabecalho: VS, tipo, 0, startPC, top, itop, hash
-    std::vector<Registro> regs;
+    std::vector<Registro> execs;
     uint32_t tick = 0;
     std::map<char, uint64_t> porTipo;
     for (size_t o = 0; o + kReg <= snap.size(); o += kReg)
@@ -728,115 +816,75 @@ int main(int argc, char **argv)
             tick = r.startPC;
             continue;
         }
-        if (tick == field)
-        {
-            regs.push_back(r);
-            ++porTipo[r.tipo];
-        }
+        if (tick != field)
+            continue;
+        ++porTipo[r.tipo];
+        if (r.tipo == 'M' || r.tipo == 'C' || r.tipo == 'R')
+            execs.push_back(r);
     }
-    std::printf("field %u: %zu registros (", field, regs.size());
+    std::printf("field %u no snap:", field);
     for (auto &[t, n] : porTipo)
         std::printf(" %c %llu", t, (unsigned long long)n);
-    std::printf(" )\n");
-    if (regs.empty())
-        return 1;
+    std::printf("\n");
 
     Gl gl;
     if (!gl.inicia(1024, 1024))
         return 1;
-    Gs gs(gl);
-    {
-        FILE *v = std::fopen(argv[3], "rb");
-        if (!v || std::fread(gs.vram.data(), 1, gs.vram.size(), v) != gs.vram.size())
-        {
-            std::fprintf(stderr, "VRAM: falha ao ler %s\n", argv[3]);
-            return 1;
-        }
-        std::fclose(v);
-    }
+    nativo::Fluxo fl;
+    const uint32_t tadr = nativo::palavraRam(ram.data(), 0x754C80u + static_cast<uint32_t>(std::atoi(argv[5])) * 0x80u);
+    fl.monta(ram.data(), tadr);
+    std::printf("cadeia: tadr 0x%x, %u tags, %u palavras\n", tadr, fl.tags, fl.total);
 
-    // 1a passada: o FRAME mais usado vira o alvo (os outros sao texturas desenhadas, sombras, efeitos)
-    std::map<std::string, uint64_t> programas;
-    uint64_t lotesNativos = 0, verticesNativos = 0, execsFora = 0;
-    std::vector<uint8_t> pl, saida, pacote;
-    const Registro *ultimaMem = nullptr;
-    auto passada = [&](bool desenha) {
-        nativo::EstadoGif e;
-        for (size_t i = 0; i < regs.size(); ++i)
-        {
-            const Registro &r = regs[i];
-            if (r.tipo == 'D')
-                lePacote(gs, e, r.corpo, std::min<uint32_t>(r.top, kCorpo));
-            else if (r.tipo == 'M' || r.tipo == 'C')
-                ultimaMem = &r;
-            else if (r.tipo == 'R' && ultimaMem)
-            {
-                EstadoVu vu;
-                std::memcpy(&vu, r.corpo, sizeof(vu));
-                char nome[48];
-                std::snprintf(nome, sizeof(nome), "%04llx:%x", (unsigned long long)(r.hash >> 48), r.startPC);
-                if (desenha)
-                    ++programas[nome];
-                uint64_t tag[2];
-                if (!montaPacote(r.hash, r.startPC, vu, ultimaMem->corpo, ultimaMem->top, pl, tag))
-                {
-                    if (desenha)
-                        ++execsFora;
-                    ultimaMem = nullptr;
-                    continue;
-                }
-                const uint32_t n = GSNativeMesh::compute(pl.data(), static_cast<uint32_t>(pl.size()), saida);
-                ultimaMem = nullptr;
-                if (n == 0)
-                    continue;
-                if (desenha)
-                {
-                    ++lotesNativos;
-                    verticesNativos += n;
-                }
-                // a saida vai pelo mesmo decodificador PACKED (tag do VU1 + 3 qwords por vertice)
-                pacote.resize(16u + saida.size());
-                std::memcpy(pacote.data(), tag, 16);
-                std::memcpy(pacote.data() + 16, saida.data(), saida.size());
-                nativo::EstadoGif ev;
-                lePacote(gs, ev, pacote.data(), static_cast<uint32_t>(pacote.size()));
-            }
-        }
+    // Estado do GS que o quadro nao escreve (fica do boot). Hipotese, ate gravarmos o estado do GS junto da captura:
+    // XYOFFSET_1 = 2048 - meia tela (512x448), SCISSOR_1 = a tela inteira. Os valores escritos no quadro valem por cima.
+    auto estadoInicial = [&](Gs &gs) {
+        gs.xyoff[0] = gs.xyoff[1] = (uint64_t((2048u - larg / 2u) * 16u)) | (uint64_t((2048u - alt / 2u) * 16u) << 32);
+        gs.scissor[0] = gs.scissor[1] = uint64_t(larg - 1u) << 16 | (uint64_t(alt - 1u) << 48);
+        gs.zbuf[0] = gs.zbuf[1] = 0;
+        std::memcpy(gs.vram.data(), vram0.data(), GSSwizzle::kMemorySize);
+        gs.texturas.clear();
     };
-    // conta os alvos sem desenhar nada
-    gs.fbpAlvo = 0xFFFFFFFFu;
-    passada(false);
+
+    // 1a passada: so conta os triangulos por alvo; o FRAME mais usado vira a imagem
+    Gs conta(gl);
+    estadoInicial(conta);
+    conta.fbpAlvo = 0xFFFFFFFFu;
+    {
+        nativo::EstadoVif vif;
+        Caminhada c{fl, conta, execs};
+        nativo::percorre(fl, vif, c);
+    }
     uint32_t melhor = 0;
     uint64_t maisTris = 0;
-    for (auto &[fbp, n] : gs.trisPorFbp)
-        if (n > maisTris) { maisTris = n; melhor = fbp; }
     std::printf("triangulos por alvo (FBP):");
-    for (auto &[fbp, n] : gs.trisPorFbp)
-        std::printf(" 0x%x:%llu", fbp, (unsigned long long)n);
-    std::printf("\nalvo escolhido: FBP 0x%x\n", melhor);
-    // passada de verdade, com a VRAM do comeco
+    for (auto &[fbp, n] : conta.trisPorFbp)
     {
-        FILE *v = std::fopen(argv[3], "rb");
-        if (!v || std::fread(gs.vram.data(), 1, gs.vram.size(), v) != gs.vram.size())
-            return 1;
-        std::fclose(v);
+        std::printf(" 0x%x:%llu", fbp, (unsigned long long)n);
+        if (n > maisTris) { maisTris = n; melhor = fbp; }
     }
-    gs.texturas.clear();
-    gs.trisPorFbp.clear();
-    gs.trisDesenhados = gs.trisOutroAlvo = gs.uploads = gs.bytesUpload = 0;
-    gs.fbpAlvo = melhor;
-    passada(true);
-    gs.descarrega();
-    gl.grava(argv[4], larg, alt);
+    std::printf("\nalvo escolhido: FBP 0x%x\n", melhor);
 
-    std::printf("execucoes do VU1 no field (registro R):");
-    for (auto &[n, k] : programas)
+    // passada de verdade
+    Gs gs(gl);
+    estadoInicial(gs);
+    gs.fbpAlvo = melhor;
+    nativo::EstadoVif vif;
+    Caminhada c{fl, gs, execs};
+    c.contar = true;
+    nativo::percorre(fl, vif, c);
+    gs.descarrega();
+    gl.grava(argv[6], larg, alt);
+
+    std::printf("execucoes do VU1 (programa:pc de entrada):");
+    for (auto &[n, k] : c.programas)
         std::printf(" %s:%llu", n.c_str(), (unsigned long long)k);
-    std::printf("\nlotes nativos (sem VU1): %llu, %llu vertices; execucoes fora (programa nao coberto): %llu\n",
-                (unsigned long long)lotesNativos, (unsigned long long)verticesNativos, (unsigned long long)execsFora);
-    std::printf("triangulos desenhados: %llu; em outro alvo (fora): %llu; desenhos GL: %llu; uploads: %llu (%llu KB)\n",
+    std::printf("\nexecucoes casadas com o snap: %zu de %zu registros; fora de ordem: %llu\n", c.proxima, execs.size(),
+                (unsigned long long)c.foraDeOrdem);
+    std::printf("lotes nativos (sem VU1): %llu, %llu vertices; execucoes fora (programa nao coberto): %llu\n",
+                (unsigned long long)c.lotesNativos, (unsigned long long)c.verticesNativos, (unsigned long long)c.execsFora);
+    std::printf("triangulos desenhados: %llu; em outro alvo (fora): %llu; desenhos GL: %llu; uploads: %llu (%llu KB); texturas: %zu\n",
                 (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.trisOutroAlvo, (unsigned long long)gs.desenhos,
-                (unsigned long long)gs.uploads, (unsigned long long)(gs.bytesUpload / 1024));
-    std::printf("imagem: %s (%ux%u)\n", argv[4], larg, alt);
+                (unsigned long long)gs.uploads, (unsigned long long)(gs.bytesUpload / 1024), gs.texturas.size());
+    std::printf("imagem: %s (%ux%u)\n", argv[6], larg, alt);
     return 0;
 }
