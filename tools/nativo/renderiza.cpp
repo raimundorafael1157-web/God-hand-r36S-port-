@@ -75,7 +75,7 @@ namespace
         EGLDisplay dpy = EGL_NO_DISPLAY;
         EGLContext ctx = EGL_NO_CONTEXT;
         GLuint fbo = 0, cor = 0, prof = 0, prog = 0, vbo = 0, vao = 0;
-        GLint uTex = -1, uUsaTex = -1, uTfx = -1, uTcc = -1, uAtst = -1, uAref = -1, uFog = -1, uFogCol = -1, uTam = -1, uFst = -1;
+        GLint uTex = -1, uUsaTex = -1, uTfx = -1, uTcc = -1, uAtst = -1, uAref = -1, uFog = -1, uFogCol = -1, uTam = -1, uFst = -1, uEscala = -1, uAlvoTex = -1;
         uint32_t larg = 640, alt = 512;
 
         bool inicia(uint32_t w, uint32_t h)
@@ -132,13 +132,14 @@ void main(){ vec2 p = aPos.xy / uTela * 2.0 - 1.0; gl_Position = vec4(p.x, p.y, 
             const char *fs = R"(#version 300 es
 precision highp float;
 in vec4 vCor; in vec3 vStq; in float vFog;
-uniform sampler2D uTex; uniform int uUsaTex, uTfx, uTcc, uAtst, uFst; uniform float uAref; uniform int uFog; uniform vec3 uFogCol; uniform vec2 uTam;
+uniform sampler2D uTex; uniform int uUsaTex, uTfx, uTcc, uAtst, uFst, uAlvoTex; uniform float uAref; uniform int uFog; uniform vec3 uFogCol; uniform vec2 uTam, uEscala;
 out vec4 o;
 void main(){
   vec4 c = vCor;
   if (uUsaTex != 0) {
-    vec2 uv = uFst != 0 ? vStq.xy / uTam : vStq.xy / vStq.z;
+    vec2 uv = (uFst != 0 ? vStq.xy / uTam : vStq.xy / vStq.z) * uEscala;
     vec4 t = texture(uTex, uv) * 255.0;
+    if (uAlvoTex != 0) t.a = texture(uTex, uv).a * 128.0; // alvo desenhado neste quadro: alfa guardado como a/128
     if (uTfx == 0) { c.rgb = t.rgb * vCor.rgb / 128.0; c.a = uTcc != 0 ? t.a * vCor.a / 128.0 : vCor.a; }
     else if (uTfx == 1) { c.rgb = t.rgb; c.a = uTcc != 0 ? t.a : vCor.a; }
     else { c.rgb = t.rgb * vCor.rgb / 128.0 + vCor.a; c.a = uTcc != 0 ? (uTfx == 2 ? t.a + vCor.a : t.a) : vCor.a; }
@@ -187,6 +188,8 @@ void main(){
             uFogCol = glGetUniformLocation(prog, "uFogCol");
             uTam = glGetUniformLocation(prog, "uTam");
             uFst = glGetUniformLocation(prog, "uFst");
+            uEscala = glGetUniformLocation(prog, "uEscala");
+            uAlvoTex = glGetUniformLocation(prog, "uAlvoTex");
             glUniform1i(uTex, 0);
             glGenVertexArrays(1, &vao);
             glBindVertexArray(vao);
@@ -202,10 +205,10 @@ void main(){
             return true;
         }
 
-        void grava(const char *caminho, uint32_t w, uint32_t h)
+        void grava(const char *caminho, uint32_t w, uint32_t h, GLuint qual)
         {
             std::vector<uint8_t> px(static_cast<size_t>(larg) * alt * 4u);
-            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, qual);
             glReadPixels(0, 0, larg, alt, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
             FILE *f = std::fopen(caminho, "wb");
             if (!f)
@@ -234,7 +237,18 @@ void main(){
         uint64_t bitblt = 0, trxpos = 0, trxreg = 0;
         uint32_t trxX = 0, trxY = 0;
         bool trxAtivo = false;
-        uint32_t fbpAlvo = 0;    // o FRAME que vai para a imagem
+        uint32_t fbpAlvo = 0;    // so na 1a passada (0xFFFFFFFF = nao desenha nada, so conta)
+        // Alvos de desenho: um FBO por FBP (cor + profundidade), comecando com o conteudo da VRAM (o quadro anterior). Uma
+        // textura cujo TBP0 cai no comeco de um alvo ja desenhado neste quadro le o FBO (render to texture), nao a VRAM.
+        struct Alvo
+        {
+            GLuint fbo = 0, cor = 0, prof = 0;
+            uint32_t fbw = 0, psm = 0;
+            uint64_t tris = 0;
+            bool desenhado = false;
+        };
+        std::map<uint32_t, Alvo> alvos;
+        uint64_t texturasDeAlvo = 0;
         Vert fila[3]{};
         uint32_t nfila = 0;
         uint32_t larg = 640, alt = 512;
@@ -259,6 +273,7 @@ void main(){
         }
         void imagem(const uint8_t *dados, uint32_t bytes)
         {
+            descarrega(); // o lote pendente le a VRAM de antes do upload
             const uint32_t dbp = bits(bitblt, 32, 14), dbw = bits(bitblt, 48, 6), dpsm = bits(bitblt, 56, 6);
             const uint32_t dsax = bits(trxpos, 32, 11), dsay = bits(trxpos, 48, 11);
             const uint32_t rrw = bits(trxreg, 0, 12), rrh = bits(trxreg, 32, 12);
@@ -387,6 +402,42 @@ void main(){
             return t;
         }
 
+        Alvo &alvo(uint32_t fbp, uint32_t fbw, uint32_t psm)
+        {
+            auto it = alvos.find(fbp);
+            if (it != alvos.end())
+                return it->second;
+            Alvo a;
+            a.fbw = fbw ? fbw : 8u;
+            a.psm = psm;
+            const uint32_t W = gl.larg, H = gl.alt;
+            std::vector<uint32_t> px(static_cast<size_t>(W) * H, 0u);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < std::min(W, a.fbw * 64u); ++x)
+                {
+                    uint32_t v = le(psm == 0x02 || psm == 0x0A ? psm : (psm == 0x01 ? 0x01 : 0x00), fbp * 32u, a.fbw, x, y);
+                    if (psm == 0x02 || psm == 0x0A)
+                        v = expande16(v);
+                    const uint32_t al = std::min<uint32_t>(255u, ((v >> 24) * 255u) / 128u);
+                    px[static_cast<size_t>(y) * W + x] = (v & 0xFFFFFFu) | (al << 24);
+                }
+            glGenTextures(1, &a.cor);
+            glBindTexture(GL_TEXTURE_2D, a.cor);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glGenRenderbuffers(1, &a.prof);
+            glBindRenderbuffer(GL_RENDERBUFFER, a.prof);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, W, H);
+            glGenFramebuffers(1, &a.fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, a.fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, a.cor, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, a.prof);
+            glClearDepthf(0.0f);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            return alvos.emplace(fbp, a).first->second;
+        }
+
         // --- estado do desenho e lotes ---
         std::string chaveEstado() const
         {
@@ -400,20 +451,75 @@ void main(){
             return k;
         }
 
+        // O lote e desenhado com o estado de quando comecou (o registrador que fecha o lote ja mudou o estado atual).
+        struct Regs
+        {
+            uint64_t prim, prmode, prmodecont, fogcol, texa;
+            uint64_t tex0[2], tex1[2], clamp[2], alpha[2], test[2], frame[2], zbuf[2], scissor[2];
+        };
+        Regs regsLote{};
+        Regs pegaRegs() const
+        {
+            Regs r{prim, prmode, prmodecont, fogcol, texa, {}, {}, {}, {}, {}, {}, {}, {}};
+            for (int i = 0; i < 2; ++i)
+            {
+                r.tex0[i] = tex0[i]; r.tex1[i] = tex1[i]; r.clamp[i] = clamp[i]; r.alpha[i] = alpha[i];
+                r.test[i] = test[i]; r.frame[i] = frame[i]; r.zbuf[i] = zbuf[i]; r.scissor[i] = scissor[i];
+            }
+            return r;
+        }
+        void poeRegs(const Regs &r)
+        {
+            prim = r.prim; prmode = r.prmode; prmodecont = r.prmodecont; fogcol = r.fogcol; texa = r.texa;
+            for (int i = 0; i < 2; ++i)
+            {
+                tex0[i] = r.tex0[i]; tex1[i] = r.tex1[i]; clamp[i] = r.clamp[i]; alpha[i] = r.alpha[i];
+                test[i] = r.test[i]; frame[i] = r.frame[i]; zbuf[i] = r.zbuf[i]; scissor[i] = r.scissor[i];
+            }
+        }
         void descarrega()
         {
             if (lote.empty())
                 return;
+            const Regs atual = pegaRegs();
+            poeRegs(regsLote);
+            desenhaLote();
+            poeRegs(atual);
+        }
+        void desenhaLote()
+        {
             const int c = ctx();
             const uint64_t p = primEf();
             const bool tme = bits(p, 4, 1), fge = bits(p, 5, 1), abe = bits(p, 6, 1), fst = bits(p, 8, 1);
             glUseProgram(gl.prog);
+            const uint32_t fbp = bits(frame[c], 0, 9), fbw = bits(frame[c], 16, 6), fpsm = bits(frame[c], 24, 6);
+            Alvo &destino = alvo(fbp, fbw, fpsm);
+            destino.desenhado = true;
+            glBindFramebuffer(GL_FRAMEBUFFER, destino.fbo);
+            glViewport(0, 0, gl.larg, gl.alt);
+            // FBMSK: bits mascarados nao sao escritos (so o caso comum: canais inteiros)
+            const uint32_t msk = bits(frame[c], 32, 32);
+            glColorMask((msk & 0xFFu) != 0xFFu, (msk & 0xFF00u) != 0xFF00u, (msk & 0xFF0000u) != 0xFF0000u, (msk & 0xFF000000u) != 0xFF000000u);
             glUniform1i(gl.uUsaTex, tme);
+            glUniform1i(gl.uAlvoTex, 0);
+            glUniform2f(gl.uEscala, 1.0f, 1.0f);
             if (tme)
             {
                 uint32_t tw, th;
                 glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, textura(tex0[c], tw, th));
+                const uint32_t tbp = bits(tex0[c], 0, 14);
+                auto rt = (tbp % 32u) == 0u ? alvos.find(tbp / 32u) : alvos.end();
+                if (rt != alvos.end() && rt->second.desenhado && rt->second.fbo != destino.fbo)
+                {
+                    tw = 1u << std::min<uint32_t>(bits(tex0[c], 26, 4), 10);
+                    th = 1u << std::min<uint32_t>(bits(tex0[c], 30, 4), 10);
+                    glBindTexture(GL_TEXTURE_2D, rt->second.cor);
+                    glUniform1i(gl.uAlvoTex, 1);
+                    glUniform2f(gl.uEscala, float(tw) / float(gl.larg), float(th) / float(gl.alt));
+                    ++texturasDeAlvo;
+                }
+                else
+                    glBindTexture(GL_TEXTURE_2D, textura(tex0[c], tw, th));
                 const bool lin = bits(tex1[c], 5, 1);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, lin ? GL_LINEAR : GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin ? GL_LINEAR : GL_NEAREST);
@@ -483,16 +589,17 @@ void main(){
             const int c = ctx();
             const uint32_t fbp = bits(frame[c], 0, 9);
             ++trisPorFbp[fbp];
-            if (fbp != fbpAlvo)
+            if (fbpAlvo == 0xFFFFFFFFu)
             {
                 ++trisOutroAlvo;
                 return;
             }
             const std::string k = chaveEstado();
-            if (k != chaveLote)
+            if (k != chaveLote || lote.empty())
             {
                 descarrega();
                 chaveLote = k;
+                regsLote = pegaRegs();
             }
             const Vert *vs[3] = {&a, &b, &c3};
             for (const Vert *v : vs)
@@ -876,7 +983,16 @@ int main(int argc, char **argv)
     c.contar = true;
     nativo::percorre(fl, vif, c);
     gs.descarrega();
-    gl.grava(argv[6], larg, alt);
+    gl.grava(argv[6], larg, alt, gs.alvo(melhor, 8, 0).fbo);
+    std::printf("alvos desenhados:");
+    for (auto &[fbp, a] : gs.alvos)
+    {
+        char nome[512];
+        std::snprintf(nome, sizeof(nome), "%s-fbp%x.ppm", argv[6], fbp);
+        gl.grava(nome, larg, alt, a.fbo);
+        std::printf(" 0x%x (FBW %u, PSM 0x%x) -> %s;", fbp, a.fbw, a.psm, nome);
+    }
+    std::printf("\ntexturas lidas de um alvo do quadro (render to texture): %llu desenhos\n", (unsigned long long)gs.texturasDeAlvo);
 
     std::printf("execucoes do VU1 (programa:pc de entrada):");
     for (auto &[n, k] : c.programas)
