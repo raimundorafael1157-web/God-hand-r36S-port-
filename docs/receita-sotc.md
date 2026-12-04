@@ -250,3 +250,26 @@ Revisei espera ociosa, leitor da lista e cd8f nativo (passos 3a–3d).
   - quadro 4945 **idêntico** ao de antes da revisão (0 pixels diferentes);
   - `GLCHECK`: 0 problemas;
   - o binário ARM compila.
+
+## Resultado no aparelho: pacote b2a429e0 (04/12)
+
+Rodadas de 55 s, janela a partir do field 4945. Tudo **medido**.
+
+| rodada | mudança | fields/s | ms/field | quadros/s | conta da VU (µs/chamada) | 4dfe por chamada (µs) |
+|---|---|---|---|---|---|---|
+| N | controle | 2.260 | 442.5 | 1.13 | 70.3 | 87–94 |
+| E | espera ociosa | 2.197 | 455.1 | 1.01 | 72.9 | 104 |
+| C | cd8f na GPU | 2.194 | 455.8 | 1.01 | 72.7 | 233 |
+| CJ | cd8f + junta | 2.168 | 461.3 | 0.97 | 71.1 | 234 |
+| CS | cd8f + sem VU | 2.176 | 459.6 | 0.83 | 58.7 | 220 |
+| T | tudo junto | 2.259 | 442.7 | 0.95 | 59.7 | 244 |
+| N2 | controle (A/A) | 2.217 | 451.1 | 1.02 | 70.7 | 94 |
+| T2 | tudo junto (A/A) | 2.173 | 460.3 | 0.88 | 60.4 | 235 |
+
+- Ruído A/A: N×N2 = 2%; T×T2 = 4%. Nenhuma mudança saiu do ruído.
+- Imagem: o quadro 4945 é idêntico em C/CJ/CS/T/T2. Contra N, a diferença é de 0,04% dos pixels (máximo 8), igual ao PC. Contra a referência, todas as rodadas dão 0,079% acima de 16.
+- Com o cd8f ligado, o custo de cada chamada 4dfe passa de cerca de 94 para cerca de 235 µs (+140 µs). A parte "XGKICK+GIF" vai de 14–20 para 130–180 µs por chamada.
+  - **Hipótese:** o custo vem de montar o pacote cd8f na CPU (cópia dos registros, hash e comparação da guarda das malhas). Confirmar com cronômetro antes de mexer.
+- SEMVU corta a conta da VU de cerca de 72 para cerca de 60 µs por chamada (−17%), mas o ganho some no custo acima.
+- Temperatura: N e E rodaram com a CPU a 1512 MHz o tempo todo. Do CJ em diante, a temperatura passou de 80 °C e a CPU caiu às vezes para 1008–1296 MHz. As rodadas finais estão penalizadas; o par A/A ajuda a medir isso.
+- Falta o `r1-C-monitor.txt` desta rodada. O que estava no upload era de 29/11 e foi descartado.
