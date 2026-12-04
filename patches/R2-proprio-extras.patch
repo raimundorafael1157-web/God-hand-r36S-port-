@@ -1641,7 +1641,7 @@ index 0b09d9f..85a463b 100644
      m_cpuContext.r[5] = _mm_setzero_si128();
      m_cpuContext.r[29] = _mm_set_epi64x(0, static_cast<int64_t>(PS2_RAM_SIZE - 0x10u));
 diff --git a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
-index 66c4974..59cdeca 100644
+index 66c4974..fb916e2 100644
 --- a/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 +++ b/runtime/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 @@ -1,3 +1,4 @@
@@ -1649,7 +1649,7 @@ index 66c4974..59cdeca 100644
  #include <mutex>
  #include <vector>
  #include <chrono>
-@@ -634,9 +635,33 @@ void vu1SnapDirect(const uint8_t *packet, uint32_t bytes)
+@@ -634,9 +635,49 @@ void vu1SnapDirect(const uint8_t *packet, uint32_t bytes)
      std::memcpy(buf.data(), packet, std::min<uint32_t>(bytes, PS2_VU1_DATA_SIZE));
      vu1SnapWrite('D', 0u, bytes, 0u, g_vu1ProgHash, buf.data());
  }
@@ -1677,13 +1677,29 @@ index 66c4974..59cdeca 100644
 +    vu1SnapWrite('R', pc, bytes, 0u, g_vu1ProgHash, buf.data());
 +}
 +
++// PS2X_VU1_SNAP_REGS=1: tambem o pacote que o VU1 manda ao GS em cada XGKICK (registro 'K', top = bytes). O
++// renderizador fora do jogo usa a saida exata nos programas que ele ainda nao cobre, e para conferir a sua conta.
++// Para pegar todos, grave com PS2X_VU1_NATIVE=0 PS2X_GS_NATIVE_STRIP=0 (a troca nativa entrega por outro caminho).
++void ps2xVu1SnapKick(const uint8_t *packet, uint32_t bytes)
++{
++    if (!vu1SnapRegsOn())
++        return;
++    std::lock_guard<std::mutex> lock(g_snapMutex);
++    uint64_t from = 0u, to = 0u;
++    if (!vu1SnapFieldsSet(from, to) || g_snapTick < from || g_snapTick > to)
++        return;
++    std::vector<uint8_t> buf(PS2_VU1_DATA_SIZE, 0u);
++    std::memcpy(buf.data(), packet, std::min<uint32_t>(bytes, PS2_VU1_DATA_SIZE));
++    vu1SnapWrite('K', 0u, bytes, 0u, g_vu1ProgHash, buf.data());
++}
++
  // chamado pelo agendador a cada vblank (EeScheduler, junto do PS2X_GS_FIELD_DUMP): marca o fim do field
 +uint64_t ps2xVu1SnapTickNow() { return g_snapTick; } // renderizador nativo: o leitor usa o mesmo field
 +
  void ps2xVu1SnapVblank(uint64_t tick)
  {
      if (!vu1SnapFile())
-@@ -647,6 +672,13 @@ void ps2xVu1SnapVblank(uint64_t tick)
+@@ -647,6 +688,13 @@ void ps2xVu1SnapVblank(uint64_t tick)
      if (vu1SnapFieldsSet(from, to) && tick >= from && tick <= to + 1u)
      {
          vu1SnapWrite('V', static_cast<uint32_t>(tick), 0u, 0u, 0u, nullptr);
@@ -1697,7 +1713,7 @@ index 66c4974..59cdeca 100644
          if (tick == to + 1u)
              std::fflush(vu1SnapFile());
      }
-@@ -832,6 +864,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+@@ -832,6 +880,31 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                  {
                      std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                      markVU1CodeModified();
@@ -1923,6 +1939,24 @@ index 343f804..d08e739 100644
                                               (startPc != 0x20C0u ? 2u : 0u);
      const uint64_t end = vu.m_cycle + cycles;
      vu.m_cycle = end - 2u; // XGKICK no 0x508, dois pares antes do fim
+diff --git a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+index e403771..ea2cf5d 100644
+--- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+@@ -959,10 +959,13 @@ inline bool vu1NativeStripEnabled()
+     static const bool on = [] { const char *v = std::getenv("PS2X_GS_NATIVE_STRIP"); return !(v && *v == '0'); }();
+     return on;
+ }
++void ps2xVu1SnapKick(const uint8_t *packet, uint32_t bytes); // ps2_vif1_interpreter.cpp (PS2X_VU1_SNAP_REGS)
+ inline void VU1Interpreter::finishXgkick()
+ {
+     if (!m_xgkick.active)
+         return;
++    if (m_unit == Unit::VU1)
++        ps2xVu1SnapKick(m_xgkick.packet.data(), m_xgkick.totalBytes);
+ 
+     if (Vu1PacketSink *sink = packetSink)
+     {
 diff --git a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
 index f29998b..2a88fa3 100644
 --- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl

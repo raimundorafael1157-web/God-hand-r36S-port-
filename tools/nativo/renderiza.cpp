@@ -899,12 +899,12 @@ namespace
     {
         nativo::Fluxo &fl;
         Gs &gs;
-        const std::vector<Registro> &execs; // so M/C e R, na ordem
+        const std::vector<Registro> &execs; // M/C, R e os K (XGKICK) de cada execucao, na ordem
         size_t proxima = 0;
         nativo::EstadoGif eDirect;
         std::vector<uint8_t> buf, pl, saida, pacote;
         std::map<std::string, uint64_t> programas;
-        uint64_t lotesNativos = 0, verticesNativos = 0, execsFora = 0, foraDeOrdem = 0;
+        uint64_t lotesNativos = 0, verticesNativos = 0, execsFora = 0, foraDeOrdem = 0, kicksUsados = 0;
         bool contar = false;
 
         void unpack(const nativo::InfoUnpack &) {}
@@ -927,9 +927,30 @@ namespace
             }
             const Registro &m = execs[proxima], &r = execs[proxima + 1];
             proxima += 2;
+            const size_t k0 = proxima; // os XGKICK desta execucao (gravados com PS2X_VU1_SNAP_REGS e sem a troca nativa)
+            while (proxima < execs.size() && execs[proxima].tipo == 'K')
+                ++proxima;
+            const size_t k1 = proxima;
             if (m.tipo != tipo || r.tipo != 'R' || (tipo == 'M' && m.startPC != startPC))
             {
                 ++foraDeOrdem;
+                return;
+            }
+            // RENDERIZA_SAIDA: "fora" (padrao) = a saida exata do VU1 (K) so onde a conta propria nao cobre; "tudo" = a
+            // saida exata em todas as execucoes (isola o desenho da conta); "nada" = sem saida exata.
+            static const int modoSaida = [] { const char *v = std::getenv("RENDERIZA_SAIDA");
+                return v && std::strcmp(v, "tudo") == 0 ? 2 : (v && std::strcmp(v, "nada") == 0 ? 0 : 1); }();
+            auto usaKicks = [&] {
+                for (size_t k = k0; k < k1; ++k)
+                {
+                    nativo::EstadoGif ek;
+                    lePacote(gs, ek, execs[k].corpo, std::min<uint32_t>(execs[k].top, kCorpo));
+                    kicksUsados += contar;
+                }
+            };
+            if (modoSaida == 2)
+            {
+                usaKicks();
                 return;
             }
             EstadoVu vu;
@@ -942,6 +963,8 @@ namespace
             if (!montaPacote(r.hash, r.startPC, vu, m.corpo, m.top, pl, tag))
             {
                 execsFora += contar;
+                if (modoSaida == 1)
+                    usaKicks();
                 return;
             }
             static const bool recorte = [] { const char *v = std::getenv("RENDERIZA_CLIP"); return v && *v == '1'; }();
@@ -1019,7 +1042,7 @@ int main(int argc, char **argv)
         if (tick != field)
             continue;
         ++porTipo[r.tipo];
-        if (r.tipo == 'M' || r.tipo == 'C' || r.tipo == 'R')
+        if (r.tipo == 'M' || r.tipo == 'C' || r.tipo == 'R' || r.tipo == 'K')
             execs.push_back(r);
     }
     std::printf("estado inicial do GS: %s\n", regsGs ? "gravado (registro G)" : "suposto (XYOFFSET/SCISSOR da tela, resto zero)");
@@ -1100,10 +1123,11 @@ int main(int argc, char **argv)
     std::printf("execucoes do VU1 (programa:pc de entrada):");
     for (auto &[n, k] : c.programas)
         std::printf(" %s:%llu", n.c_str(), (unsigned long long)k);
-    std::printf("\nexecucoes casadas com o snap: %zu de %zu registros; fora de ordem: %llu\n", c.proxima, execs.size(),
+    std::printf("\nregistros do snap consumidos: %zu de %zu; fora de ordem: %llu\n", c.proxima, execs.size(),
                 (unsigned long long)c.foraDeOrdem);
-    std::printf("lotes nativos (sem VU1): %llu, %llu vertices; execucoes fora (programa nao coberto): %llu\n",
-                (unsigned long long)c.lotesNativos, (unsigned long long)c.verticesNativos, (unsigned long long)c.execsFora);
+    std::printf("lotes nativos (sem VU1): %llu, %llu vertices; execucoes fora (programa nao coberto): %llu; pacotes exatos do VU1 usados: %llu (K no snap: %llu)\n",
+                (unsigned long long)c.lotesNativos, (unsigned long long)c.verticesNativos, (unsigned long long)c.execsFora,
+                (unsigned long long)c.kicksUsados, (unsigned long long)porTipo['K']);
     std::printf("triangulos desenhados: %llu; em outro alvo (fora): %llu; desenhos GL: %llu; uploads: %llu (%llu KB); texturas: %zu\n",
                 (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.trisOutroAlvo, (unsigned long long)gs.desenhos,
                 (unsigned long long)gs.uploads, (unsigned long long)(gs.bytesUpload / 1024), gs.texturas.size());
