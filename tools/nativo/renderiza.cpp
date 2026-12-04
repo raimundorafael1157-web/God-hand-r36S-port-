@@ -631,7 +631,10 @@ void main(){
     {
         constexpr uint32_t H = kGsNativeMeshHeaderQw;
         const bool e4dfe = (hash == kHash4dfe || hash == kHash2cfd) && pc == 0x520u;
-        const bool eCd8f = hash == kHashCd8f && (pc == 0x20C0u || pc == 0x2338u || pc == 0x2378u);
+        // RENDERIZA_358=1 (experimento): trata a entrada 0x358 do cd8f (a com recorte, ~394 execucoes por quadro, sem versao
+        // nativa ainda) com a mesma conta do 0x20C0. Hipotese: mesma entrada de dados; os triangulos recortados somem.
+        static const bool e358 = [] { const char *v = std::getenv("RENDERIZA_358"); return v && *v == '1'; }();
+        const bool eCd8f = hash == kHashCd8f && (pc == 0x20C0u || pc == 0x2338u || pc == 0x2378u || (e358 && pc == 0x358u));
         if (!e4dfe && !eCd8f)
             return false;
         const uint32_t count = static_cast<uint32_t>(static_cast<int16_t>(ld32(mem, top, 0) & 0xFFFFu) & r.vi[8]) & 0xFFFFu;
