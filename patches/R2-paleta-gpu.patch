@@ -1,0 +1,350 @@
+diff --git a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+index f3d9147..df4697c 100644
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -270,6 +270,115 @@
+         static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_TEXSSBO"); return e && *e == '1'; }();
+         return v;
+     }
++
++    // R2 (PS2X_GS_RASTER_PALGPU=1): paleta na GPU. Textura indexada (PSMT8/8H/4/4HL/4HH) vira uma textura de indices
++    // (byte r), decodificada uma vez por conteudo, sem depender da CLUT; cada paleta vira uma linha de um atlas 256xN.
++    // O fragment shader consulta indice -> linha do atlas (bilinear feito a mao, 4 consultas). Trocar de paleta deixa
++    // de redecodificar a textura, e as linhas novas sao preenchidas uma vez por rasterDraw (um flush do compute so).
++    static bool palGpuOn()
++    {
++        static const bool v = [] { const char *e = std::getenv("PS2X_GS_RASTER_PALGPU"); return e && *e == '1'; }();
++        return v;
++    }
++    static constexpr uint32_t kPalRows = 512u;
++    struct PalReq { uint32_t row, slot, psm, cpsm, csm, csa, ta0, aem, ta1; };
++    GLuint rPalAtlas = 0u;
++    Program rPalRow;
++    std::unordered_map<uint64_t, uint32_t> palRows; // chave da paleta -> linha do atlas
++    std::vector<PalReq> palReqs;                    // linhas alocadas e ainda nao preenchidas
++    uint32_t palRowNext = 0u;
++    uint64_t palReqFirstOps = 0u;
++    bool curTexPal = false; // a ultima textura devolvida e de indices (PALGPU)
++    uint64_t palFills = 0u, palFillDraws = 0u, palFlushes = 0u, palResets = 0u, palHits = 0u, palIdxDecodes = 0u, palFlushPrims = 0u;
++
++    // linha do atlas com a paleta que a textura indexada de s le (pede o preenchimento se for nova); 0xFFFFFFFF = falhou
++    uint32_t rasterPalRow(const GSDrawState &s)
++    {
++        const auto &t = s.context.tex0;
++        uint64_t k = mix64(0x9A1u, static_cast<uint64_t>(t.psm) | (static_cast<uint64_t>(t.cpsm) << 8) | (static_cast<uint64_t>(t.csm) << 16) |
++                                       (static_cast<uint64_t>(t.csa) << 24));
++        k = mix64(k, static_cast<uint64_t>(s.texa.ta0) | (static_cast<uint64_t>(s.texa.ta1) << 8) | (static_cast<uint64_t>(s.texa.aem ? 1u : 0u) << 16));
++        if (clutTagOld())
++            k = mix64(k, clutOpsTotal); // cada carga e uma paleta nova
++        else
++        {   // mesma identidade de conteudo que a chave do cache de texturas usa
++            const uint32_t mask = clutBlockMask(t.psm, t.cpsm, t.csm, t.csa);
++            for (uint32_t b = 0; b < 32u; ++b)
++                if (mask & (1u << b))
++                    k = mix64(k, clutBlockId[b]);
++        }
++        auto it = palRows.find(k);
++        if (it != palRows.end())
++        {
++            ++palHits;
++            return it->second;
++        }
++        // o slot da CLUT so e reaproveitado depois de kClutSlots cargas: preenche antes disso
++        if (!palReqs.empty() && clutOpsTotal - palReqFirstOps > kClutSlots / 2u)
++            rasterPalFill();
++        if (palRowNext >= kPalRows)
++        {
++            rasterDraw(); // preenche e desenha o que usa as linhas atuais
++            palReqs.clear();
++            palRows.clear();
++            palRowNext = 0u;
++            ++palResets;
++        }
++        if (palReqs.empty())
++            palReqFirstOps = clutOpsTotal;
++        const uint32_t row = palRowNext++;
++        palReqs.push_back({row, clutSlot, t.psm, t.cpsm, t.csm, t.csa, s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1});
++        palRows[k] = row;
++        return row;
++    }
++
++    // preenche as linhas pedidas (antes de desenhar): aplica a fila do compute (CLUT) e converte cada paleta
++    void rasterPalFill()
++    {
++        if (palReqs.empty())
++            return;
++        if (primCount != 0u)
++            ++palFlushPrims; // diagnostico: o flush abaixo tambem rodaria primitivas do compute antes dos runs
++        if (rasterClutPending || !clutOps.empty())
++        {   // os runs pendentes so leem texturas ja decodificadas: aplicar uploads/CLUT antes deles nao muda o que leem
++            rasterClutPending = false;
++            pendingPages.reset();
++            const uint64_t f0 = rnow();
++            flushFor(6u);
++            rstat.computeFlushNs += rnow() - f0;
++            ++palFlushes;
++        }
++        if (!rPalAtlas)
++        {
++            gl().GenTextures(1, &rPalAtlas);
++            gl().BindTexture(kTexture2D, rPalAtlas);
++            gl().TexStorage2D(kTexture2D, 1, kRgba8, 256, static_cast<GLsizei>(kPalRows));
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++            gl().BindTexture(kTexture2D, 0u);
++        }
++        uint32_t r0 = kPalRows, r1 = 0u;
++        for (const PalReq &q : palReqs)
++        {
++            r0 = std::min(r0, q.row);
++            r1 = std::max(r1, q.row + 1u);
++        }
++        gl().MemBarrier(kAllBarriers);
++        rasterStageReserve(static_cast<size_t>(r1) * 256u * 4u);
++        gl().UseProgram(rPalRow.id);
++        rasterBindBuffers();
++        for (const PalReq &q : palReqs)
++        {
++            gl().Uniform4ui(rPalRow.loc[0], 0u, 1u, q.psm, 256u | (1u << 16));
++            gl().Uniform4ui(rPalRow.loc[1], q.cpsm, q.csm, q.csa, q.slot);
++            gl().Uniform4ui(rPalRow.loc[2], q.ta0, q.aem, q.ta1, q.row);
++            gl().DispatchCompute(2u, 2u, 1u);
++            ++palFills;
++        }
++        rasterStageRows(rPalAtlas, 256u, r0, r1 - r0);
++        ++palFillDraws;
++        palReqs.clear();
++    }
+     int lastRunBox[4] = {0, 0, -1, -1}; // area coberta pelo ultimo run (so para runs de duas passadas)
+     uint64_t splitOverlapBreaks = 0u;
+     uint64_t texLookupNs = 0u, texLookups = 0u, pageListBuilds = 0u, feedbackStores = 0u;
+@@ -293,6 +402,7 @@
+         uint32_t wrapS = 0u, wrapT = 0u;
+         int32_t reg[4]{};  // MINU, MAXU, MINV, MAXV (REGION_CLAMP/REPEAT)
+         int32_t orig[4]{}; // regiao guardada no pool: u0, v0, largura, altura
++        uint32_t palRow = 0u; // R2 (PALGPU): linha do atlas + 1 (0 = textura comum)
+         int32_t sx0 = 0, sy0 = 0, sx1 = 0, sy1 = 0;
+     };
+     std::vector<float> rasterVerts;
+@@ -419,7 +529,8 @@ void main()
+     uint psm = uTex.z;
+     uint raw = readPixel(psm, uTex.x, uTex.y, p.x + (uTexa.w & 0xFFFFu), p.y + (uTexa.w >> 16u)); // origem da regiao
+     uint texel;
+-    if (rIsFour(psm) || rIsEight(psm)) texel = rClut(psm, raw);
++    if ((rIsFour(psm) || rIsEight(psm)) && uClut.w == 0xFFFFFFFFu) texel = raw & 0xFFu; // PALGPU: so o indice
++    else if (rIsFour(psm) || rIsEight(psm)) texel = rClut(psm, raw);
+     else if (psm == 1u || psm == 0x31u) texel = rTexa(1u, raw & 0x00FFFFFFu);
+     else if (psm == 2u || psm == 10u) texel = rTexa(psm, rgba5551To8888(raw));
+     else if (psm == 0x32u || psm == 0x3Au) texel = rTexa(2u, rgba5551To8888(raw));
+@@ -441,6 +552,14 @@ void main()
+             if (!compile(rPalette, prefix, pal.c_str(), {"uTex", "uClut", "uTexa"}))
+                 rPalette.id = 0u;
+         }
++        {   // R2 (PS2X_GS_RASTER_PALGPU): uma linha do atlas de paletas (256 cores) no stage, na linha uTexa.w
++            std::string pal(decode);
++            pal = pal.substr(0, pal.rfind("void main()")) +
++                  "void main()\n{\n    uint i = gl_GlobalInvocationID.y * 16u + gl_GlobalInvocationID.x;\n"
++                  "    if (i < 256u) stage[uTexa.w * 256u + i] = rClut(uTex.z, i);\n}\n";
++            if (!compile(rPalRow, prefix, pal.c_str(), {"uTex", "uClut", "uTexa"}))
++                rPalRow.id = 0u;
++        }
+         if (!okAll)
+         {
+             std::fprintf(stderr, "[gs-raster] shaders de compute do raster nao compilaram: raster desligado\n");
+@@ -511,8 +630,20 @@ vec4 texFetchW(ivec2 c)
+     c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
+     return texelFetch(uTex, clamp(c, ivec2(0), uPool.yz - 1), 0);
+ }
++// uPool.w == 3 (PS2X_GS_RASTER_PALGPU): uTex guarda o indice (byte r); a cor vem da linha uPalRow do atlas uPal
++uniform highp sampler2D uPal;
++uniform int uPalRow;
++vec4 palFetch(ivec2 c)
++{
++    c.x = wrapCoord(c.x, uSamp.y, uPool.y, uRegion.x, uRegion.y);
++    c.y = wrapCoord(c.y, uSamp.z, uPool.z, uRegion.z, uRegion.w);
++    int idx = int(texelFetch(uTex, clamp(c, ivec2(0), uPool.yz - 1), 0).r * 255.0 + 0.5);
++    return texelFetch(uPal, ivec2(idx, uPalRow), 0);
++}
+ vec4 fetchT(ivec2 c)
+ {
++    if (uPool.w == 3)
++        return palFetch(c);
+     if (uPool.w == 2)
+         return texFetchW(c);
+     return poolFetch(c);
+@@ -834,8 +965,8 @@ void main()
+             std::fprintf(stderr, "[gs-raster] shaders graficos nao compilaram: raster desligado\n");
+             return false;
+         }
+-        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend", "uPool", "uSamp", "uRegion", "uOrig"};
+-        for (int i = 0; i < 10; ++i)
++        const char *names[] = {"uView", "uTex", "uMode", "uTest", "uFog", "uBlend", "uPool", "uSamp", "uRegion", "uOrig", "uPal", "uPalRow"};
++        for (int i = 0; i < 12; ++i)
+             rDrawLoc[i] = gl().GetUniformLocation(rDrawProgram, names[i]);
+         rZWriteLoc[0] = gl().GetUniformLocation(rZWriteProgram, "uZ");
+         rZWriteLoc[1] = gl().GetUniformLocation(rZWriteProgram, "uScale");
+@@ -1032,6 +1163,45 @@ void main()
+         ++rstat.stageDraws;
+     }
+ 
++    // R2 (PALGPU): linhas [y0, y0 + n) de tex a partir do stage (layout absoluto: stage[y * w + x]); o resto fica
++    void rasterStageRows(GLuint tex, uint32_t w, uint32_t y0, uint32_t n)
++    {
++        const uint64_t t0 = rnow();
++        gl().MemBarrier(kAllBarriers);
++        if (rStageFrag)
++        {
++            gl().BindFramebuffer(kFramebuffer, rStageFbo);
++            gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, tex, 0);
++            gl().Viewport(0, static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(n));
++            gl().Disable(kBlend);
++            gl().Disable(kScissorTest);
++            gl().Disable(kCullFace);
++            gl().Disable(kDither);
++            gl().Disable(kDepthTest);
++            gl().ColorMask(1, 1, 1, 1);
++            gl().UseProgram(rStageProgram);
++            gl().Uniform2i(rStageLoc[0], static_cast<GLint>(w), 0);
++            gl().Uniform1f(rStageLoc[1], 1.0f / 16777218.0f);
++            gl().BindVertexArray(rtVao);
++            gl().DrawArrays(kTriangles, 0, 3);
++            gl().BindVertexArray(0);
++            gl().FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, 0u, 0);
++            gl().BindFramebuffer(kFramebuffer, 0u);
++        }
++        else
++        {
++            gl().BindBuffer(kPixelUnpackBuffer, rtStage);
++            gl().BindTexture(kTexture2D, tex);
++            gl().TexSubImage2D(kTexture2D, 0, 0, static_cast<GLint>(y0), static_cast<GLsizei>(w), static_cast<GLsizei>(n), kRgba, kUnsignedByte,
++                               reinterpret_cast<const void *>(static_cast<uintptr_t>(y0) * w * 4u));
++            gl().BindBuffer(kPixelUnpackBuffer, 0u);
++            gl().BindTexture(kTexture2D, 0u);
++        }
++        gl().MemBarrier(kAllBarriers);
++        rstat.stageNs += rnow() - t0;
++        ++rstat.stageDraws;
++    }
++
+     void rasterStageToTexture(GLuint tex, uint32_t w, uint32_t h, bool integer)
+     {
+         if (rStageFrag && !integer)
+@@ -1400,6 +1570,7 @@ void main()
+     GLuint rasterTextureImpl(const GSDrawState &s, uint32_t &w, uint32_t &h)
+     {
+         rasterXferDecide();
++        curTexPal = false;
+         const auto &t = s.context.tex0;
+         w = 1u << t.tw;
+         h = 1u << t.th;
+@@ -1407,10 +1578,14 @@ void main()
+             t.tbp0 == (rtFbp << 5u) && std::max<uint32_t>(t.tbw, 1u) == rtFbw)
+             return rasterTextureFromTarget(s, w, h);
+         const bool indexed = t.psm == 0x13u || t.psm == 0x14u || t.psm == 0x1Bu || t.psm == 0x24u || t.psm == 0x2Cu;
++        const bool palGpu = palGpuOn() && rPalRow.id && indexed && !texSsbo();
++        curTexPal = palGpu;
+         uint64_t key = static_cast<uint64_t>(t.tbp0) | (static_cast<uint64_t>(t.tbw) << 14) | (static_cast<uint64_t>(t.psm) << 20) |
+                        (static_cast<uint64_t>(t.tw) << 26) | (static_cast<uint64_t>(t.th) << 30) | (static_cast<uint64_t>(t.tcc) << 34);
+         uint64_t clutTag = 0u;
+-        if (indexed && !clutTagOld())
++        if (palGpu)
++            clutTag = 0x9A1D5u; // so indices: a chave nao depende da CLUT
++        else if (indexed && !clutTagOld())
+         {
+             clutTag = mix64(0x7Au, static_cast<uint64_t>(t.cpsm) | (static_cast<uint64_t>(t.csm) << 6) | (static_cast<uint64_t>(t.csa) << 8));
+             const uint32_t mask = clutBlockMask(t.psm, t.cpsm, t.csm, t.csa);
+@@ -1420,7 +1595,7 @@ void main()
+         }
+         else if (indexed)
+             clutTag = (clutOpsTotal << 16) ^ (static_cast<uint64_t>(t.cpsm) | (static_cast<uint64_t>(t.csm) << 6) | (static_cast<uint64_t>(t.csa) << 8));
+-        if (t.psm != 0u && t.psm != 0x30u)
++        if (t.psm != 0u && t.psm != 0x30u && !palGpu)
+         {
+             const auto &texa = s.texa;
+             key ^= (static_cast<uint64_t>(texa.ta0) << 40) ^ (static_cast<uint64_t>(texa.ta1) << 48) ^ (static_cast<uint64_t>(texa.aem ? 1u : 0u) << 56);
+@@ -1583,7 +1758,9 @@ void main()
+         rasterStageReserve(static_cast<size_t>(w) * h * 4u);
+         gl().UseProgram(rDecode.id);
+         gl().Uniform4ui(rDecode.loc[0], t.tbp0, std::max<uint32_t>(t.tbw, 1u), t.psm, w | (h << 16));
+-        gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, clutSlot);
++        gl().Uniform4ui(rDecode.loc[1], t.cpsm, t.csm, t.csa, palGpu ? 0xFFFFFFFFu : clutSlot);
++        if (palGpu)
++            ++palIdxDecodes;
+         gl().Uniform4ui(rDecode.loc[2], s.texa.ta0, s.texa.aem ? 1u : 0u, s.texa.ta1, 0u);
+         const GLuint profDec = profBegin();
+         dispatch2(w, h);
+@@ -1684,6 +1861,8 @@ void main()
+         if (s.prim.tme)
+         {
+             run.tex = rasterTexture(s, run.texW, run.texH);
++            if (curTexPal)
++                run.palRow = rasterPalRow(s) + 1u;
+             run.mode[1] = c.tex0.tfx;
+             run.mode[2] = c.tex0.tcc;
+             run.mode[3] = (s.prim.fst || s.prim.type == GS_PRIM_SPRITE) ? 1 : 0; // sprite: coordenadas ja normalizadas, q = 1
+@@ -2077,6 +2256,17 @@ void main()
+             gl().Uniform4i(rDrawLoc[8], r.reg[0], r.reg[1], r.reg[2], r.reg[3]);
+             gl().Uniform4i(rDrawLoc[9], r.orig[0], r.orig[1], r.orig[2], r.orig[3]);
+         }
++        else if (r.mode[0] && r.palRow)
++        {   // R2 (PALGPU): indice + atlas; filtro e repeticao feitos no shader (texelFetch)
++            gl().Uniform4i(rDrawLoc[6], 0, static_cast<GLint>(r.texW), static_cast<GLint>(r.texH), 3);
++            gl().Uniform4i(rDrawLoc[7], r.linear ? 1 : 0, static_cast<GLint>(r.wrapS), static_cast<GLint>(r.wrapT), 0);
++            gl().Uniform4i(rDrawLoc[8], r.reg[0], r.reg[1], r.reg[2], r.reg[3]);
++            gl().Uniform1i(rDrawLoc[11], static_cast<GLint>(r.palRow - 1u));
++            gl().ActiveTexture(kTexture0);
++            gl().BindTexture(kTexture2D, r.tex);
++            gl().TexParameteri(kTexture2D, kTextureMinFilter, kNearest);
++            gl().TexParameteri(kTexture2D, kTextureMagFilter, kNearest);
++        }
+         else if (r.mode[0])
+         {
+             const bool region = (regionTex() || rtTexOn()) && (r.wrapS > 1u || r.wrapT > 1u);
+@@ -2126,6 +2316,7 @@ void main()
+ 
+     void rasterDraw()
+     {
++        rasterPalFill(); // R2 (PALGPU): linhas novas do atlas antes do desenho
+         if (rasterRuns.empty())
+             return;
+         ++rasterDrawCalls;
+@@ -2146,6 +2337,13 @@ void main()
+             gl().BindBufferBase(kShaderStorageBuffer, 15u, rTexPool);
+         gl().Uniform2f(rDrawLoc[0], static_cast<float>(rtW), static_cast<float>(rtH));
+         gl().Uniform1i(rDrawLoc[1], 0);
++        if (rPalAtlas)
++        {
++            gl().Uniform1i(rDrawLoc[10], 1);
++            gl().ActiveTexture(kTexture0 + 1u);
++            gl().BindTexture(kTexture2D, rPalAtlas);
++            gl().ActiveTexture(kTexture0);
++        }
+         gl().BindVertexArray(rtVao);
+         gl().BindBuffer(kArrayBuffer, rtVbo);
+         while (gl().GetError() != 0u) {}
+@@ -2165,6 +2363,12 @@ void main()
+         }
+         gl().BindVertexArray(0);
+         gl().BindTexture(kTexture2D, 0u);
++        if (rPalAtlas)
++        {
++            gl().ActiveTexture(kTexture0 + 1u);
++            gl().BindTexture(kTexture2D, 0u);
++            gl().ActiveTexture(kTexture0);
++        }
+         gl().Disable(kBlend);
+         gl().Disable(kDepthTest);
+         gl().Disable(kScissorTest);
+@@ -2184,6 +2388,12 @@ void main()
+         if (now - rstat.last < std::chrono::seconds(10))
+             return;
+         rstat.last = now;
++        if (palGpuOn())
++            std::fprintf(stderr, "[gs-palgpu] paletas: %llu linhas preenchidas em %llu passadas, %llu reaproveitadas, %llu flushes, %llu reinicios do atlas | "
++                                 "texturas de indices decodificadas %llu | flush com primitivas do compute na fila %llu%s\n",
++                         (unsigned long long)palFills, (unsigned long long)palFillDraws, (unsigned long long)palHits, (unsigned long long)palFlushes,
++                         (unsigned long long)palResets, (unsigned long long)palIdxDecodes, (unsigned long long)palFlushPrims,
++                         rPalRow.id ? "" : " (DESLIGADO: shader da paleta nao compilou)");
+         std::fprintf(stderr,
+                      "[gs-raster] raster %llu prims (%llu runs, %llu draws), compute %llu prims | cargas %llu (%.1f ms) descargas %llu (%.1f ms) saidas %llu "
+                      "| texturas decodificadas %llu (%.1f ms) | conversao (so CPU) %.1f ms, desenho %.1f ms | motivos compute:",

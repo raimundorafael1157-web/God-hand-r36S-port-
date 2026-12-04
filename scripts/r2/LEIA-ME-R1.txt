@@ -1,4 +1,4 @@
-[Atualizado 04/12: pacote com tudo - controle, tudo junto, cache de texturas, funcoes reescritas, threads fixas, VU1 em thread propria, repeticoes e 2 diagnosticos. 10 rodadas de 55 s (N, T, G, V, P, M, N2, T2, D, F), so luta, ~10 min. Mande a pasta ENVIAR.]
+[Atualizado 04/12: paleta na GPU (caminho rapido das texturas). 6 rodadas de 55 s (N, X, N2, X2, XD, ND), so luta, ~6 min. Mande a pasta ENVIAR.]
 GOD HAND R36H - TESTE R1-A (GS na GPU Mali, OpenGL ES 3.2) - PACOTE COMPLETO - EXPERIMENTAL
 
 Tudo o que o teste precisa está aqui. Só a ISO do jogo não vem (já está no cartão):
@@ -16,7 +16,7 @@ INSTALAR
 3. Ejete o cartão com segurança.
 
 RODAR
-Ports -> "GodHand - 9 GS GPU R1". Leva ~10 minutos no total.
+Ports -> "GodHand - 9 GS GPU R1". Leva ~6 minutos no total.
 Não mexa no console até voltar ao menu.
 
 MANDAR
