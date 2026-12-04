@@ -10,10 +10,10 @@ index 87cd068..b92d5ee 100644
  //
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
 new file mode 100644
-index 0000000..a78b299
+index 0000000..08be46f
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,441 @@
 +#pragma once
 +
 +// Renderizador proprio do God Hand (receita do SotC, docs/receita-sotc.md e docs/renderizador-proprio/plano.md).
@@ -357,13 +357,15 @@ index 0000000..a78b299
 +        uint32_t flg = 0, nreg = 0, r = 0; // r: proximo registrador dentro do ciclo (PACKED) ou da lista (REGLIST)
 +        uint64_t hi = 0;
 +        bool reglistMeio = false; // REGLIST: a metade de cima do qword atual ainda nao foi lida
++        uint32_t q = 0x3F800000u; // registrador Q interno do GS (o PACKED ST escreve; o PACKED RGBAQ le). 1.0f
 +    };
 +
-+    template <typename Ouvinte>
-+    uint32_t leGif(Fluxo &fl, uint32_t inicio, uint32_t qwords, Ouvinte &o, EstadoGif &e)
++    // Mesmo leitor sobre qualquer fonte de palavras: palavra(k) devolve a k-esima palavra (k a partir de inicio).
++    template <typename Palavra, typename Ouvinte>
++    uint32_t leGifPalavras(Palavra palavra, uint32_t inicio, uint32_t qwords, Ouvinte &o, EstadoGif &e)
 +    {
 +        uint32_t q = 0;
-+        auto w = [&](uint32_t qi, uint32_t k) { return fl.palavra(inicio + qi * 4u + k); };
++        auto w = [&](uint32_t qi, uint32_t k) { return palavra(inicio + qi * 4u + k); };
 +        auto dw = [&](uint32_t qi, uint32_t k) { return uint64_t(w(qi, k)) | (uint64_t(w(qi, k + 1)) << 32); };
 +        while (q < qwords)
 +        {
@@ -401,8 +403,11 @@ index 0000000..a78b299
 +                switch (d)
 +                {
 +                case 0x0: o.reg(PRIM, x & 0x7FFu); break;
-+                case 0x1: o.reg(RGBAQ, uint64_t(x & 0xFFu) | (uint64_t(y & 0xFFu) << 8) | (uint64_t(z & 0xFFu) << 16) | (uint64_t(a & 0xFFu) << 24)); break;
-+                case 0x2: o.reg(ST, uint64_t(x) | (uint64_t(y) << 32)); break; // Q (z) fica de fora
++                case 0x1:
++                    o.reg(RGBAQ, uint64_t(x & 0xFFu) | (uint64_t(y & 0xFFu) << 8) | (uint64_t(z & 0xFFu) << 16) | (uint64_t(a & 0xFFu) << 24) |
++                                     (uint64_t(e.q) << 32));
++                    break;
++                case 0x2: o.reg(ST, uint64_t(x) | (uint64_t(y) << 32)); e.q = z; break; // Q vai para o registrador interno
 +                case 0x3: o.reg(UV, uint64_t(x & 0x3FFFu) | (uint64_t(y & 0x3FFFu) << 16)); break;
 +                case 0x4:
 +                    o.reg((a >> 15) & 1u ? XYZF3 : XYZF2, uint64_t(x & 0xFFFFu) | (uint64_t(y & 0xFFFFu) << 16) |
@@ -442,6 +447,12 @@ index 0000000..a78b299
 +            }
 +        }
 +        return q;
++    }
++
++    template <typename Ouvinte>
++    uint32_t leGif(Fluxo &fl, uint32_t inicio, uint32_t qwords, Ouvinte &o, EstadoGif &e)
++    {
++        return leGifPalavras([&](uint32_t k) { return fl.palavra(k); }, inicio, qwords, o, e);
 +    }
 +}
 diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativo_lista.cpp

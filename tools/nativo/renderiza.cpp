@@ -1,0 +1,842 @@
+// Renderizador proprio, etapa 2a: desenha um quadro fora do jogo, em GLES 3 (EGL sem janela), a partir da captura.
+//
+// Entrada (gravada pelo jogo no PC, nunca vai para o git):
+//   - snap: PS2X_VU1_SNAP + PS2X_VU1_SNAP_FIELDS=<de>,<ate> + PS2X_VU1_SNAP_REGS=1. Registros de 16 KB + 24 bytes:
+//       'V' marca de field (startPC = field), 'D' pacote DIRECT (top = bytes), 'M'/'C' memoria do VU1 antes de uma
+//       execucao, 'R' registradores do VU1 no comeco de uma execucao (startPC = pc de entrada; corpo = VU1State).
+//   - VRAM: PS2X_GS_VRAM_DUMP do field anterior (4 MB), para as texturas que nao sobem no quadro.
+// Saida: PPM do alvo principal (o FRAME_1 com mais desenhos).
+//
+// O que faz (etapa 2a, para provar o caminho; a conta ainda na CPU, como o GSNativeMesh):
+//   - DIRECT: registradores do GS e uploads (IMAGE) na VRAM espelho; primitivas 2D desenhadas direto.
+//   - MSCNT dos programas conhecidos (4dfe/2cfd:0x520 e cd8f:0x20C0/0x2338/0x2378): monta o mesmo pacote do
+//     ps2_vu1_core.cpp (registradores do MSCAL + memoria), faz a conta com GSNativeMesh::compute e manda a saida pelo
+//     mesmo decodificador PACKED dos DIRECT. Nada do VU1 roda.
+//   - Os outros programas (390a, 5dce, cd8f:358...) ficam de fora nesta etapa: contados no relatorio.
+//   - Texturas decodificadas na CPU (swizzle do runtime, CLUT CSM1 da VRAM) para texturas GL.
+//
+// Compilar (arvore = runtime com patches/R2-nativo-leitor.patch):
+//   R=<arvore>/runtime/ps2xRuntime
+//   g++ -O2 -std=c++20 -I $R/include tools/nativo/renderiza.cpp $R/src/lib/gs/gs_swizzle.cpp
+//       $R/src/lib/gs/ps2_gs_memory.cpp -lEGL -lGLESv2 -o renderiza            (numa linha so)
+// Usar:
+//   ./renderiza <snap.bin> <field> <gsvram.bin> <saida.ppm>        (EGL_PLATFORM=surfaceless se nao houver tela)
+#include "runtime/nativo/vif1_leitor.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_swizzle.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+    constexpr uint32_t kCorpo = 16384u;
+    constexpr uint64_t kHash4dfe = 0x4DFEF01657B65F6Aull, kHash2cfd = 0x2CFD7F04D22A4C7Full, kHashCd8f = 0xCD8F1FC2068BD71Dull;
+
+    struct Registro
+    {
+        char tipo;
+        uint32_t startPC, top, itop;
+        uint64_t hash;
+        const uint8_t *corpo;
+    };
+
+    // O VU1State do runtime (include/runtime/ps2_vu1.h): so o que a montagem do pacote le.
+    struct EstadoVu
+    {
+        float vf[32][4];
+        int32_t vi[16];
+        float acc[4];
+        float q, p, i;
+    };
+    static_assert(sizeof(EstadoVu) == 32 * 16 + 64 + 16 + 12, "layout do VU1State");
+
+    inline uint32_t ld32(const uint8_t *m, uint32_t qw, uint32_t w) { uint32_t v; std::memcpy(&v, m + ((qw & 0x3FFu) * 16u) + w * 4u, 4); return v; }
+    inline uint32_t bits(uint64_t v, int lo, int n) { return static_cast<uint32_t>((v >> lo) & ((1ull << n) - 1ull)); }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // GL
+    struct Gl
+    {
+        EGLDisplay dpy = EGL_NO_DISPLAY;
+        EGLContext ctx = EGL_NO_CONTEXT;
+        GLuint fbo = 0, cor = 0, prof = 0, prog = 0, vbo = 0, vao = 0;
+        GLint uTex = -1, uUsaTex = -1, uTfx = -1, uTcc = -1, uAtst = -1, uAref = -1, uFog = -1, uFogCol = -1, uTam = -1, uFst = -1;
+        uint32_t larg = 640, alt = 512;
+
+        bool inicia(uint32_t w, uint32_t h)
+        {
+            larg = w;
+            alt = h;
+            dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, nullptr, nullptr))
+            {
+                std::fprintf(stderr, "EGL: sem display (tente EGL_PLATFORM=surfaceless)\n");
+                return false;
+            }
+            eglBindAPI(EGL_OPENGL_ES_API);
+            const EGLint atrib[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+            EGLConfig cfg;
+            EGLint n = 0;
+            if (!eglChooseConfig(dpy, atrib, &cfg, 1, &n) || n == 0)
+            {
+                const EGLint atrib2[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+                if (!eglChooseConfig(dpy, atrib2, &cfg, 1, &n) || n == 0)
+                    return false;
+            }
+            const EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
+            ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
+            if (ctx == EGL_NO_CONTEXT || !eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+            {
+                std::fprintf(stderr, "EGL: sem contexto GLES 3 sem superficie\n");
+                return false;
+            }
+            glGenTextures(1, &cor);
+            glBindTexture(GL_TEXTURE_2D, cor);
+            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, w, h);
+            glGenRenderbuffers(1, &prof);
+            glBindRenderbuffer(GL_RENDERBUFFER, prof);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, w, h);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cor, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, prof);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                return false;
+            glViewport(0, 0, w, h);
+            glClearColor(0, 0, 0, 0);
+            glClearDepthf(0.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            // Vertice: posicao ja em pixels (GS), z em [0,1], cor 0..255, STQ (ou UV em texels com FST), neblina 0..255.
+            const char *vs = R"(#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec4 aCor; layout(location=2) in vec3 aStq; layout(location=3) in float aFog;
+uniform vec2 uTela;
+out vec4 vCor; out vec3 vStq; out float vFog;
+void main(){ vec2 p = aPos.xy / uTela * 2.0 - 1.0; gl_Position = vec4(p.x, p.y, aPos.z * 2.0 - 1.0, 1.0);
+  vCor = aCor; vStq = aStq; vFog = aFog; })";
+            // Fragmento: TFX (0 modulate, 1 decal, 2/3 highlight), TCC, teste de alfa (ATST), neblina. Alfa do GS: 0x80 = 1.
+            const char *fs = R"(#version 300 es
+precision highp float;
+in vec4 vCor; in vec3 vStq; in float vFog;
+uniform sampler2D uTex; uniform int uUsaTex, uTfx, uTcc, uAtst, uFst; uniform float uAref; uniform int uFog; uniform vec3 uFogCol; uniform vec2 uTam;
+out vec4 o;
+void main(){
+  vec4 c = vCor;
+  if (uUsaTex != 0) {
+    vec2 uv = uFst != 0 ? vStq.xy / uTam : vStq.xy / vStq.z;
+    vec4 t = texture(uTex, uv) * 255.0;
+    if (uTfx == 0) { c.rgb = t.rgb * vCor.rgb / 128.0; c.a = uTcc != 0 ? t.a * vCor.a / 128.0 : vCor.a; }
+    else if (uTfx == 1) { c.rgb = t.rgb; c.a = uTcc != 0 ? t.a : vCor.a; }
+    else { c.rgb = t.rgb * vCor.rgb / 128.0 + vCor.a; c.a = uTcc != 0 ? (uTfx == 2 ? t.a + vCor.a : t.a) : vCor.a; }
+  }
+  c = clamp(floor(c), 0.0, 255.0);
+  float a = c.a;
+  bool passa = true;
+  if (uAtst == 0) passa = false; else if (uAtst == 2) passa = a < uAref; else if (uAtst == 3) passa = a <= uAref;
+  else if (uAtst == 4) passa = a == uAref; else if (uAtst == 5) passa = a >= uAref; else if (uAtst == 6) passa = a > uAref;
+  else if (uAtst == 7) passa = a != uAref;
+  if (!passa) discard;
+  if (uFog != 0) c.rgb = mix(uFogCol, c.rgb, vFog / 255.0);
+  o = vec4(c.rgb / 255.0, c.a / 128.0);
+})";
+            auto compila = [](GLenum tipo, const char *src) {
+                GLuint s = glCreateShader(tipo);
+                glShaderSource(s, 1, &src, nullptr);
+                glCompileShader(s);
+                GLint ok = 0;
+                glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+                if (!ok)
+                {
+                    char log[2048];
+                    glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+                    std::fprintf(stderr, "shader: %s\n", log);
+                }
+                return s;
+            };
+            prog = glCreateProgram();
+            glAttachShader(prog, compila(GL_VERTEX_SHADER, vs));
+            glAttachShader(prog, compila(GL_FRAGMENT_SHADER, fs));
+            glLinkProgram(prog);
+            GLint ok = 0;
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            if (!ok)
+                return false;
+            glUseProgram(prog);
+            glUniform2f(glGetUniformLocation(prog, "uTela"), float(w), float(h));
+            uTex = glGetUniformLocation(prog, "uTex");
+            uUsaTex = glGetUniformLocation(prog, "uUsaTex");
+            uTfx = glGetUniformLocation(prog, "uTfx");
+            uTcc = glGetUniformLocation(prog, "uTcc");
+            uAtst = glGetUniformLocation(prog, "uAtst");
+            uAref = glGetUniformLocation(prog, "uAref");
+            uFog = glGetUniformLocation(prog, "uFog");
+            uFogCol = glGetUniformLocation(prog, "uFogCol");
+            uTam = glGetUniformLocation(prog, "uTam");
+            uFst = glGetUniformLocation(prog, "uFst");
+            glUniform1i(uTex, 0);
+            glGenVertexArrays(1, &vao);
+            glBindVertexArray(vao);
+            glGenBuffers(1, &vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            constexpr GLsizei passo = 11 * 4;
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(0));
+            glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(12));
+            glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(28));
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, passo, reinterpret_cast<void *>(40));
+            for (int i = 0; i < 4; ++i)
+                glEnableVertexAttribArray(i);
+            return true;
+        }
+
+        void grava(const char *caminho, uint32_t w, uint32_t h)
+        {
+            std::vector<uint8_t> px(static_cast<size_t>(larg) * alt * 4u);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glReadPixels(0, 0, larg, alt, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            FILE *f = std::fopen(caminho, "wb");
+            if (!f)
+                return;
+            std::fprintf(f, "P6\n%u %u\n255\n", w, h);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                    std::fwrite(&px[(static_cast<size_t>(y) * larg + x) * 4u], 1, 3, f);
+            std::fclose(f);
+        }
+    };
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // O GS espelho: registradores, VRAM, montagem das primitivas
+    struct Vert
+    {
+        float x, y, z, r, g, b, a, s, t, q, fog;
+    };
+
+    struct Gs
+    {
+        Gl &gl;
+        std::vector<uint8_t> vram = std::vector<uint8_t>(GSSwizzle::kMemorySize, 0u);
+        uint64_t prim = 0, prmode = 0, prmodecont = 1, rgbaq = 0, st = 0, uv = 0, fog = 0, texa = 0, fogcol = 0, texclut = 0;
+        uint64_t tex0[2]{}, tex1[2]{}, clamp[2]{}, alpha[2]{}, test[2]{}, frame[2]{}, zbuf[2]{}, xyoff[2]{}, scissor[2]{}, fba[2]{};
+        uint64_t bitblt = 0, trxpos = 0, trxreg = 0;
+        uint32_t trxX = 0, trxY = 0;
+        bool trxAtivo = false;
+        uint32_t fbpAlvo = 0;    // o FRAME que vai para a imagem
+        Vert fila[3]{};
+        uint32_t nfila = 0;
+        uint32_t larg = 640, alt = 512;
+        // estatisticas
+        uint64_t trisDesenhados = 0, trisOutroAlvo = 0, desenhos = 0, uploads = 0, bytesUpload = 0;
+        std::map<uint32_t, uint64_t> trisPorFbp;
+        // lote atual (mesmo estado): triangulos acumulados
+        std::vector<float> lote;
+        std::string chaveLote;
+        std::unordered_map<std::string, GLuint> texturas;
+
+        explicit Gs(Gl &g) : gl(g) {}
+
+        int ctx() const { return ((prmodecont & 1u) ? bits(prim, 9, 1) : bits(prmode, 9, 1)) ? 1 : 0; }
+        uint64_t primEf() const { return (prmodecont & 1u) ? prim : (prim & 7u) | (prmode & ~7ull); }
+
+        // --- uploads (host -> local) ---
+        void comecaTransfer()
+        {
+            trxX = trxY = 0;
+            trxAtivo = bits(0, 0, 1) == 0;
+        }
+        void imagem(const uint8_t *dados, uint32_t bytes)
+        {
+            const uint32_t dbp = bits(bitblt, 32, 14), dbw = bits(bitblt, 48, 6), dpsm = bits(bitblt, 56, 6);
+            const uint32_t dsax = bits(trxpos, 32, 11), dsay = bits(trxpos, 48, 11);
+            const uint32_t rrw = bits(trxreg, 0, 12), rrh = bits(trxreg, 32, 12);
+            if (rrw == 0 || rrh == 0)
+                return;
+            const GSSwizzle::Format &f = GSSwizzle::GetFormat(dpsm);
+            if (f.kind == GSSwizzle::Kind::Invalid)
+                return;
+            ++uploads;
+            bytesUpload += bytes;
+            const uint32_t bitsPx = f.kind == GSSwizzle::Kind::Bits32 ? 32 : f.kind == GSSwizzle::Kind::Bits24 ? 24 : f.kind == GSSwizzle::Kind::Bits16 ? 16 : f.kind == GSSwizzle::Kind::Bits8 ? 8 : 4;
+            const uint64_t total = uint64_t(bytes) * 8u / bitsPx;
+            for (uint64_t k = 0; k < total && trxY < rrh; ++k)
+            {
+                uint32_t v = 0;
+                const uint64_t b = k * bitsPx;
+                if (bitsPx == 4)
+                    v = (dados[b >> 3] >> (b & 4)) & 0xFu;
+                else
+                    for (uint32_t j = 0; j < bitsPx / 8; ++j)
+                        v |= uint32_t(dados[(b >> 3) + j]) << (8 * j);
+                const auto loc = GSSwizzle::Locate(f, dbp, dbw, (dsax + trxX) & 2047u, (dsay + trxY) & 2047u);
+                if (f.kind == GSSwizzle::Kind::Bits24)
+                {
+                    uint32_t velho;
+                    std::memcpy(&velho, &vram[loc.byte], 4);
+                    v = (velho & 0xFF000000u) | (v & 0x00FFFFFFu);
+                    std::memcpy(&vram[loc.byte], &v, 4);
+                }
+                else
+                    GSSwizzle::StoreAt(f, &vram[loc.byte], loc.shift, v);
+                if (++trxX == rrw)
+                {
+                    trxX = 0;
+                    ++trxY;
+                }
+            }
+            texturas.clear(); // a VRAM mudou: a decodificacao das texturas e refeita (fora do jogo; sem cache por conteudo)
+        }
+
+        uint32_t le(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+        {
+            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
+            if (f.kind == GSSwizzle::Kind::Invalid)
+                return 0;
+            const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
+            return GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
+        }
+
+        // cor 32 bits (alfa 0..0x80) de um texel de 16/24 bits pela TEXA
+        uint32_t expande16(uint32_t v) const
+        {
+            const uint32_t r = (v & 31u) << 3, g = ((v >> 5) & 31u) << 3, b = ((v >> 10) & 31u) << 3;
+            const bool aem = bits(texa, 15, 1);
+            const uint32_t a = (v & 0x8000u) ? bits(texa, 32, 8) : ((aem && (v & 0x7FFFu) == 0) ? 0u : bits(texa, 0, 8));
+            return r | (g << 8) | (b << 16) | (a << 24);
+        }
+
+        // Decodifica a textura do TEX0 atual para RGBA (alfa ainda na escala do GS) e sobe para a GL.
+        GLuint textura(uint64_t t0, uint32_t &tw, uint32_t &th)
+        {
+            const uint32_t tbp = bits(t0, 0, 14), tbw = bits(t0, 14, 6), psm = bits(t0, 20, 6);
+            tw = 1u << std::min<uint32_t>(bits(t0, 26, 4), 10);
+            th = 1u << std::min<uint32_t>(bits(t0, 30, 4), 10);
+            const uint32_t cbp = bits(t0, 37, 14), cpsm = bits(t0, 51, 4), csa = bits(t0, 56, 5);
+            char k[96];
+            std::snprintf(k, sizeof(k), "%llx-%llx", (unsigned long long)(t0 & 0x1FFFFFFFFFFFFFFFull), (unsigned long long)texa);
+            auto it = texturas.find(k);
+            if (it != texturas.end())
+                return it->second;
+            std::vector<uint32_t> clut;
+            const bool p8 = psm == 0x13 || psm == 0x1B, p4 = psm == 0x14 || psm == 0x24 || psm == 0x2C;
+            if (p8 || p4)
+            {
+                const uint32_t n = p8 ? 256u : 16u;
+                clut.resize(n);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint32_t x, y;
+                    if (p8)
+                    {
+                        const uint32_t p = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
+                        x = p & 15u;
+                        y = p >> 4;
+                    }
+                    else
+                    {   // CSM1, 4 bits: 8x2 por bloco de 16 cores; CSA escolhe o bloco
+                        const uint32_t e = csa * 16u + i;
+                        const uint32_t p = (e & 0xE7u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);
+                        x = p & 15u;
+                        y = p >> 4;
+                        if (cpsm != 0)
+                        {
+                            x = (csa & 15u) * 8u % 16u + (i & 7u);
+                            y = (csa / 2u) * 2u + (i >> 3);
+                        }
+                    }
+                    const uint32_t c = le(cpsm, cbp, 1, x, y);
+                    clut[i] = cpsm == 0 ? c : expande16(c);
+                }
+            }
+            std::vector<uint32_t> px(static_cast<size_t>(tw) * th);
+            for (uint32_t y = 0; y < th; ++y)
+                for (uint32_t x = 0; x < tw; ++x)
+                {
+                    const uint32_t v = le(psm, tbp, tbw, x, y);
+                    uint32_t c;
+                    if (p8 || p4)
+                        c = clut[v & (clut.size() - 1u)];
+                    else if (psm == 0x00)
+                        c = v;
+                    else if (psm == 0x01)
+                    {
+                        const bool aem = bits(texa, 15, 1);
+                        c = (v & 0xFFFFFFu) | (((aem && (v & 0xFFFFFFu) == 0) ? 0u : bits(texa, 0, 8)) << 24);
+                    }
+                    else
+                        c = expande16(v);
+                    px[static_cast<size_t>(y) * tw + x] = c;
+                }
+            GLuint t = 0;
+            glGenTextures(1, &t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            texturas[k] = t;
+            return t;
+        }
+
+        // --- estado do desenho e lotes ---
+        std::string chaveEstado() const
+        {
+            const int c = ctx();
+            char k[256];
+            const uint64_t p = primEf();
+            std::snprintf(k, sizeof(k), "%llx|%llx|%llx|%llx|%llx|%llx|%llx|%llx|%llx|%llx|%llx",
+                          (unsigned long long)(p & 0x7F8u), (unsigned long long)tex0[c], (unsigned long long)tex1[c], (unsigned long long)clamp[c],
+                          (unsigned long long)alpha[c], (unsigned long long)test[c], (unsigned long long)zbuf[c], (unsigned long long)scissor[c],
+                          (unsigned long long)fogcol, (unsigned long long)texa, (unsigned long long)frame[c]);
+            return k;
+        }
+
+        void descarrega()
+        {
+            if (lote.empty())
+                return;
+            const int c = ctx();
+            const uint64_t p = primEf();
+            const bool tme = bits(p, 4, 1), fge = bits(p, 5, 1), abe = bits(p, 6, 1), fst = bits(p, 8, 1);
+            glUseProgram(gl.prog);
+            glUniform1i(gl.uUsaTex, tme);
+            if (tme)
+            {
+                uint32_t tw, th;
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, textura(tex0[c], tw, th));
+                const bool lin = bits(tex1[c], 5, 1);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, lin ? GL_LINEAR : GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, lin ? GL_LINEAR : GL_NEAREST);
+                const uint32_t wms = bits(clamp[c], 0, 2), wmt = bits(clamp[c], 2, 2);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wms == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wmt == 0 ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glUniform2f(gl.uTam, float(tw) * 16.0f, float(th) * 16.0f);
+                glUniform1i(gl.uTfx, bits(tex0[c], 35, 2));
+                glUniform1i(gl.uTcc, bits(tex0[c], 34, 1));
+                glUniform1i(gl.uFst, fst);
+            }
+            const uint64_t te = test[c];
+            glUniform1i(gl.uAtst, bits(te, 0, 1) ? int(bits(te, 1, 3)) : 1);
+            glUniform1f(gl.uAref, float(bits(te, 4, 8)));
+            glUniform1i(gl.uFog, fge);
+            glUniform3f(gl.uFogCol, float(bits(fogcol, 0, 8)), float(bits(fogcol, 8, 8)), float(bits(fogcol, 16, 8)));
+            // profundidade: ZTE/ZTST (Z maior = mais perto), ZMSK
+            const bool zte = bits(te, 16, 1);
+            const uint32_t ztst = bits(te, 17, 2);
+            if (zte && ztst != 1)
+            {
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(ztst == 0 ? GL_NEVER : ztst == 2 ? GL_GEQUAL : GL_GREATER);
+            }
+            else
+                glDisable(GL_DEPTH_TEST);
+            glDepthMask(bits(zbuf[c], 32, 1) ? GL_FALSE : GL_TRUE);
+            if (!zte)
+            {   // sem teste o GS ainda escreve Z se ZMSK = 0
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(GL_ALWAYS);
+            }
+            // mistura: (A - B) * C + D
+            if (abe)
+            {
+                const uint64_t al = alpha[c];
+                const uint32_t A = bits(al, 0, 2), B = bits(al, 2, 2), C = bits(al, 4, 2), D = bits(al, 6, 2);
+                const GLenum fc = C == 0 ? GL_SRC_ALPHA : C == 1 ? GL_DST_ALPHA : GL_CONSTANT_ALPHA;
+                const GLenum fcInv = C == 0 ? GL_ONE_MINUS_SRC_ALPHA : C == 1 ? GL_ONE_MINUS_DST_ALPHA : GL_ONE_MINUS_CONSTANT_ALPHA;
+                glBlendColor(0, 0, 0, std::min(1.0f, float(bits(al, 32, 8)) / 128.0f));
+                glEnable(GL_BLEND);
+                glBlendEquation(GL_FUNC_ADD);
+                if (A == 0 && B == 1 && D == 1) glBlendFunc(fc, fcInv);                              // Cs*C + Cd*(1-C)
+                else if (A == 0 && B == 2 && D == 1) glBlendFunc(fc, GL_ONE);                        // Cs*C + Cd
+                else if (A == 0 && B == 2 && D == 2) glBlendFunc(fc, GL_ZERO);                       // Cs*C
+                else if (A == 1 && B == 0 && D == 0) glBlendFunc(fcInv, fc);                         // Cd*C + Cs*(1-C)
+                else if (A == 2 && B == 0 && D == 1) { glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); glBlendFunc(fc, GL_ONE); } // Cd - Cs*C
+                else if (A == B) glBlendFunc(D == 0 ? GL_ONE : GL_ZERO, D == 1 ? GL_ONE : GL_ZERO);  // so D
+                else glBlendFunc(fc, fcInv);
+            }
+            else
+                glDisable(GL_BLEND);
+            // scissor
+            const uint64_t sc = scissor[c];
+            glEnable(GL_SCISSOR_TEST);
+            const uint32_t x0 = bits(sc, 0, 11), x1 = bits(sc, 16, 11), y0 = bits(sc, 32, 11), y1 = bits(sc, 48, 11);
+            glScissor(x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0);
+            glBindBuffer(GL_ARRAY_BUFFER, gl.vbo);
+            glBufferData(GL_ARRAY_BUFFER, lote.size() * 4, lote.data(), GL_STREAM_DRAW);
+            glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(lote.size() / 11));
+            ++desenhos;
+            lote.clear();
+        }
+
+        void triangulo(const Vert &a, const Vert &b, const Vert &c3, bool plano)
+        {
+            const int c = ctx();
+            const uint32_t fbp = bits(frame[c], 0, 9);
+            ++trisPorFbp[fbp];
+            if (fbp != fbpAlvo)
+            {
+                ++trisOutroAlvo;
+                return;
+            }
+            const std::string k = chaveEstado();
+            if (k != chaveLote)
+            {
+                descarrega();
+                chaveLote = k;
+            }
+            const Vert *vs[3] = {&a, &b, &c3};
+            for (const Vert *v : vs)
+            {
+                const Vert &cor = plano ? c3 : *v; // IIP = 0: a cor do ultimo vertice
+                const float val[11] = {v->x, v->y, v->z, cor.r, cor.g, cor.b, cor.a, v->s, v->t, v->q, v->fog};
+                lote.insert(lote.end(), val, val + 11);
+            }
+            ++trisDesenhados;
+        }
+
+        void vertice(uint64_t xyz, bool f, bool kick)
+        {
+            const int c = ctx();
+            const float ofx = float(bits(xyoff[c], 0, 16)) / 16.0f, ofy = float(bits(xyoff[c], 32, 16)) / 16.0f;
+            Vert v;
+            v.x = float(bits(xyz, 0, 16)) / 16.0f - ofx;
+            v.y = float(bits(xyz, 16, 16)) / 16.0f - ofy;
+            const uint32_t zpsm = bits(zbuf[c], 24, 4);
+            const double zmax = zpsm == 0 ? 4294967295.0 : zpsm == 1 ? 16777215.0 : 65535.0;
+            const uint32_t z = f ? bits(xyz, 32, 24) : static_cast<uint32_t>(xyz >> 32);
+            v.z = static_cast<float>(std::min(1.0, double(z) / zmax));
+            v.r = float(bits(rgbaq, 0, 8));
+            v.g = float(bits(rgbaq, 8, 8));
+            v.b = float(bits(rgbaq, 16, 8));
+            v.a = float(bits(rgbaq, 24, 8));
+            const uint64_t p = primEf();
+            if (bits(p, 8, 1)) // FST: UV em texels 12.4 (o shader divide pelo tamanho x16)
+            {
+                v.s = float(bits(uv, 0, 14));
+                v.t = float(bits(uv, 16, 14));
+                v.q = 1.0f;
+            }
+            else
+            {
+                uint32_t s32 = static_cast<uint32_t>(st), t32 = static_cast<uint32_t>(st >> 32), q32 = static_cast<uint32_t>(rgbaq >> 32);
+                std::memcpy(&v.s, &s32, 4);
+                std::memcpy(&v.t, &t32, 4);
+                std::memcpy(&v.q, &q32, 4);
+                if (v.q == 0.0f || !std::isfinite(v.q))
+                    v.q = 1.0f;
+            }
+            v.fog = f ? float(bits(xyz, 56, 8)) : float(bits(fog, 56, 8));
+            const uint32_t tipo = bits(p, 0, 3);
+            const bool plano = !bits(p, 3, 1);
+            if (tipo == 6) // sprite: 2 vertices
+            {
+                fila[nfila++] = v;
+                if (nfila == 2)
+                {
+                    nfila = 0;
+                    if (kick)
+                    {
+                        Vert a = fila[0], b = fila[1];
+                        Vert c1 = a, c2 = b;
+                        c1.x = b.x; c1.s = b.s; c1.z = b.z;
+                        c2.x = a.x; c2.s = a.s;
+                        c1.r = c2.r = b.r; c1.g = c2.g = b.g; c1.b = c2.b = b.b; c1.a = c2.a = b.a; a.r = b.r; a.g = b.g; a.b = b.b; a.a = b.a;
+                        a.z = b.z; c2.z = b.z;
+                        triangulo(a, c1, b, false);
+                        triangulo(a, b, c2, false);
+                    }
+                }
+                return;
+            }
+            if (tipo < 3) // pontos e linhas: fora nesta etapa
+            {
+                nfila = 0;
+                return;
+            }
+            if (nfila < 3)
+                fila[nfila++] = v;
+            if (nfila == 3)
+            {
+                if (kick)
+                    triangulo(fila[0], fila[1], fila[2], plano);
+                if (tipo == 4) { fila[0] = fila[1]; fila[1] = fila[2]; nfila = 2; }
+                else if (tipo == 5) { fila[1] = fila[2]; nfila = 2; }
+                else nfila = 0;
+            }
+        }
+
+        // ouvinte do leitor do GIF
+        void tag(uint64_t, uint64_t) {}
+        void reg(uint8_t r, uint64_t v)
+        {
+            using namespace nativo;
+            switch (r)
+            {
+            case PRIM: prim = v; nfila = 0; break;
+            case RGBAQ: rgbaq = v; break;
+            case ST: st = v; break;
+            case UV: uv = v; break;
+            case FOG: fog = v; break;
+            case XYZF2: vertice(v, true, true); break;
+            case XYZF3: vertice(v, true, false); break;
+            case XYZ2: vertice(v, false, true); break;
+            case XYZ3: vertice(v, false, false); break;
+            case TEX0_1: case TEX0_2: tex0[r - TEX0_1] = v; break;
+            case CLAMP_1: case CLAMP_2: clamp[r - CLAMP_1] = v; break;
+            case TEX1_1: case TEX1_2: tex1[r - TEX1_1] = v; break;
+            case XYOFFSET_1: case XYOFFSET_2: xyoff[r - XYOFFSET_1] = v; break;
+            case PRMODECONT: prmodecont = v; break;
+            case PRMODE: prmode = v; break;
+            case TEXCLUT: texclut = v; break;
+            case TEXA: texa = v; break;
+            case FOGCOL: fogcol = v; break;
+            case SCISSOR_1: case SCISSOR_2: scissor[r - SCISSOR_1] = v; break;
+            case ALPHA_1: case ALPHA_2: alpha[r - ALPHA_1] = v; break;
+            case TEST_1: case TEST_2: test[r - TEST_1] = v; break;
+            case FBA_1: case FBA_2: fba[r - FBA_1] = v; break;
+            case FRAME_1: case FRAME_2: frame[r - FRAME_1] = v; break;
+            case ZBUF_1: case ZBUF_2: zbuf[r - ZBUF_1] = v; break;
+            case BITBLTBUF: bitblt = v; break;
+            case TRXPOS: trxpos = v; break;
+            case TRXREG: trxreg = v; break;
+            case TRXDIR: trxX = trxY = 0; break;
+            default: break;
+            }
+        }
+        const uint8_t *fonteImagem = nullptr; // base do pacote em leitura (as palavras do IMAGE saem daqui)
+        void imagem(uint32_t inicio, uint32_t qwords) { imagem(fonteImagem + inicio * 4u, qwords * 16u); }
+    };
+
+    // Le um pacote GIF que esta num buffer de bytes.
+    void lePacote(Gs &gs, nativo::EstadoGif &e, const uint8_t *p, uint32_t bytes)
+    {
+        gs.fonteImagem = p;
+        nativo::leGifPalavras([&](uint32_t k) { uint32_t w; std::memcpy(&w, p + k * 4u, 4); return w; }, 0u, bytes / 16u, gs, e);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // Os pacotes do GSNativeMesh, montados como no ps2_vu1_core.cpp (registradores do VU1 + memoria)
+    bool montaPacote(uint64_t hash, uint32_t pc, const EstadoVu &r, const uint8_t *mem, uint32_t top, std::vector<uint8_t> &pl,
+                     uint64_t tag[2])
+    {
+        constexpr uint32_t H = kGsNativeMeshHeaderQw;
+        const bool e4dfe = (hash == kHash4dfe || hash == kHash2cfd) && pc == 0x520u;
+        const bool eCd8f = hash == kHashCd8f && (pc == 0x20C0u || pc == 0x2338u || pc == 0x2378u);
+        if (!e4dfe && !eCd8f)
+            return false;
+        const uint32_t count = static_cast<uint32_t>(static_cast<int16_t>(ld32(mem, top, 0) & 0xFFFFu) & r.vi[8]) & 0xFFFFu;
+        if (count < 3u || count > 2048u)
+            return false;
+        std::memcpy(tag, mem + (top & 0x3FFu) * 16u, 16);
+        const uint64_t tl = tag[0], th = tag[1];
+        const bool forma = (tl & 0x7FFFu) == count && ((tl >> 46) & 1u) && ((tl >> 58) & 3u) == 0u && ((tl >> 60) & 0xFu) == 3u &&
+                           (th & 0xFFFu) == 0x412u;
+        if (!forma)
+            return false;
+        auto qw = [&](uint32_t q) { return mem + (q & 0x3FFu) * 16u; };
+        if (eCd8f)
+        {
+            pl.assign(static_cast<size_t>(H + 3u * count) * 16u, 0u);
+            const int32_t h0[4] = {int32_t(count), int32_t(uint16_t(r.vi[6])), int32_t(uint16_t(r.vi[8])), GSNativeMesh::kCd8fMagic};
+            uint32_t h1[4] = {0, 0, 0, 0};
+            std::memcpy(&h1[0], &r.i, 4);
+            std::memcpy(pl.data(), h0, 16);
+            std::memcpy(pl.data() + 16, h1, 16);
+            static const int regs[11] = {1, 2, 3, 4, 9, 10, 11, 12, 21, 23, 26};
+            for (int i = 0; i < 11; ++i)
+                std::memcpy(pl.data() + (2 + i) * 16, r.vf[regs[i]], 16);
+            std::memcpy(pl.data() + 13 * 16, qw(8), 16);
+            std::memcpy(pl.data() + 14 * 16, qw(9), 16);
+            for (uint32_t q = 0; q < 3u * count; ++q)
+                std::memcpy(pl.data() + static_cast<size_t>(H + q) * 16u, qw(top + 2u + q), 16);
+            return true;
+        }
+        int32_t lo = 0x7FFFFFFF, hi = -1;
+        for (uint32_t k = 0; k < count; ++k)
+            for (uint32_t l = 1; l < 4u; ++l)
+            {
+                const int32_t a = static_cast<int32_t>(ld32(mem, top + 2u + 6u * k + 3u, l) & 0x3FFu);
+                lo = std::min(lo, a);
+                hi = std::max(hi, a);
+            }
+        const uint32_t ossos = std::min<uint32_t>(static_cast<uint32_t>(hi - lo + 4), 1024u);
+        pl.assign(static_cast<size_t>(H + 6u * count + ossos) * 16u, 0u);
+        const uint32_t h0[4] = {count, uint32_t(r.vi[3]), uint32_t(r.vi[8]), 0x4D455348u};
+        const uint32_t h1[4] = {uint32_t(lo), ossos, 0u, 0u};
+        std::memcpy(pl.data(), h0, 16);
+        std::memcpy(pl.data() + 16, h1, 16);
+        static const int regs[9] = {1, 2, 3, 4, 9, 10, 11, 12, 25};
+        for (int i = 0; i < 9; ++i)
+            std::memcpy(pl.data() + (2 + i) * 16, r.vf[regs[i]], 16);
+        for (int i = 0; i < 7; ++i)
+            std::memcpy(pl.data() + (11 + i) * 16, qw(200 + i), 16);
+        std::memcpy(pl.data() + 18 * 16, qw(211), 16);
+        for (uint32_t q = 0; q < 6u * count; ++q)
+            std::memcpy(pl.data() + static_cast<size_t>(H + q) * 16u, qw(top + 2u + q), 16);
+        for (uint32_t i = 0; i < ossos; ++i)
+            std::memcpy(pl.data() + static_cast<size_t>(H + 6u * count + i) * 16u, qw(lo + i), 16);
+        return true;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 5)
+    {
+        std::fprintf(stderr, "uso: %s <snap.bin> <field> <gsvram.bin> <saida.ppm> [largura altura]\n", argv[0]);
+        return 1;
+    }
+    const uint32_t field = static_cast<uint32_t>(std::atoi(argv[2]));
+    const uint32_t larg = argc > 6 ? std::atoi(argv[5]) : 640, alt = argc > 6 ? std::atoi(argv[6]) : 448;
+
+    FILE *f = std::fopen(argv[1], "rb");
+    if (!f) { std::perror(argv[1]); return 1; }
+    std::vector<uint8_t> snap;
+    {
+        std::fseek(f, 0, SEEK_END);
+        snap.resize(static_cast<size_t>(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        if (std::fread(snap.data(), 1, snap.size(), f) != snap.size()) { std::fclose(f); return 1; }
+        std::fclose(f);
+    }
+    constexpr size_t kReg = 24u + kCorpo; // cabecalho: VS, tipo, 0, startPC, top, itop, hash
+    std::vector<Registro> regs;
+    uint32_t tick = 0;
+    std::map<char, uint64_t> porTipo;
+    for (size_t o = 0; o + kReg <= snap.size(); o += kReg)
+    {
+        const uint8_t *p = snap.data() + o;
+        if (p[0] != 'V' || p[1] != 'S')
+        {
+            std::fprintf(stderr, "registro invalido em %zu\n", o);
+            return 1;
+        }
+        Registro r{static_cast<char>(p[2]), 0, 0, 0, 0, p + 24};
+        std::memcpy(&r.startPC, p + 4, 4);
+        std::memcpy(&r.top, p + 8, 4);
+        std::memcpy(&r.itop, p + 12, 4);
+        std::memcpy(&r.hash, p + 16, 8);
+        if (r.tipo == 'V')
+        {
+            tick = r.startPC;
+            continue;
+        }
+        if (tick == field)
+        {
+            regs.push_back(r);
+            ++porTipo[r.tipo];
+        }
+    }
+    std::printf("field %u: %zu registros (", field, regs.size());
+    for (auto &[t, n] : porTipo)
+        std::printf(" %c %llu", t, (unsigned long long)n);
+    std::printf(" )\n");
+    if (regs.empty())
+        return 1;
+
+    Gl gl;
+    if (!gl.inicia(1024, 1024))
+        return 1;
+    Gs gs(gl);
+    {
+        FILE *v = std::fopen(argv[3], "rb");
+        if (!v || std::fread(gs.vram.data(), 1, gs.vram.size(), v) != gs.vram.size())
+        {
+            std::fprintf(stderr, "VRAM: falha ao ler %s\n", argv[3]);
+            return 1;
+        }
+        std::fclose(v);
+    }
+
+    // 1a passada: o FRAME mais usado vira o alvo (os outros sao texturas desenhadas, sombras, efeitos)
+    std::map<std::string, uint64_t> programas;
+    uint64_t lotesNativos = 0, verticesNativos = 0, execsFora = 0;
+    std::vector<uint8_t> pl, saida, pacote;
+    const Registro *ultimaMem = nullptr;
+    auto passada = [&](bool desenha) {
+        nativo::EstadoGif e;
+        for (size_t i = 0; i < regs.size(); ++i)
+        {
+            const Registro &r = regs[i];
+            if (r.tipo == 'D')
+                lePacote(gs, e, r.corpo, std::min<uint32_t>(r.top, kCorpo));
+            else if (r.tipo == 'M' || r.tipo == 'C')
+                ultimaMem = &r;
+            else if (r.tipo == 'R' && ultimaMem)
+            {
+                EstadoVu vu;
+                std::memcpy(&vu, r.corpo, sizeof(vu));
+                char nome[48];
+                std::snprintf(nome, sizeof(nome), "%04llx:%x", (unsigned long long)(r.hash >> 48), r.startPC);
+                if (desenha)
+                    ++programas[nome];
+                uint64_t tag[2];
+                if (!montaPacote(r.hash, r.startPC, vu, ultimaMem->corpo, ultimaMem->top, pl, tag))
+                {
+                    if (desenha)
+                        ++execsFora;
+                    ultimaMem = nullptr;
+                    continue;
+                }
+                const uint32_t n = GSNativeMesh::compute(pl.data(), static_cast<uint32_t>(pl.size()), saida);
+                ultimaMem = nullptr;
+                if (n == 0)
+                    continue;
+                if (desenha)
+                {
+                    ++lotesNativos;
+                    verticesNativos += n;
+                }
+                // a saida vai pelo mesmo decodificador PACKED (tag do VU1 + 3 qwords por vertice)
+                pacote.resize(16u + saida.size());
+                std::memcpy(pacote.data(), tag, 16);
+                std::memcpy(pacote.data() + 16, saida.data(), saida.size());
+                nativo::EstadoGif ev;
+                lePacote(gs, ev, pacote.data(), static_cast<uint32_t>(pacote.size()));
+            }
+        }
+    };
+    // conta os alvos sem desenhar nada
+    gs.fbpAlvo = 0xFFFFFFFFu;
+    passada(false);
+    uint32_t melhor = 0;
+    uint64_t maisTris = 0;
+    for (auto &[fbp, n] : gs.trisPorFbp)
+        if (n > maisTris) { maisTris = n; melhor = fbp; }
+    std::printf("triangulos por alvo (FBP):");
+    for (auto &[fbp, n] : gs.trisPorFbp)
+        std::printf(" 0x%x:%llu", fbp, (unsigned long long)n);
+    std::printf("\nalvo escolhido: FBP 0x%x\n", melhor);
+    // passada de verdade, com a VRAM do comeco
+    {
+        FILE *v = std::fopen(argv[3], "rb");
+        if (!v || std::fread(gs.vram.data(), 1, gs.vram.size(), v) != gs.vram.size())
+            return 1;
+        std::fclose(v);
+    }
+    gs.texturas.clear();
+    gs.trisPorFbp.clear();
+    gs.trisDesenhados = gs.trisOutroAlvo = gs.uploads = gs.bytesUpload = 0;
+    gs.fbpAlvo = melhor;
+    passada(true);
+    gs.descarrega();
+    gl.grava(argv[4], larg, alt);
+
+    std::printf("execucoes do VU1 no field (registro R):");
+    for (auto &[n, k] : programas)
+        std::printf(" %s:%llu", n.c_str(), (unsigned long long)k);
+    std::printf("\nlotes nativos (sem VU1): %llu, %llu vertices; execucoes fora (programa nao coberto): %llu\n",
+                (unsigned long long)lotesNativos, (unsigned long long)verticesNativos, (unsigned long long)execsFora);
+    std::printf("triangulos desenhados: %llu; em outro alvo (fora): %llu; desenhos GL: %llu; uploads: %llu (%llu KB)\n",
+                (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.trisOutroAlvo, (unsigned long long)gs.desenhos,
+                (unsigned long long)gs.uploads, (unsigned long long)(gs.bytesUpload / 1024));
+    std::printf("imagem: %s (%ux%u)\n", argv[4], larg, alt);
+    return 0;
+}
