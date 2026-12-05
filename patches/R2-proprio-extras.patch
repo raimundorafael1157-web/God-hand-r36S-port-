@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..ad7f8d0
+index 0000000..e46f37b
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1103 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -303,7 +303,7 @@ index 0000000..ad7f8d0
 +        constexpr GLenum COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82, VERTEX_SHADER = 0x8B31, FRAGMENT_SHADER = 0x8B30;
 +        constexpr GLenum SRC_ALPHA = 0x0302, ONE_MINUS_SRC_ALPHA = 0x0303, DST_ALPHA = 0x0304, ONE_MINUS_DST_ALPHA = 0x0305;
 +        constexpr GLenum CONSTANT_ALPHA = 0x8003, ONE_MINUS_CONSTANT_ALPHA = 0x8004, ONE = 1, ZERO = 0;
-+        constexpr GLenum FUNC_ADD = 0x8006, FUNC_REVERSE_SUBTRACT = 0x800B;
++        constexpr GLenum FUNC_ADD = 0x8006, FUNC_SUBTRACT = 0x800A, FUNC_REVERSE_SUBTRACT = 0x800B;
 +        constexpr GLenum FLOAT = 0x1406, UNSIGNED_BYTE = 0x1401, RGBA = 0x1908, RGBA8 = 0x8058;
 +        constexpr GLenum TEXTURE0 = 0x84C0, TEXTURE_2D = 0x0DE1, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_MIN_FILTER = 0x2801;
 +        constexpr GLenum TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803, TRIANGLES = 0x0004;
@@ -324,6 +324,8 @@ index 0000000..ad7f8d0
 +    X(void, BlendColor, (float, float, float, float))                                                                    \
 +    X(void, BlendEquation, (GLenum))                                                                                     \
 +    X(void, BlendFunc, (GLenum, GLenum))                                                                                 \
++    X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum))                                                         \
++    X(void, BlendEquationSeparate, (GLenum, GLenum))                                                                     \
 +    X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum))                                                      \
 +    X(GLenum, CheckFramebufferStatus, (GLenum))                                                                          \
 +    X(void, Clear, (GLbitfield))                                                                                         \
@@ -1139,7 +1141,9 @@ index 0000000..ad7f8d0
 +                fn.DepthFunc(k::ALWAYS);
 +            }
 +            fn.DepthMask(bits(zbuf[c], 32, 1) ? k::FALSE_ : k::TRUE_);
-+            // mistura: (A - B) * C + D
++            // mistura do GS: (A - B) * C + D, com A, B, D em {Cs, Cd, 0} e C em {As, Ad, FIX}. Escrita como Cs * fs + Cd * fd,
++            // cada fator k0 + kC * C (k0 em -1..1, kC em -1..1), e levada para a equacao do GL (soma ou subtracao). O alfa
++            // do pixel nao se mistura: o GS grava o As (fonte ONE, destino ZERO no alfa).
 +            if (abe)
 +            {
 +                const uint64_t al = alpha[c];
@@ -1147,15 +1151,32 @@ index 0000000..ad7f8d0
 +                const GLenum fc = C == 0 ? k::SRC_ALPHA : C == 1 ? k::DST_ALPHA : k::CONSTANT_ALPHA;
 +                const GLenum fcInv = C == 0 ? k::ONE_MINUS_SRC_ALPHA : C == 1 ? k::ONE_MINUS_DST_ALPHA : k::ONE_MINUS_CONSTANT_ALPHA;
 +                fn.BlendColor(0, 0, 0, std::min(1.0f, float(bits(al, 32, 8)) / 128.0f));
++                // coeficientes de Cs (indice 0) e Cd (indice 1): k0 + kC * C
++                int k0[2] = {0, 0}, kC[2] = {0, 0};
++                if (A < 2) kC[A] += 1;
++                if (B < 2) kC[B] -= 1;
++                if (D < 2) k0[D] += 1;
++                auto fator = [&](int z, int w, bool &negativo) -> GLenum {
++                    negativo = false;
++                    if (z == 0 && w == 0) return k::ZERO;
++                    if (z == 1 && w == 0) return k::ONE;
++                    if (z == 0 && w == 1) return fc;
++                    if (z == 1 && w == -1) return fcInv;
++                    if (z == 0 && w == -1) { negativo = true; return fc; }
++                    if (z == -1 && w == 0) { negativo = true; return k::ONE; }
++                    if (z == -1 && w == 1) { negativo = true; return fcInv; }
++                    if (z == 1 && w == 1) return k::ONE; // 1 + C: satura (aproximacao)
++                    return k::ONE;
++                };
++                bool negS, negD;
++                GLenum fs = fator(k0[0], kC[0], negS), fd = fator(k0[1], kC[1], negD);
++                GLenum eq = k::FUNC_ADD;
++                if (negS && !negD) eq = k::FUNC_REVERSE_SUBTRACT;      // Cd*fd - Cs*fs
++                else if (negD && !negS) eq = k::FUNC_SUBTRACT;         // Cs*fs - Cd*fd
++                else if (negS && negD) { fs = fd = k::ZERO; }           // tudo negativo: satura em 0
 +                fn.Enable(k::BLEND);
-+                fn.BlendEquation(k::FUNC_ADD);
-+                if (A == 0 && B == 1 && D == 1) fn.BlendFunc(fc, fcInv);                             // Cs*C + Cd*(1-C)
-+                else if (A == 0 && B == 2 && D == 1) fn.BlendFunc(fc, k::ONE);                       // Cs*C + Cd
-+                else if (A == 0 && B == 2 && D == 2) fn.BlendFunc(fc, k::ZERO);                      // Cs*C
-+                else if (A == 1 && B == 0 && D == 0) fn.BlendFunc(fcInv, fc);                        // Cd*C + Cs*(1-C)
-+                else if (A == 2 && B == 0 && D == 1) { fn.BlendEquation(k::FUNC_REVERSE_SUBTRACT); fn.BlendFunc(fc, k::ONE); } // Cd - Cs*C
-+                else if (A == B) fn.BlendFunc(D == 0 ? k::ONE : k::ZERO, D == 1 ? k::ONE : k::ZERO); // so D
-+                else fn.BlendFunc(fc, fcInv);
++                fn.BlendEquationSeparate(eq, k::FUNC_ADD);
++                fn.BlendFuncSeparate(fs, fd, k::ONE, k::ZERO);
 +            }
 +            else
 +                fn.Disable(k::BLEND);
