@@ -64,3 +64,15 @@ Compilar: `g++ -std=c++20 -I $R/include tools/nativo/teste_tex.cpp $R/src/lib/gs
 - `paginasMudadas` contava a mesma página várias vezes numa transferência (o swizzle alterna páginas); agora conta (e
   invalida) cada página uma vez por transferência.
 - Teste sintético: 25 casos ok (novo: conteúdo igual em outro endereço).
+
+## 5ª versão (`patches/R2-proprio-tex-5.patch`, sobre ec91e2d)
+- Aparelho, pacote 0ba06943 (3d65643), medido: próprio 1,73 fields/s contra 1,21/1,17 do atual (+45%), thread do GS
+  de 100% para 68%, 6–15 decodificações e 161–167 texturas por 5 s.
+- Os 13–20 MB por 5 s da linha de relatório são `bytesUpload`: os dados de IMAGE que o jogo manda e que vão para a VRAM
+  espelho (CPU), não para a GPU. Contador novo `texturas.bytesGpu`: bytes que as texturas mandam à GL (níveis
+  decodificados + linhas de paleta).
+- O IMAGE agora é escrito por um laço por formato (linha do swizzle uma vez por linha, compara e grava sem chamadas por
+  texel). Medido no x86 (4 bits, 16 MB): 48 → 164 MB/s.
+- Corrigido: em 24 bits, um texel que ficava entre dois pedaços do IMAGE era perdido (o código antigo também perdia).
+- `tools/nativo/teste_upload.cpp`: 200 uploads aleatórios em 13 formatos, em dois pedaços, contra a escrita texel a
+  texel: 0 diferenças. `teste_tex`: 25 casos ok.

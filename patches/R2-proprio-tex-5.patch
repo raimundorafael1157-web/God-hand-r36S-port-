@@ -1,0 +1,172 @@
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
+index e357887..4bba8dc 100644
+--- a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
++++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
+@@ -427,7 +427,10 @@ void main(){
+             const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
+             if (f.kind == GSSwizzle::Kind::Invalid)
+                 return false;
+-            const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
++            return escreveEm(f, GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u), v);
++        }
++        bool escreveEm(const GSSwizzle::Format &f, const GSSwizzle::Location &loc, uint32_t v)
++        {
+             const size_t n = f.kind == GSSwizzle::Kind::Bits32 || f.kind == GSSwizzle::Kind::Bits24 ? 4u : f.kind == GSSwizzle::Kind::Bits16 ? 2u : 1u;
+             uint32_t velho = 0, novo = 0;
+             std::memcpy(&velho, &vram[loc.byte], n);
+@@ -452,6 +455,11 @@ void main(){
+         {
+             if (!escreve(psm, base, bw, x, y, v))
+                 return false;
++            marcaPaginaMudada();
++            return true;
++        }
++        void marcaPaginaMudada()
++        {
+             const uint32_t pg = ultimoByteMudado >> 13;
+             if (pg != ultimaPaginaMudada)
+             {
+@@ -464,7 +472,6 @@ void main(){
+                     ++paginasMudadas;
+                 }
+             }
+-            return true;
+         }
+         static uint32_t bitsPorPixel(uint32_t psm)
+         {
+@@ -648,6 +655,7 @@ void main(){
+             trxX = trxY = 0;
+             ultimaPaginaMudada = 0xFFFFFFFFu;
+             std::memset(paginasDaTransfer, 0, sizeof(paginasDaTransfer));
++            sobra24.clear();
+             mudouNaTransfer = false;
+             if (trxdir == 0u)
+             {
+@@ -752,27 +760,89 @@ void main(){
+                 return;
+             ++uploads;
+             bytesUpload += bytes;
+-            const uint64_t total = uint64_t(bytes) * 8u / bitsPx;
++            const GSSwizzle::Format &f = GSSwizzle::GetFormat(dpsm);
++            if (f.kind == GSSwizzle::Kind::Invalid)
++                return;
++            switch (f.kind)
++            {
++            case GSSwizzle::Kind::Bits32: imagemDe<GSSwizzle::Kind::Bits32>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits24:
++            {   // 3 bytes por texel: um texel pode ficar entre dois pedacos (qwords de 16 bytes)
++                sobra24.insert(sobra24.end(), dados, dados + bytes);
++                const size_t usa = sobra24.size() - sobra24.size() % 3u;
++                imagemDe<GSSwizzle::Kind::Bits24>(f, sobra24.data(), static_cast<uint32_t>(usa), dbp, dbw, dsax, dsay, rrw, rrh);
++                sobra24.erase(sobra24.begin(), sobra24.begin() + static_cast<std::ptrdiff_t>(usa));
++                break;
++            }
++            case GSSwizzle::Kind::Bits16: imagemDe<GSSwizzle::Kind::Bits16>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits8: imagemDe<GSSwizzle::Kind::Bits8>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits4: imagemDe<GSSwizzle::Kind::Bits4>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            default: break;
++            }
++        }
++        // O laco do IMAGE por formato: linha do swizzle uma vez por linha, compara e grava sem chamadas por texel.
++        template <GSSwizzle::Kind K>
++        void imagemDe(const GSSwizzle::Format &f, const uint8_t *dados, uint32_t bytes, uint32_t dbp, uint32_t dbw, uint32_t dsax,
++                      uint32_t dsay, uint32_t rrw, uint32_t rrh)
++        {
++            constexpr uint32_t bpp = K == GSSwizzle::Kind::Bits32 || K == GSSwizzle::Kind::Bits24 ? (K == GSSwizzle::Kind::Bits24 ? 24u : 32u)
++                                   : K == GSSwizzle::Kind::Bits16 ? 16u : K == GSSwizzle::Kind::Bits8 ? 8u : 4u;
++            GSSwizzle::AxisPart linha = GSSwizzle::RowPart(f, dbp, dbw, (dsay + trxY) & 2047u);
++            const uint64_t total = uint64_t(bytes) * 8u / bpp;
++            uint8_t *m = vram.data();
+             for (uint64_t q = 0; q < total && trxY < rrh; ++q)
+             {
+-                uint32_t v = 0;
+-                const uint64_t b = q * bitsPx;
+-                if (bitsPx == 4)
+-                    v = (dados[b >> 3] >> (b & 4)) & 0xFu;
++                const auto loc = GSSwizzle::Combine(f, linha, GSSwizzle::ColumnPart(f, (dsax + trxX) & 2047u));
++                uint8_t *t = m + loc.byte;
++                bool mudou;
++                if constexpr (K == GSSwizzle::Kind::Bits4)
++                {
++                    const uint32_t v = (dados[q >> 1] >> ((q & 1u) * 4u)) & 0xFu;
++                    const uint8_t velho = *t, novo = static_cast<uint8_t>((velho & ~(0x0Fu << loc.shift)) | (v << loc.shift));
++                    mudou = novo != velho;
++                    *t = novo;
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits8)
++                {
++                    mudou = *t != dados[q];
++                    *t = dados[q];
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits16)
++                {
++                    mudou = std::memcmp(t, dados + q * 2u, 2) != 0;
++                    std::memcpy(t, dados + q * 2u, 2);
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits24)
++                {
++                    mudou = std::memcmp(t, dados + q * 3u, 3) != 0;
++                    std::memcpy(t, dados + q * 3u, 3);
++                }
+                 else
+-                    for (uint32_t j = 0; j < bitsPx / 8; ++j)
+-                        v |= uint32_t(dados[(b >> 3) + j]) << (8 * j);
+-                mudouNaTransfer |= escreveTransfer(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
++                {
++                    mudou = std::memcmp(t, dados + q * 4u, 4) != 0;
++                    std::memcpy(t, dados + q * 4u, 4);
++                }
++                if (mudou)
++                {
++                    mudouNaTransfer = true;
++                    if ((loc.byte >> 13) != ultimaPaginaMudada)
++                    {
++                        ultimoByteMudado = loc.byte;
++                        marcaPaginaMudada();
++                    }
++                }
+                 if (++trxX == rrw)
+                 {
+                     trxX = 0;
+                     ++trxY;
+                     if (trxY == rrh && !mudouNaTransfer)
+                         ++uploadsIguais;
++                    linha = GSSwizzle::RowPart(f, dbp, dbw, (dsay + trxY) & 2047u);
+                 }
+             }
+         }
+         bool mudouNaTransfer = false;
++        std::vector<uint8_t> sobra24;
+ 
+         // --- estado do desenho e lotes ---
+         // O lote e desenhado com o estado de quando comecou (o registrador que fecha o lote ja mudou o estado atual).
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+index 5d176f8..0edda60 100644
+--- a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
++++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+@@ -317,7 +317,8 @@ vec4 amostraGs(vec2 uv, float q) {
+         uint32_t ultimaLinha = 0;
+         bool temUltima = false;
+         // estatisticas
+-        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0, deOutroEndereco = 0;
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0, deOutroEndereco = 0,
++                 bytesGpu = 0; // bytes enviados a GL pelas texturas (niveis decodificados + linhas de paleta)
+         std::vector<uint32_t> px;
+         std::vector<uint8_t> ix;
+ 
+@@ -421,6 +422,7 @@ vec4 amostraGs(vec2 uv, float q) {
+                 fn.BindTexture(k::TEXTURE_2D, atlas);
+                 fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
+                 fn.TexSubImage2D(k::TEXTURE_2D, 0, 0, static_cast<GLint>(linha), 256, 1, k::RGBA, k::UNSIGNED_BYTE, cores);
++                bytesGpu += sizeof(cores);
+                 ++paletasNovas;
+             }
+             linhas[linha].uso = ++relogio;
+@@ -584,6 +586,7 @@ vec4 amostraGs(vec2 uv, float q) {
+                 {
+                     const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
+                     decodificaNivel(psm, bps[l], bws[l], lw, lh, texa, ind);
++                    bytesGpu += uint64_t(lw) * lh * (ind ? 1u : 4u);
+                     if (ind)
+                         fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), kt::R8, lw, lh, 0, kt::RED, k::UNSIGNED_BYTE, ix.data());
+                     else
