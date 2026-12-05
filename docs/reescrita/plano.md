@@ -191,3 +191,18 @@ Base: renderizador próprio 3d65643 (igual ao d66dc272) + lotes 2 e 3. Rodadas d
   331–355 ns ≈ 15 ms/field. As nativas tiram ~9 mil chamadas (≈2 ms, <0,5%).
 - **Leitura:** reescrever função por função rende pouco enquanto GS/VU1 dominam. Com o próprio, o VU1 é ~25% da thread
   (82–91 µs por chamada): próximo alvo é o VU1 nativo do cd8f:0x358 (`PS2X_VU1_NATIVE_358`).
+
+## VU1 nativo do cd8f:0x358 (05/12, PC; `PS2X_VU1_NATIVE_358`)
+- **Patch:** `R2-vu1-nativo-358.patch` (941 linhas, sha256 24a27dc3…747174e; só `ps2_vu1_core.cpp` + `vu1_native_358.inl`
+  novo). Aplica sobre base + R0-tela + árvore-completa + `R2-proprio-extras` do f32f62f (sem os lotes de funções), e
+  também sobre a árvore combo. Vai para o branch do renderizador próprio (lpcwwr) junto do pacote.
+- **Variável:** `PS2X_VU1_NATIVE_358=1` troca o 0x358 pela versão nativa; `=check` roda o original e compara.
+- **Teste diferencial (medido, luta de 100 s):** 28.672/28.672 chamadas idênticas: bytes de cada XGKICK (faixa e
+  leques do recorte; 69.470 XGKICKs, 51 MB), memória do VU1 (16 KB), vf/vi/acc/Q/P/I/clip/MAC/status/pc. Sem ±1 ulp.
+- **Ciclos (medido):** modelo linear ajustado; exato sem recorte; com recorte o original gasta 0–26 ciclos a mais
+  (0,055% do total). Não cai no interpretado.
+- **Imagem (medido):** com o próprio, 4945/4946 idênticos ligado × desligado. Com raster, 4946 idêntico e 4945 com 4
+  pixels ±1 — a mesma variação que trocar só o caminho do VU1 (check × replace) já dá; o 4945 ligado é idêntico ao do
+  VU1 todo interpretado.
+- **Tempo (medido, PC):** com o próprio, 21,6 → 17,0 µs por chamada (−22%, inclui a entrega ao GS); só a conta nativa
+  ~10 µs. Com raster fica igual (~190 µs/chamada, quase tudo GS).
