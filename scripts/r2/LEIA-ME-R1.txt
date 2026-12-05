@@ -1,4 +1,4 @@
-[Atualizado 04/12: paleta na GPU (caminho rapido das texturas). 7 rodadas de 55 s (N, X, XC, N2, X2, XC2, XD), so luta, ~7 min. Mande a pasta ENVIAR.]
+[Atualizado 05/12: paleta na GPU, 2a versao. 7 rodadas de 55 s (N, XCS, S, XC, N2, XCS2, XD), so luta, ~7 min. Mande a pasta ENVIAR.]
 GOD HAND R36H - TESTE R1-A (GS na GPU Mali, OpenGL ES 3.2) - PACOTE COMPLETO - EXPERIMENTAL
 
 Tudo o que o teste precisa está aqui. Só a ISO do jogo não vem (já está no cartão):

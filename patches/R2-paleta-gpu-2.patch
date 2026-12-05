@@ -1,0 +1,96 @@
+diff --git a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+index c2690d7..b5f90b6 100644
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -45,6 +45,7 @@
+     // so os blocos que a textura le, em vez de um contador que sobe a cada carga (que redecodificava tudo).
+     std::array<uint64_t, 32> clutBlockId{};
+     uint64_t clutUnique = 1u;
++    uint64_t clutIdVersion = 0u; // R2 (PALGPU): sobe a cada mudanca em clutBlockId (atalho da linha de paleta)
+     uint64_t decodeWhy[5]{}; // nova, tamanho, paginas, clut, outra
+     uint64_t novaWhy[3]{};   // paleta diferente, despejada do cache, inedita
+     uint64_t touchAllCount = 0u, clutUnknownCount = 0u, evictions = 0u;
+@@ -382,12 +383,14 @@
+         for (uint32_t b = 0; b < 32u; ++b)
+             if (mask & (1u << b))
+                 clutBlockId[b] = mix64(id, b);
++        ++clutIdVersion;
+     }
+     void rasterClutUnknown()
+     {
+         ++clutUnknownCount;
+         for (auto &b : clutBlockId)
+             b = mix64(0xC1u, ++clutUnique);
++        ++clutIdVersion;
+     }
+     std::array<uint64_t, kPages> pageGen{};
+     std::array<uint64_t, kPages> pageGenCoarse{}; // so escritas sem precisao de bloco (desenho, store, invalidacao total)
+@@ -457,9 +460,32 @@
+     uint64_t palReqFirstOps = 0u;
+     bool curTexPal = false; // a ultima textura devolvida e de indices (PALGPU)
+     uint64_t palFills = 0u, palFillDraws = 0u, palFlushes = 0u, palResets = 0u, palHits = 0u, palIdxDecodes = 0u, palFlushPrims = 0u;
++    uint64_t storeDirtyPages = 0u, storeAllPages = 0u;
+ 
+     // linha do atlas com a paleta que a textura indexada de s le (pede o preenchimento se for nova); 0xFFFFFFFF = falhou
++    uint64_t lastPalIn[3] = {~0ull, ~0ull, ~0ull};
++    uint64_t lastPalResets = ~0ull, palFast = 0u;
++    uint32_t lastPalRowVal = 0u;
+     uint32_t rasterPalRow(const GSDrawState &s)
++    {
++        const auto &t = s.context.tex0;
++        // atalho: mesmos campos e nenhuma CLUT nova desde a ultima consulta -> mesma linha (sem hash por primitiva)
++        const uint64_t in0 = static_cast<uint64_t>(t.psm) | (static_cast<uint64_t>(t.cpsm) << 8) | (static_cast<uint64_t>(t.csm) << 16) |
++                             (static_cast<uint64_t>(t.csa) << 24) | (static_cast<uint64_t>(s.texa.ta0) << 32) | (static_cast<uint64_t>(s.texa.ta1) << 40) |
++                             (static_cast<uint64_t>(s.texa.aem ? 1u : 0u) << 48);
++        const uint64_t in1 = clutIdVersion, in2 = clutTagOld() ? clutOpsTotal : 0u;
++        if (in0 == lastPalIn[0] && in1 == lastPalIn[1] && in2 == lastPalIn[2] && lastPalResets == palResets)
++        {
++            ++palFast;
++            return lastPalRowVal;
++        }
++        const uint32_t row = rasterPalRowSlow(s);
++        lastPalIn[0] = in0; lastPalIn[1] = in1; lastPalIn[2] = in2;
++        lastPalResets = palResets;
++        lastPalRowVal = row;
++        return row;
++    }
++    uint32_t rasterPalRowSlow(const GSDrawState &s)
+     {
+         const auto &t = s.context.tex0;
+         uint64_t k = mix64(0x9A1u, static_cast<uint64_t>(t.psm) | (static_cast<uint64_t>(t.cpsm) << 8) | (static_cast<uint64_t>(t.csm) << 16) |
+@@ -1439,8 +1465,22 @@ void main()
+             }
+             gl().BindTexture(kTexture2D, 0u);
+             gl().MemBarrier(kAllBarriers);
++            // R2 (PS2X_GS_RASTER_STOREDIRTY=1): so as paginas do retangulo gravado (cor e Z) mudam; antes subiam as
++            // geracoes do alvo inteiro (altura maxima ja vista), o que redecodificava texturas fora da area desenhada.
++            static const bool storeDirty = [] { const char *v = std::getenv("PS2X_GS_RASTER_STOREDIRTY"); return v && *v == '1'; }();
++            std::bitset<kPages> written;
++            if (storeDirty)
++            {
++                markPages(written, 0u, rtFbp << 5u, rtFbw, x0, y0, x1, y1);
++                if (rtHasDepth)
++                    markPages(written, 0x30u | rtZpsm, rtZbp << 5u, rtFbw, x0, y0, x1, y1);
++                written &= rtPages;
++                storeDirtyPages += written.count();
++                storeAllPages += rtPages.count();
++            }
++            const std::bitset<kPages> &bumped = storeDirty ? written : rtPages;
+             for (uint32_t page = 0; page < kPages; ++page)
+-                if (rtPages.test(page))
++                if (bumped.test(page))
+                 {
+                     ++pageGen[page];
+                     ++pageGenCoarse[page];
+@@ -2624,6 +2664,11 @@ void main()
+                          (unsigned long long)palFills, (unsigned long long)palFillDraws, (unsigned long long)palHits, (unsigned long long)palFlushes,
+                          (unsigned long long)palResets, (unsigned long long)palIdxDecodes, (unsigned long long)palFlushPrims,
+                          rPalRow.id ? "" : " (DESLIGADO: shader da paleta nao compilou)");
++        if (palGpuOn())
++            std::fprintf(stderr, "[gs-palgpu] linha de paleta pelo atalho: %llu\n", (unsigned long long)palFast);
++        if (storeAllPages)
++            std::fprintf(stderr, "[gs-raster] STOREDIRTY: paginas invalidadas pela gravacao do alvo %llu (antes seriam %llu)\n",
++                         (unsigned long long)storeDirtyPages, (unsigned long long)storeAllPages);
+         std::fprintf(stderr,
+                      "[gs-raster] raster %llu prims (%llu runs, %llu draws), compute %llu prims | cargas %llu (%.1f ms) descargas %llu (%.1f ms) saidas %llu "
+                      "| texturas decodificadas %llu (%.1f ms) | conversao (so CPU) %.1f ms, desenho %.1f ms | motivos compute:",

@@ -49,26 +49,27 @@ runone() { # tag segundos extras...
     sleep 2
 }
 note "== início (log desta execução: $RUNLOG)"
-# DURACAO: ~7 min no total (7 rodadas de 55 s). Paleta na GPU (04/12): a textura indexada vira indices + linha de
-# paleta; trocar de paleta deixa de redecodificar a textura (PS2X_GS_RASTER_PALGPU=1, desligada por padrao).
-# No PC a paleta na GPU trocou as decodificacoes "paleta nova" por "paginas" (a textura e reenviada pela VRAM a
-# cada quadro); o cache por conteudo (PS2X_GS_RASTER_CONTENTGEN=1) deve segurar essas. Rodadas intercaladas:
-#   N, N2   : padrao (controle e repeticao A/A)
-#   X, X2   : paleta na GPU
-#   XC, XC2 : paleta na GPU + cache de texturas por conteudo
-#   XD      : diagnostico (nao conta para velocidade): XC + PS2X_PROF=2 + PS2X_GS_WAIT_STATS=1
+# DURACAO: ~7 min no total (7 rodadas de 55 s). Paleta na GPU, 2a versao (05/12). No 48c05384 a paleta na GPU
+# trocou as redecodificacoes por paleta por redecodificacoes por "paginas", quase todas depois da gravacao do alvo
+# (store), que subia a geracao de TODAS as paginas do alvo. PS2X_GS_RASTER_STOREDIRTY=1 sobe so as paginas do
+# retangulo gravado. A linha de paleta ganhou um atalho por primitiva (menos CPU). Rodadas intercaladas:
+#   N, N2     : padrao (controle e repeticao A/A)
+#   S         : so STOREDIRTY
+#   XC        : paleta na GPU + cache por conteudo (como no 48c05384)
+#   XCS, XCS2 : XC + STOREDIRTY
+#   XD        : diagnostico (nao conta para velocidade): XCS + PS2X_PROF=2 + PS2X_GS_WAIT_STATS=1
 B="PS2X_GS_GPU=1 PS2X_GS_ASYNC_PRESENT=0 PS2X_VU1_NATIVE=replace PS2X_GS_RENDERER=raster"
-X="PS2X_GS_RASTER_PALGPU=1"
 XC="PS2X_GS_RASTER_PALGPU=1 PS2X_GS_RASTER_CONTENTGEN=1"
-RODADAS="N X XC N2 X2 XC2 XD"
+S="PS2X_GS_RASTER_STOREDIRTY=1"
+RODADAS="N XCS S XC N2 XCS2 XD"
 for t in $RODADAS; do mkdir -p "$DIR/dump-$t"; done
 runone N 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N"
-runone X 55 $B $X PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-X"
+runone XCS 55 $B $XC $S PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XCS"
+runone S 55 $B $S PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-S"
 runone XC 55 $B $XC PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XC"
 runone N2 55 $B PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-N2"
-runone X2 55 $B $X PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-X2"
-runone XC2 55 $B $XC PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XC2"
-runone XD 55 $B $XC PS2X_PROF=2 PS2X_GS_WAIT_STATS=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XD"
+runone XCS2 55 $B $XC $S PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XCS2"
+runone XD 55 $B $XC $S PS2X_PROF=2 PS2X_GS_WAIT_STATS=1 PS2X_GS_FIELD_DUMP=4945,4946,"$DIR/dump-XD"
 # sistema: memória, frequências (tempo em cada uma), temperatura, mensagens do driver
 {
     echo "== meminfo"; head -20 /proc/meminfo
@@ -82,7 +83,7 @@ runone XD 55 $B $XC PS2X_PROF=2 PS2X_GS_WAIT_STATS=1 PS2X_GS_FIELD_DUMP=4945,494
 {
     for t in $RODADAS; do
         echo "=================== $t"
-        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gs-malha|gs-palgpu|nativo-|pin\]|mtvu|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
+        grep -aE "State loaded|time limit|runtime exited|autoteste|espera-ociosa|gs-raster\] (raster [0-9]|decodificacoes|contentgen|rasterDraw|flush do compute \(todos|flush por motivo|texturas em SSBO|alvo gravado|runs de duas)|gs-fieldskip\] [0-9]|ramdump\]|gs-raster-why|vu1-native\] (4dfe|so a conta)|gs-malha|gs-palgpu|STOREDIRTY|contentgen|nativo-|pin\]|mtvu|gif-prof|gs-faixa|gs-prof|vu1-cauda|gs-malha|gs-wait|gs-ops|gs-gpu-profile|guest-prof|iop-thread|erro GL|nao compilaram|link falhou" "$DIR/r1-$t.log" 2>/dev/null | tail -30
     done
     echo "=================== extensoes GL"; grep -a -m1 "extensoes" "$DIR/r1-R.log" 2>/dev/null
 } > "$DIR/r1-resumo.txt" 2>&1
