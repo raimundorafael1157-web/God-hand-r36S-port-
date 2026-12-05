@@ -64,3 +64,14 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
   bordas serrilhadas, céu um pouco mais saturado (hipóteses: filtro/amostragem de textura, TFX, neblina, dithering).
 - A conta própria fica a 6,56 de média da saída exata (0,84% > 16): quase certa onde cobre.
 - A entrada 0x358 do cd8f (recorte) **não** é a mesma conta do 0x20C0: precisa ser transcrita do microcódigo.
+
+## Etapa 3: como entrar no jogo (desenho, 05/12)
+- **Caminho escolhido (código lido):** o frontend do GS já sabe entregar o fluxo GIF cru a um backend
+  (`GSRasterBackend::WantsRawGif/RawGif/VSync`, usado pelo backend do PCSX2). O renderizador próprio entra como mais um
+  backend desse tipo (`PS2X_GS_RENDERER=proprio`), rodando na thread do GS com o contexto GL dela, com o mesmo código
+  do `renderiza` (leitor do GIF, estado do GS, alvos por FBP, texturas decodificadas uma vez e guardadas). Isso troca
+  o raster atual (o "44% esperando o GS") sem mexer no VU1.
+- **Depois:** os lotes conhecidos (cd8f, 4dfe/2cfd) chegam como malha nativa (o pacote do `GSNativeMesh`, já usado no
+  passo 3a) e o VU1 deixa de fazer a conta (passo 3d); conta no vertex shader com a malha guardada.
+- **Falta ver no código:** como o backend do GPU apresenta o quadro no aparelho (DRM) sem ler os pixels de volta, e
+  as leituras da VRAM pela CPU (local → host) com o GS sem desenhar na VRAM.
