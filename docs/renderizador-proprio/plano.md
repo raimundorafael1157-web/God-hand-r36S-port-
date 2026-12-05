@@ -95,3 +95,13 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
   do jogo espera pelo gráfico, PS2X_PROF=2 + PS2X_GS_WAIT_STATS=1) estava rodando no PC quando parou.
 - Próximos: cortar leituras de alvo (14–22 por 5 s no aparelho) e a espera da thread do jogo (48%); a frente de funções
   leva o cd8f:0x358 para o jogo (PS2X_VU1_NATIVE_358=1); a frente de texturas cuida do custo do IMAGE.
+
+### Retomada (05/12, manhã)
+- Escrita de outro formato num alvo (a PSMT4 na página 0x16d que desfazia 0x140/0x160 a cada vsync): `Gs::alvoParcial` lê
+  do FBO só as páginas tocadas em parte (as cobertas inteiras não), mantém o alvo e devolve essas páginas da VRAM para o
+  FBO antes do próximo desenho. As páginas ficam "da VRAM" (`Alvo::paginasVram`) até um desenho cuja tesoura passe por
+  elas, para a ida do FBO para a VRAM não estragar o alfa acima de 0x80 da textura. `PS2X_PROPRIO_PARCIAL=0` volta ao
+  caminho antigo. Teste sem dados do jogo: `tools/nativo/teste_alvos.cpp` (VRAM final igual ao caminho antigo, 0 bytes).
+- Present sem esperar: `GSRasterBackend::PresentsAsync()`; no próprio o `GSThreadedBackend` põe o present na fila e
+  devolve a última imagem pronta (um present a mais de atraso), e o `Sync(Presentation)` deixa de esvaziar a fila.
+  `PS2X_PROPRIO_PRESENT_ASYNC=0` volta ao síncrono.

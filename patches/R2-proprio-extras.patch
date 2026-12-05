@@ -106,7 +106,7 @@ index ae89b26..b92d5ee 100644
 +    void nativoListaNoEnvio(const uint8_t *rdram, uint32_t tadr);
  }
 diff --git a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
-index a88f67f..397023b 100644
+index a88f67f..e4cbd17 100644
 --- a/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
 +++ b/runtime/ps2xRuntime/include/runtime/gs/gs_backend.h
 @@ -95,11 +95,89 @@ struct GSNativeMesh
@@ -199,12 +199,22 @@ index a88f67f..397023b 100644
          int32_t h0[4], h1[4];
          ldi(pl, 0u, h0);
          ldi(pl, 1u, h1);
+@@ -216,6 +294,9 @@ public:
+     // the front end still parses the stream (SIGNAL/FINISH/LABEL, transfers) but sends no draws, CLUT loads or image
+     // data, and passes the bytes it consumed, the vsyncs and GS resets here.
+     virtual bool WantsRawGif() const { return false; }
++    // Present can run on the GS thread without the caller waiting (GSThreadedBackend queues it and hands back the newest
++    // finished image, one present late; Sync(Presentation) then waits for nothing).
++    virtual bool PresentsAsync() const { return false; }
+     virtual void RawGif(const uint8_t *data, uint32_t sizeBytes) {}
+     virtual void VSync(const GSVSyncRegs &regs) {}
+     virtual void GsReset() {}
 diff --git a/runtime/ps2xRuntime/include/runtime/gs/gs_proprio_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_proprio_backend.h
 new file mode 100644
-index 0000000..eb82a51
+index 0000000..b89a21f
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/gs/gs_proprio_backend.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +#pragma once
 +#include "runtime/gs/gs_backend.h"
 +#include <cstdint>
@@ -239,6 +249,7 @@ index 0000000..eb82a51
 +    void SnapshotVram(std::vector<uint8_t> &out) const override;
 +    GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
 +    bool WantsRawGif() const override { return true; }
++    bool PresentsAsync() const override; // PS2X_PROPRIO_PRESENT_ASYNC=0 desliga
 +    void RawGif(const uint8_t *data, uint32_t sizeBytes) override;
 +    void VSync(const GSVSyncRegs &regs) override;
 +    void GsReset() override;
@@ -247,12 +258,36 @@ index 0000000..eb82a51
 +    struct Impl;
 +    std::unique_ptr<Impl> m;
 +};
+diff --git a/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+index 0b5e293..4bc2cea 100644
+--- a/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
++++ b/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
+@@ -76,6 +76,7 @@ private:
+         GsReset,
+         NativeStrip,
+         NativeMesh,
++        PresentAsync,
+     };
+ 
+     void Enqueue(Op op, const void *payload, uint32_t size);
+@@ -87,6 +88,11 @@ private:
+ 
+     std::unique_ptr<GSRasterBackend> m_inner;
+     bool m_rawGif = false; // m_inner->WantsRawGif(), read without going to the worker
++    bool m_presentAsync = false; // m_inner->PresentsAsync()
++    mutable std::mutex m_asyncFrameMutex;
++    PresentationFrame m_asyncNew; // filled by the GS thread
++    bool m_asyncHasNew = false;
++    PresentationFrame m_asyncLast; // the producer's copy, given again while no newer one exists
+ 
+     mutable std::mutex m_producerMutex;
+     std::vector<uint8_t> m_open;
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..4bba8dc
+index 0000000..cf1f65e
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1190 @@
+@@ -0,0 +1,1309 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -637,6 +672,17 @@ index 0000000..4bba8dc
 +            bool sujo = false;   // desenhado desde a ultima ida para a VRAM espelho
 +            uint64_t tris = 0;
 +            bool desenhado = false;
++            // Paginas em que uma escrita de outro formato caiu (alvoParcial): valem pela VRAM espelho ate um desenho do
++            // alvo passar por elas; a ida do FBO para a VRAM pula essas (a volta pelo FBO perde o alfa acima de 0x80).
++            std::vector<uint32_t> paginasVram;
++            bool paginaVram(uint32_t fbp, uint32_t x, uint32_t y) const
++            {
++                if (paginasVram.empty())
++                    return false;
++                const uint32_t tph = (psm == 0x02 || psm == 0x0A) ? 64u : 32u;
++                const uint32_t q = fbp + (y / tph) * fbw + x / 64u;
++                return std::find(paginasVram.begin(), paginasVram.end(), q) != paginasVram.end();
++            }
 +        };
 +        std::map<uint32_t, Alvo> alvos;
 +        // Texturas (gs_proprio_tex.h): buffer de CLUT, indices + atlas de paletas, validadas pelas paginas que leem.
@@ -845,6 +891,7 @@ index 0000000..4bba8dc
 +        {
 +            if (!a.sujo)
 +                return;
++            aplicaPendentes(fbp); // escritas que cairam no alvo entram no FBO antes (senao o FBO velho as apagaria da VRAM)
 +            a.sujo = false;
 +            const uint32_t W = gl.larg, w = std::min(W, a.fbw * 64u), H = std::min(gl.alt, a.altura ? a.altura : gl.alt);
 +            static thread_local std::vector<uint32_t> px;
@@ -856,6 +903,8 @@ index 0000000..4bba8dc
 +            for (uint32_t y = 0; y < H; ++y)
 +                for (uint32_t x = 0; x < w; ++x)
 +                {
++                    if (a.paginaVram(fbp, x, y))
++                        continue;
 +                    uint32_t v = doFbo(px[static_cast<size_t>(y) * w + x]);
 +                    if (c16)
 +                        v = ((v >> 3) & 31u) | (((v >> 11) & 31u) << 5) | (((v >> 19) & 31u) << 10) | ((v >> 31) ? 0x8000u : 0u);
@@ -874,12 +923,26 @@ index 0000000..4bba8dc
 +                    alvoParaVram(a, fbp);
 +        }
 +        // Os uploads que cairam num alvo, da VRAM espelho para o FBO.
-+        void aplicaPendentes()
++        void aplicaPendentes(uint32_t soFbp = 0xFFFFFFFFu)
 +        {
 +            if (pendentes.empty())
 +                return;
 +            std::vector<Pendente> lista;
-+            lista.swap(pendentes);
++            if (soFbp == 0xFFFFFFFFu)
++                lista.swap(pendentes);
++            else
++            {
++                for (size_t i = 0; i < pendentes.size();)
++                    if (pendentes[i].fbp == soFbp)
++                    {
++                        lista.push_back(pendentes[i]);
++                        pendentes.erase(pendentes.begin() + static_cast<std::ptrdiff_t>(i));
++                    }
++                    else
++                        ++i;
++                if (lista.empty())
++                    return;
++            }
 +            for (const Pendente &p : lista)
 +            {
 +                auto it = alvos.find(p.fbp);
@@ -946,6 +1009,11 @@ index 0000000..4bba8dc
 +                        ++it;
 +                        continue;
 +                    }
++                    if (alvoParcial(a, it->first, psm, bp, bw, x, y, w, h))
++                    {
++                        ++it;
++                        continue;
++                    }
 +                    if (it->second.desenhado)
 +                    {   // a parte desenhada vai para a VRAM antes (o upload pode cobrir so um pedaco)
 +                        alvoParaVram(a, it->first);
@@ -960,6 +1028,79 @@ index 0000000..4bba8dc
 +                }
 +                ++it;
 +            }
++        }
++        // Escrita de outro formato que cai num alvo: em vez de ler o alvo inteiro e desfaze-lo, so as paginas tocadas.
++        // Pagina que a escrita cobre inteira nao precisa ser lida (a escrita troca todos os bytes); pagina tocada so em
++        // parte vai antes para a VRAM espelho (se o alvo tem desenho novo). Depois da escrita, essas paginas voltam da VRAM
++        // para o FBO (pendentes, lidas no formato do alvo, como o GS faria). false = caso que nao sabe tratar (desfaz).
++        // PS2X_PROPRIO_PARCIAL=0 desliga.
++        bool parcialLigado = true;
++        uint64_t alvosParciais = 0, paginasParciaisLidas = 0, paginasParciaisInteiras = 0;
++        bool alvoParcial(Alvo &a, uint32_t fbp, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++        {
++            if (!parcialLigado || (bp & 31u) != 0u || a.fbw == 0u)
++                return false;
++            const bool c16 = a.psm == 0x02 || a.psm == 0x0A;
++            if (!(c16 || a.psm == 0x00 || a.psm == 0x01))
++                return false;
++            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
++            if (f.kind == GSSwizzle::Kind::Invalid)
++                return false;
++            const uint32_t wpw = 1u << f.pageShiftX, wph = 1u << f.pageShiftY;
++            const uint32_t wppr = (bw * 64u) >> f.pageShiftX;
++            if (wppr == 0u || x + w > wppr * wpw)
++                return false; // escrita mais larga que a linha de paginas: deixa o caminho geral
++            const uint32_t tph = c16 ? 64u : 32u, W = std::min(gl.larg, a.fbw * 64u), H = gl.alt;
++            const uint32_t c0 = x / wpw, c1 = (x + w - 1u) / wpw, l0 = y / wph, l1 = (y + h - 1u) / wph;
++            bool tocou = false;
++            for (uint32_t l = l0; l <= l1; ++l)
++                for (uint32_t c = c0; c <= c1; ++c)
++                {
++                    const uint32_t q = (bp >> 5u) + l * wppr + c;
++                    if (q < fbp)
++                        continue;
++                    const uint32_t rel = q - fbp, tx = (rel % a.fbw) * 64u, ty = (rel / a.fbw) * tph;
++                    if (tx >= W || ty >= H)
++                        continue; // pagina fora do que o FBO guarda
++                    const uint32_t rw = std::min(64u, W - tx), rh = std::min(tph, H - ty);
++                    const bool inteira = c * wpw >= x && (c + 1u) * wpw <= x + w && l * wph >= y && (l + 1u) * wph <= y + h;
++                    if (!inteira && a.desenhado && a.sujo)
++                    {
++                        lePedacoAlvo(a, fbp, tx, ty, rw, rh);
++                        invalidaTexturas(q, q + 1u);
++                        ++paginasParciaisLidas;
++                    }
++                    else if (inteira)
++                        ++paginasParciaisInteiras;
++                    pendentes.push_back({fbp, tx, ty, rw, rh});
++                    if (std::find(a.paginasVram.begin(), a.paginasVram.end(), q) == a.paginasVram.end())
++                        a.paginasVram.push_back(q);
++                    tocou = true;
++                }
++            if (tocou)
++                ++alvosParciais;
++            return true;
++        }
++        // Um retangulo do FBO para a VRAM espelho (sem mexer no sujo do alvo: o resto continua so no FBO).
++        void lePedacoAlvo(const Alvo &a, uint32_t fbp, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
++        {
++            static thread_local std::vector<uint32_t> px;
++            px.resize(static_cast<size_t>(w) * h);
++            fn.BindFramebuffer(k::FRAMEBUFFER, a.fbo);
++            fn.PixelStorei(k::PACK_ALIGNMENT, 4);
++            fn.ReadPixels(x0, y0, w, h, k::RGBA, k::UNSIGNED_BYTE, px.data());
++            const bool c16 = a.psm == 0x02 || a.psm == 0x0A;
++            for (uint32_t y = 0; y < h; ++y)
++                for (uint32_t x = 0; x < w; ++x)
++                {
++                    if (a.paginaVram(fbp, x0 + x, y0 + y))
++                        continue;
++                    uint32_t v = doFbo(px[static_cast<size_t>(y) * w + x]);
++                    if (c16)
++                        v = ((v >> 3) & 31u) | (((v >> 11) & 31u) << 5) | (((v >> 19) & 31u) << 10) | ((v >> 31) ? 0x8000u : 0u);
++                    escreve(c16 ? a.psm : a.psm == 0x01 ? 0x01u : 0x00u, fbp * 32u, a.fbw, x0 + x, y0 + y, v);
++                }
++            est.esquece();
 +        }
 +        void copiaLocal()
 +        {
@@ -1151,6 +1292,19 @@ index 0000000..4bba8dc
 +            const uint32_t fbp = bits(frame[c], 0, 9), fbw = bits(frame[c], 16, 6), fpsm = bits(frame[c], 24, 6);
 +            Alvo &destino = alvo(fbp, fbw, fpsm, bits(scissor[c], 48, 11) + 1u);
 +            destino.sujo = true;
++            if (!destino.paginasVram.empty())
++            {   // as paginas que a tesoura deixa desenhar voltam a valer pelo FBO
++                const uint32_t sx0 = bits(scissor[c], 0, 11), sx1 = bits(scissor[c], 16, 11), sy0 = bits(scissor[c], 32, 11),
++                               sy1 = bits(scissor[c], 48, 11);
++                const uint32_t tph = (destino.psm == 0x02 || destino.psm == 0x0A) ? 64u : 32u;
++                auto &pv = destino.paginasVram;
++                pv.erase(std::remove_if(pv.begin(), pv.end(), [&](uint32_t q)
++                                        {
++                                            const uint32_t rel = q - fbp, px0 = (rel % destino.fbw) * 64u, py0 = (rel / destino.fbw) * tph;
++                                            return px0 <= sx1 && sx0 < px0 + 64u && py0 <= sy1 && sy0 < py0 + tph;
++                                        }),
++                         pv.end());
++            }
 +            destino.altura = std::min(gl.alt, std::max(destino.altura, bits(scissor[c], 48, 11) + 1u));
 +            if (!destino.desenhado)
 +            {   // o alvo passa a valer pelo FBO: texturas lidas das paginas dele saem da VRAM espelho velha
@@ -3569,10 +3723,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..5ba68b7
+index 0000000..b188b3e
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,532 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3655,7 +3809,12 @@ index 0000000..5ba68b7
 +    uint32_t pboAtual = 0;
 +    uint64_t presentsTotal = 0;
 +
-+    Impl() { gs.fbpAlvo = 0xFFFFFFFFu; } // ate o GL abrir: so a VRAM espelho e os registradores
++    Impl()
++    {
++        gs.fbpAlvo = 0xFFFFFFFFu;
++        const char *v = std::getenv("PS2X_PROPRIO_PARCIAL");
++        gs.parcialLigado = !(v && *v == '0');
++    } // ate o GL abrir: so a VRAM espelho e os registradores
 +
 +    bool garante()
 +    {
@@ -3715,6 +3874,11 @@ index 0000000..5ba68b7
 +                     (unsigned long long)ultimo.pmode, (unsigned long long)ultimo.smode2, (unsigned long long)ultimo.dispfb1,
 +                     (unsigned long long)ultimo.display1, (unsigned long long)ultimo.dispfb2, (unsigned long long)ultimo.display2,
 +                     (unsigned long long)ultimo.bgcolor);
++        if (gs.alvosParciais)
++            std::fprintf(stderr, "[proprio] escritas parciais em alvos %llu (paginas lidas %llu, inteiras sem leitura %llu)\n",
++                         (unsigned long long)gs.alvosParciais, (unsigned long long)gs.paginasParciaisLidas,
++                         (unsigned long long)gs.paginasParciaisInteiras);
++        gs.alvosParciais = gs.paginasParciaisLidas = gs.paginasParciaisInteiras = 0;
 +        if (!gs.motivosDesfeito.empty())
 +        {
 +            std::fprintf(stderr, "[proprio] alvos desfeitos por escrita (alvo:psm da escrita@pagina x vezes):");
@@ -3844,6 +4008,12 @@ index 0000000..5ba68b7
 +void GSProprioBackend::SnapshotVram(std::vector<uint8_t> &out) const
 +{
 +    out = m->gs.vram;
++}
++
++bool GSProprioBackend::PresentsAsync() const
++{
++    static const bool v = [] { const char *e = std::getenv("PS2X_PROPRIO_PRESENT_ASYNC"); return !(e && *e == '0'); }();
++    return v;
 +}
 +
 +PresentationFrame GSProprioBackend::Present(const GSPresentationRequest &request)
@@ -4086,10 +4256,11 @@ index 0000000..5ba68b7
 +void GSProprioBackend::WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 +void GSProprioBackend::SnapshotVram(std::vector<uint8_t> &out) const { out.clear(); }
 +PresentationFrame GSProprioBackend::Present(const GSPresentationRequest &) { return {}; }
++bool GSProprioBackend::PresentsAsync() const { return false; }
 +
 +#endif
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
-index 5247240..98b2a95 100644
+index 5247240..1c63021 100644
 --- a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 @@ -6,6 +6,7 @@
@@ -4100,7 +4271,15 @@ index 5247240..98b2a95 100644
  #include "runtime/gs/gs_shared_present.h"
  #include "ThreadPriority.h"
  #include "ThreadNaming.h"
-@@ -223,6 +224,14 @@ std::unique_ptr<GSRasterBackend> GSThreadedBackend::MakeDefault()
+@@ -147,6 +148,7 @@ GSThreadedBackend::GSThreadedBackend(std::unique_ptr<GSRasterBackend> inner)
+     : m_inner(std::move(inner))
+ {
+     m_rawGif = m_inner && m_inner->WantsRawGif();
++    m_presentAsync = m_inner && m_inner->PresentsAsync();
+     const char *compact = std::getenv("PS2X_GS_COMPACT_QUEUE");
+     m_compactQueue = !compact || *compact != '0';
+     // 64 chunks (4 MB) in flight by default instead of 8: the game thread produces draws in bursts (each VU1 job's
+@@ -223,6 +225,14 @@ std::unique_ptr<GSRasterBackend> GSThreadedBackend::MakeDefault()
      const bool useGpu = (gpu && *gpu) ? *gpu != '0' : s_gpuByDefault.load();
      if (GSPcsx2Backend::Requested())
          return std::make_unique<GSThreadedBackend>(std::make_unique<GSPcsx2Backend>());
@@ -4115,6 +4294,55 @@ index 5247240..98b2a95 100644
      if (GSRasterGlesBackend::Requested())
      {
          // R2: GS tradicional (vertex/fragment); usa o backend de compute para tudo o que ainda nao desenha.
+@@ -555,6 +565,17 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
+         case Op::Present:
+             m_inner->Present(readAt<GSPresentationRequest>(payload));
+             break;
++        case Op::PresentAsync:
++        {
++            PresentationFrame frame = m_inner->Present(readAt<GSPresentationRequest>(payload));
++            if (frame)
++            {
++                std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
++                m_asyncNew = std::move(frame);
++                m_asyncHasNew = true;
++            }
++            break;
++        }
+         case Op::Call:
+             (*readAt<const std::function<void()> *>(payload))();
+             break;
+@@ -796,7 +817,7 @@ void GSThreadedBackend::TextureFlush()
+ 
+ void GSThreadedBackend::Sync(GSSyncReason reason)
+ {
+-    if (reason == GSSyncReason::Presentation && GSSharedPresent::Active())
++    if (reason == GSSyncReason::Presentation && (m_presentAsync || GSSharedPresent::Active()))
+         return;
+     if (reason == GSSyncReason::Finish)
+     {
+@@ -815,6 +836,21 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
+         PublishLocked();
+         return {};
+     }
++    if (m_presentAsync)
++    {   // the GS thread presents when it gets here; the caller takes the newest finished image without waiting for it
++        Enqueue(Op::PresentAsync, &request, sizeof(request));
++        {
++            std::lock_guard<std::mutex> lock(m_producerMutex);
++            PublishLocked();
++        }
++        std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
++        if (m_asyncHasNew)
++        {
++            std::swap(m_asyncLast, m_asyncNew);
++            m_asyncHasNew = false;
++        }
++        return m_asyncLast;
++    }
+     PresentationFrame frame;
+     RunOnWorker([&] { frame = m_inner->Present(request); });
+     return frame;
 diff --git a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp b/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
 index 29de7db..54013e3 100644
 --- a/runtime/ps2xRuntime/src/lib/ps2_memory.cpp
