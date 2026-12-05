@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..ad7d189
+index 0000000..b0cb8ba
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1019 @@
+@@ -0,0 +1,1062 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -273,6 +273,7 @@ index 0000000..ad7d189
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstdio>
++#include <cstdlib>
 +#include <cstring>
 +#include <map>
 +#include <string>
@@ -307,6 +308,8 @@ index 0000000..ad7d189
 +        constexpr GLenum TEXTURE0 = 0x84C0, TEXTURE_2D = 0x0DE1, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_MIN_FILTER = 0x2801;
 +        constexpr GLenum TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803, TRIANGLES = 0x0004;
 +        constexpr GLenum PACK_ALIGNMENT = 0x0D05, UNPACK_ALIGNMENT = 0x0CF5;
++        constexpr GLenum NEAREST_MIPMAP_NEAREST = 0x2700, LINEAR_MIPMAP_NEAREST = 0x2701, NEAREST_MIPMAP_LINEAR = 0x2702,
++                         LINEAR_MIPMAP_LINEAR = 0x2703, TEXTURE_MAX_LEVEL = 0x813D;
 +        constexpr GLboolean TRUE_ = 1, FALSE_ = 0;
 +    }
 +
@@ -524,7 +527,7 @@ index 0000000..ad7d189
 +        Programa &gl;
 +        std::vector<uint8_t> vram = std::vector<uint8_t>(GSSwizzle::kMemorySize, 0u);
 +        uint64_t prim = 0, prmode = 0, prmodecont = 1, rgbaq = 0, st = 0, uv = 0, fog = 0, texa = 0, fogcol = 0, texclut = 0;
-+        uint64_t tex0[2]{}, tex1[2]{}, clamp[2]{}, alpha[2]{}, test[2]{}, frame[2]{}, zbuf[2]{}, xyoff[2]{}, scissor[2]{}, fba[2]{};
++        uint64_t tex0[2]{}, tex1[2]{}, clamp[2]{}, alpha[2]{}, test[2]{}, frame[2]{}, zbuf[2]{}, xyoff[2]{}, scissor[2]{}, fba[2]{}, mip1[2]{}, mip2[2]{};
 +        uint64_t bitblt = 0, trxpos = 0, trxreg = 0, trxdir = 3;
 +        uint32_t trxX = 0, trxY = 0;
 +        uint32_t fbpAlvo = 0; // 0xFFFFFFFF = nao desenha nada, so conta (1a passada do renderiza)
@@ -542,8 +545,8 @@ index 0000000..ad7d189
 +        struct Tex
 +        {
 +            GLuint id = 0;
-+            uint64_t t0 = 0, texa = 0;
-+            uint32_t tw = 0, th = 0, p0 = 0, p1 = 0, c0 = 0, c1 = 0;
++            uint64_t t0 = 0, texa = 0, m1 = 0, m2 = 0;
++            uint32_t tw = 0, th = 0, p0 = 0, p1 = 0, c0 = 0, c1 = 0, niveis = 1;
 +        };
 +        std::unordered_map<uint64_t, Tex> texturas;
 +        // Areas de upload que caem num alvo do mesmo formato: copiadas da VRAM espelho para o FBO antes do proximo desenho.
@@ -658,9 +661,12 @@ index 0000000..ad7d189
 +        }
 +
 +        // Decodifica a textura do TEX0 para RGBA (alfa ainda na escala do GS) e sobe para a GL; guardada pela chave.
-+        GLuint textura(uint64_t t0, uint32_t &tw, uint32_t &th)
++        // niveis > 1: mipmaps (TEX1.MXL) com as bases do MIPTBP1/2; nivel n = tamanho >> n, mesma CLUT.
++        GLuint textura(uint64_t t0, uint32_t &tw, uint32_t &th, uint32_t niveis = 1, uint64_t m1 = 0, uint64_t m2 = 0)
 +        {
 +            const uint64_t t0m = t0 & 0x1FFFFFFFFFFFFFFFull;
++            if (niveis <= 1)
++                m1 = m2 = 0;
 +            const uint32_t tbp = bits(t0, 0, 14), tbw = bits(t0, 14, 6), psm = bits(t0, 20, 6);
 +            tw = 1u << std::min<uint32_t>(bits(t0, 26, 4), 10);
 +            th = 1u << std::min<uint32_t>(bits(t0, 30, 4), 10);
@@ -668,9 +674,11 @@ index 0000000..ad7d189
 +            const bool p8 = psm == 0x13 || psm == 0x1B, p4 = psm == 0x14 || psm == 0x24 || psm == 0x2C;
 +            const bool usaTexa = !(p8 || p4) ? psm != 0x00 : cpsm != 0;
 +            const uint64_t ta = usaTexa ? texa : 0u;
-+            const uint64_t chave = t0m * 0x9E3779B97F4A7C15ull ^ (ta + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full;
++            const uint64_t chave = (t0m * 0x9E3779B97F4A7C15ull ^ (ta + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full) +
++                                   (m1 * 0x165667B19E3779F9ull ^ m2 * 0x27D4EB2F165667C5ull) + niveis;
 +            auto it = texturas.find(chave);
-+            if (it != texturas.end() && it->second.t0 == t0m && it->second.texa == ta)
++            if (it != texturas.end() && it->second.t0 == t0m && it->second.texa == ta && it->second.m1 == m1 && it->second.m2 == m2 &&
++                it->second.niveis == niveis)
 +                return it->second.id;
 +            if (it != texturas.end())
 +            {
@@ -708,31 +716,13 @@ index 0000000..ad7d189
 +                    clut[i] = cpsm == 0 ? c : expande16(c);
 +                }
 +            }
-+            std::vector<uint32_t> px(static_cast<size_t>(tw) * th);
-+            for (uint32_t y = 0; y < th; ++y)
-+                for (uint32_t x = 0; x < tw; ++x)
-+                {
-+                    const uint32_t v = le(psm, tbp, tbw, x, y);
-+                    uint32_t c;
-+                    if (p8 || p4)
-+                        c = clut[v & (clut.size() - 1u)];
-+                    else if (psm == 0x00)
-+                        c = v;
-+                    else if (psm == 0x01)
-+                    {
-+                        const bool aem = bits(texa, 15, 1);
-+                        c = (v & 0xFFFFFFu) | (((aem && (v & 0xFFFFFFu) == 0) ? 0u : bits(texa, 0, 8)) << 24);
-+                    }
-+                    else
-+                        c = expande16(v);
-+                    px[static_cast<size_t>(y) * tw + x] = c;
-+                }
 +            Tex t;
 +            t.t0 = t0m;
 +            t.texa = ta;
++            t.m1 = m1;
++            t.m2 = m2;
 +            t.tw = tw;
 +            t.th = th;
-+            paginas(psm, tbp, tbw, tw, th, t.p0, t.p1);
 +            if (p8 || p4)
 +            {
 +                t.c0 = cbp >> 5u;
@@ -741,7 +731,51 @@ index 0000000..ad7d189
 +            fn.GenTextures(1, &t.id);
 +            fn.BindTexture(k::TEXTURE_2D, t.id);
 +            fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
-+            fn.TexImage2D(k::TEXTURE_2D, 0, k::RGBA8, tw, th, 0, k::RGBA, k::UNSIGNED_BYTE, px.data());
++            t.p0 = 0xFFFFFFFFu;
++            t.p1 = 0u;
++            std::vector<uint32_t> px;
++            uint32_t feitos = 0;
++            for (uint32_t n = 0; n < std::max<uint32_t>(1u, niveis); ++n)
++            {
++                uint32_t bp = tbp, bw = tbw;
++                if (n > 0)
++                {
++                    const uint64_t m = n <= 3 ? m1 : m2;
++                    const int sh = int((n - 1u) % 3u) * 20;
++                    bp = bits(m, sh, 14);
++                    bw = bits(m, sh + 14, 6);
++                }
++                const uint32_t lw = std::max<uint32_t>(1u, tw >> n), lh = std::max<uint32_t>(1u, th >> n);
++                if (n > 0 && (bp == 0 || bw == 0))
++                    break;
++                uint32_t q0, q1;
++                paginas(psm, bp, bw, lw, lh, q0, q1);
++                t.p0 = std::min(t.p0, q0);
++                t.p1 = std::max(t.p1, q1);
++                px.assign(static_cast<size_t>(lw) * lh, 0u);
++                for (uint32_t y = 0; y < lh; ++y)
++                    for (uint32_t x = 0; x < lw; ++x)
++                    {
++                        const uint32_t v = le(psm, bp, bw, x, y);
++                        uint32_t c;
++                        if (p8 || p4)
++                            c = clut[v & (clut.size() - 1u)];
++                        else if (psm == 0x00)
++                            c = v;
++                        else if (psm == 0x01)
++                        {
++                            const bool aem = bits(texa, 15, 1);
++                            c = (v & 0xFFFFFFu) | (((aem && (v & 0xFFFFFFu) == 0) ? 0u : bits(texa, 0, 8)) << 24);
++                        }
++                        else
++                            c = expande16(v);
++                        px[static_cast<size_t>(y) * lw + x] = c;
++                    }
++                fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(n), k::RGBA8, lw, lh, 0, k::RGBA, k::UNSIGNED_BYTE, px.data());
++                ++feitos;
++            }
++            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, static_cast<GLint>(feitos - 1u));
++            t.niveis = niveis;
 +            texturas[chave] = t;
 +            return t.id;
 +        }
@@ -984,23 +1018,23 @@ index 0000000..ad7d189
 +        struct Regs
 +        {
 +            uint64_t prim, prmode, prmodecont, fogcol, texa;
-+            uint64_t tex0[2], tex1[2], clamp[2], alpha[2], test[2], frame[2], zbuf[2], scissor[2];
++            uint64_t tex0[2], tex1[2], clamp[2], alpha[2], test[2], frame[2], zbuf[2], scissor[2], mip1[2], mip2[2];
 +        };
 +        Regs regsLote{};
-+        uint64_t chaveLote[11]{};
-+        void chaveEstado(uint64_t o[11]) const
++        uint64_t chaveLote[13]{};
++        void chaveEstado(uint64_t o[13]) const
 +        {
 +            const int c = ctx();
 +            o[0] = primEf() & 0x7F8u; o[1] = tex0[c]; o[2] = tex1[c]; o[3] = clamp[c]; o[4] = alpha[c]; o[5] = test[c];
-+            o[6] = zbuf[c]; o[7] = scissor[c]; o[8] = fogcol; o[9] = texa; o[10] = frame[c];
++            o[6] = zbuf[c]; o[7] = scissor[c]; o[8] = fogcol; o[9] = texa; o[10] = frame[c]; o[11] = mip1[c]; o[12] = mip2[c];
 +        }
 +        Regs pegaRegs() const
 +        {
-+            Regs r{prim, prmode, prmodecont, fogcol, texa, {}, {}, {}, {}, {}, {}, {}, {}};
++            Regs r{prim, prmode, prmodecont, fogcol, texa, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}};
 +            for (int i = 0; i < 2; ++i)
 +            {
 +                r.tex0[i] = tex0[i]; r.tex1[i] = tex1[i]; r.clamp[i] = clamp[i]; r.alpha[i] = alpha[i];
-+                r.test[i] = test[i]; r.frame[i] = frame[i]; r.zbuf[i] = zbuf[i]; r.scissor[i] = scissor[i];
++                r.test[i] = test[i]; r.frame[i] = frame[i]; r.zbuf[i] = zbuf[i]; r.scissor[i] = scissor[i]; r.mip1[i] = mip1[i]; r.mip2[i] = mip2[i];
 +            }
 +            return r;
 +        }
@@ -1010,7 +1044,7 @@ index 0000000..ad7d189
 +            for (int i = 0; i < 2; ++i)
 +            {
 +                tex0[i] = r.tex0[i]; tex1[i] = r.tex1[i]; clamp[i] = r.clamp[i]; alpha[i] = r.alpha[i];
-+                test[i] = r.test[i]; frame[i] = r.frame[i]; zbuf[i] = r.zbuf[i]; scissor[i] = r.scissor[i];
++                test[i] = r.test[i]; frame[i] = r.frame[i]; zbuf[i] = r.zbuf[i]; scissor[i] = r.scissor[i]; mip1[i] = r.mip1[i]; mip2[i] = r.mip2[i];
 +            }
 +        }
 +        void descarrega()
@@ -1051,7 +1085,8 @@ index 0000000..ad7d189
 +                fn.ActiveTexture(k::TEXTURE0);
 +                const uint32_t tbp = bits(tex0[c], 0, 14);
 +                auto rt = (tbp % 32u) == 0u ? alvos.find(tbp / 32u) : alvos.end();
-+                if (rt != alvos.end() && rt->second.desenhado && rt->second.fbo != destino.fbo)
++                const bool deAlvo = rt != alvos.end() && rt->second.desenhado && rt->second.fbo != destino.fbo;
++                if (deAlvo)
 +                {
 +                    tw = 1u << std::min<uint32_t>(bits(tex0[c], 26, 4), 10);
 +                    th = 1u << std::min<uint32_t>(bits(tex0[c], 30, 4), 10);
@@ -1060,11 +1095,17 @@ index 0000000..ad7d189
 +                    fn.Uniform2f(gl.uEscala, float(tw) / float(gl.larg), float(th) / float(gl.alt));
 +                    ++texturasDeAlvo;
 +                }
-+                else
-+                    fn.BindTexture(k::TEXTURE_2D, textura(tex0[c], tw, th));
++                // TEX1: MXL (niveis de mipmap), MMAG, MMIN (0 nearest, 1 linear, 2-5 com mipmap). PS2X_PROPRIO_MIP=0 desliga.
++                static const bool usaMip = [] { const char *v = std::getenv("PS2X_PROPRIO_MIP"); return !(v && *v == '0'); }();
++                const uint32_t mxl = bits(tex1[c], 2, 3), mmin = bits(tex1[c], 6, 3);
++                const bool mip = usaMip && mxl > 0 && mmin >= 2 && mmin <= 5 && !deAlvo;
++                if (!deAlvo)
++                    fn.BindTexture(k::TEXTURE_2D, textura(tex0[c], tw, th, mip ? std::min<uint32_t>(mxl, 6u) + 1u : 1u, mip1[c], mip2[c]));
 +                const bool lin = bits(tex1[c], 5, 1);
 +                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAG_FILTER, lin ? k::LINEAR : k::NEAREST);
-+                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER, lin ? k::LINEAR : k::NEAREST);
++                const GLenum filtros[6] = {k::NEAREST, k::LINEAR, k::NEAREST_MIPMAP_NEAREST, k::NEAREST_MIPMAP_LINEAR, k::LINEAR_MIPMAP_NEAREST,
++                                           k::LINEAR_MIPMAP_LINEAR};
++                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER, mip ? filtros[mmin] : (mmin == 1 || mmin == 4 || mmin == 5 ? k::LINEAR : k::NEAREST));
 +                const uint32_t wms = bits(clamp[c], 0, 2), wmt = bits(clamp[c], 2, 2);
 +                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_S, wms == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
 +                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_T, wmt == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
@@ -1134,7 +1175,7 @@ index 0000000..ad7d189
 +                ++trisOutroAlvo;
 +                return;
 +            }
-+            uint64_t ch[11];
++            uint64_t ch[13];
 +            chaveEstado(ch);
 +            if (lote.empty() || std::memcmp(ch, chaveLote, sizeof(ch)) != 0)
 +            {
@@ -1252,6 +1293,8 @@ index 0000000..ad7d189
 +            case ALPHA_1: case ALPHA_2: alpha[r - ALPHA_1] = v; break;
 +            case TEST_1: case TEST_2: test[r - TEST_1] = v; break;
 +            case FBA_1: case FBA_2: fba[r - FBA_1] = v; break;
++            case MIPTBP1_1: case MIPTBP1_2: mip1[r - MIPTBP1_1] = v; break;
++            case MIPTBP2_1: case MIPTBP2_2: mip2[r - MIPTBP2_1] = v; break;
 +            case FRAME_1: case FRAME_2: frame[r - FRAME_1] = v; break;
 +            case ZBUF_1: case ZBUF_2: zbuf[r - ZBUF_1] = v; break;
 +            case BITBLTBUF: bitblt = v; break;
