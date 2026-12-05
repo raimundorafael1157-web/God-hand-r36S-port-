@@ -48,3 +48,19 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
 - Mistura de ordem entre o que o nativo desenha e o que fica no GS (efeitos que leem o quadro anterior, RTTEX).
 - Texturas que vêm da VRAM de quadros anteriores ou de desenho na VRAM (render-to-texture).
 - O estado do VU1 depois de pular a conta (já visto no passo 3d: só os 4 últimos vértices importam no cd8f).
+
+## Resultados da etapa 2 (04–05/12; medido no PC, fora do jogo, quadro desenhado pela lista do field 4945 → FBP 0x70, comparado com o gsfield-4946)
+- Captura: `PS2X_VU1_SNAP` + `PS2X_VU1_SNAP_REGS=1` (registros G estado do GS, R registradores do VU1, K XGKICK), com
+  `PS2X_VU1_NATIVE=0 PS2X_GS_NATIVE_STRIP=0`. O quadro do jogo continua idêntico com a captura ligada.
+- A lista do field 4945 desenha o **próximo** quadro no buffer de trás (FBP 0x70); 0x0 e 0x70 são os dois buffers da tela.
+
+| variação (`renderiza`) | 0x70 × gsfield-4946: % dif / >16 / média |
+|---|---|
+| `RENDERIZA_SAIDA=tudo` (saída exata do VU1 em tudo: mede só o desenho) | 99,55 / 31,11 / 19,92 |
+| `RENDERIZA_CLIP=1` (conta própria no cd8f 20c0/2338/2378 e 4dfe/2cfd 520; o resto pela saída exata) | 99,55 / 31,34 / 19,98 |
+| `RENDERIZA_CLIP=1 RENDERIZA_358=1` | 99,66 / 59,47 / 64,51 (errado) |
+
+- Com a saída exata, a cena aparece inteira e no lugar. O que sobra é do desenho: personagens mais claros e granulados,
+  bordas serrilhadas, céu um pouco mais saturado (hipóteses: filtro/amostragem de textura, TFX, neblina, dithering).
+- A conta própria fica a 6,56 de média da saída exata (0,84% > 16): quase certa onde cobre.
+- A entrada 0x358 do cd8f (recorte) **não** é a mesma conta do 0x20C0: precisa ser transcrita do microcódigo.
