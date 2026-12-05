@@ -170,3 +170,24 @@ Rótulos: **medido**, **código**, **terceiros** (fonte externa), **hipótese**.
   `l3Chama` não tem acesso a ele. Nas filhas destas árvores um `jr` pelo despacho sai com pc != alvo.
 - **Próximo (hipótese):** medir no aparelho; depois reescrever à mão 12F750, 12ED60 e 151398 (registradores em
   variáveis locais, sem gravar pc a cada instrução), com as cópias como referência no teste diferencial.
+
+## Resultado no aparelho: pacote 0ba06943 (05/12; medido no R36H, janela a partir do field 4945)
+Base: renderizador próprio 3d65643 (igual ao d66dc272) + lotes 2 e 3. Rodadas de 55 s.
+
+| rodada | mudança | fields/s | ms/field | quadros/s | CPU MHz méd (mín) |
+|---|---|---|---|---|---|
+| N | controle (raster) | 2,42 | 413,8 | 1,26 | 1512 (1512) |
+| V | `PS2X_NATIVAS=1` | 2,23 | 447,7 | 1,05 | 1512 (1512) |
+| N2 | controle (A/A) | 2,35 | 425,6 | 1,10 | 1496 (1296) |
+| V2 | `PS2X_NATIVAS=1` (A/A) | 2,32 | 431,8 | 1,09 | 1435 (1248) |
+| VP | nativas + `PS2X_PROF=2` | 2,31 | 433,2 | 1,05 | 1420 (1248) |
+| PR | renderizador próprio | 3,49 | 286,4 | 1,50 | 1370 (1008) |
+| PRV | próprio + nativas | 3,51 | 285,3 | 1,39 | 1433 (1248) |
+
+- **Imagem:** 4945/4946 idênticos em V×N, PRV×PR, N×N2, V×V2 e VP×N. Linhas `[nativas]`: 26 cópias, 44 filhas, 41
+  funções ligadas; nenhuma auditoria nem erro.
+- **Funções nativas: sem ganho no aparelho** (V −8% contra N no par com a CPU no máximo; V2×N2 −1%).
+- **Despacho no ARM (VP):** ~103 mil chamadas/field a 224–238 ns ≈ 24 ms/field (~5,5%); agendador ~45 mil a
+  331–355 ns ≈ 15 ms/field. As nativas tiram ~9 mil chamadas (≈2 ms, <0,5%).
+- **Leitura:** reescrever função por função rende pouco enquanto GS/VU1 dominam. Com o próprio, o VU1 é ~25% da thread
+  (82–91 µs por chamada): próximo alvo é o VU1 nativo do cd8f:0x358 (`PS2X_VU1_NATIVE_358`).
