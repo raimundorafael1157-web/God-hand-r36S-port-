@@ -284,10 +284,10 @@ index 0b5e293..4bc2cea 100644
      std::vector<uint8_t> m_open;
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..cf1f65e
+index 0000000..7654582
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1309 @@
+@@ -0,0 +1,1347 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -1021,6 +1021,13 @@ index 0000000..cf1f65e
 +                    pendentes.erase(std::remove_if(pendentes.begin(), pendentes.end(), [&](const Pendente &p) { return p.fbp == it->first; }),
 +                                    pendentes.end());
 +                    ++motivosDesfeito[(uint64_t(it->first) << 32) | (uint64_t(psm) << 16) | (bp >> 5u)];
++                    static int detalhes = 0;
++                    if (detalhes < 12)
++                    {   // as primeiras vezes com tudo, para saber por que o caminho parcial nao serviu
++                        ++detalhes;
++                        std::fprintf(stderr, "[proprio] desfaz alvo 0x%x (psm 0x%x fbw %u p 0x%x..0x%x): escrita psm 0x%x bp 0x%x bw %u ret %u,%u %ux%u\n",
++                                     it->first, a.psm, a.fbw, a.p0, a.p1, psm, bp, bw, x, y, w, h);
++                    }
 +                    auto proximo = std::next(it);
 +                    desfazAlvo(it);
 +                    it = proximo;
@@ -1036,47 +1043,78 @@ index 0000000..cf1f65e
 +        // PS2X_PROPRIO_PARCIAL=0 desliga.
 +        bool parcialLigado = true;
 +        uint64_t alvosParciais = 0, paginasParciaisLidas = 0, paginasParciaisInteiras = 0;
++        uint64_t parcialRecusado[2]{}; // alvo de formato que nao sabe ler, escrita de formato invalido
 +        bool alvoParcial(Alvo &a, uint32_t fbp, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 +        {
-+            if (!parcialLigado || (bp & 31u) != 0u || a.fbw == 0u)
++            if (!parcialLigado || a.fbw == 0u)
 +                return false;
 +            const bool c16 = a.psm == 0x02 || a.psm == 0x0A;
 +            if (!(c16 || a.psm == 0x00 || a.psm == 0x01))
++            {
++                ++parcialRecusado[0];
 +                return false;
++            }
 +            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
 +            if (f.kind == GSSwizzle::Kind::Invalid)
++            {
++                ++parcialRecusado[1];
 +                return false;
-+            const uint32_t wpw = 1u << f.pageShiftX, wph = 1u << f.pageShiftY;
-+            const uint32_t wppr = (bw * 64u) >> f.pageShiftX;
-+            if (wppr == 0u || x + w > wppr * wpw)
-+                return false; // escrita mais larga que a linha de paginas: deixa o caminho geral
-+            const uint32_t tph = c16 ? 64u : 32u, W = std::min(gl.larg, a.fbw * 64u), H = gl.alt;
-+            const uint32_t c0 = x / wpw, c1 = (x + w - 1u) / wpw, l0 = y / wph, l1 = (y + h - 1u) / wph;
-+            bool tocou = false;
-+            for (uint32_t l = l0; l <= l1; ++l)
-+                for (uint32_t c = c0; c <= c1; ++c)
++            }
++            // Paginas que a escrita toca, pelo mesmo endereco que a escrita usa (vale para base fora do comeco da pagina
++            // e BW menor que uma pagina): uma amostra a cada 8 x 8 pixels (o menor bloco) e nas bordas.
++            static thread_local std::vector<uint32_t> tocadas;
++            tocadas.clear();
++            auto amostra = [&](uint32_t px, uint32_t py)
++            {
++                const uint32_t q = GSSwizzle::PixelIndex(f, bp, bw, px & 2047u, py & 2047u) >> f.pixelsPerPageShift;
++                if (std::find(tocadas.begin(), tocadas.end(), q) == tocadas.end())
++                    tocadas.push_back(q);
++            };
++            for (uint32_t yy = y;; yy += 8u)
++            {
++                const uint32_t py = std::min(yy, y + h - 1u);
++                for (uint32_t xx = x;; xx += 8u)
 +                {
-+                    const uint32_t q = (bp >> 5u) + l * wppr + c;
-+                    if (q < fbp)
-+                        continue;
-+                    const uint32_t rel = q - fbp, tx = (rel % a.fbw) * 64u, ty = (rel / a.fbw) * tph;
-+                    if (tx >= W || ty >= H)
-+                        continue; // pagina fora do que o FBO guarda
-+                    const uint32_t rw = std::min(64u, W - tx), rh = std::min(tph, H - ty);
-+                    const bool inteira = c * wpw >= x && (c + 1u) * wpw <= x + w && l * wph >= y && (l + 1u) * wph <= y + h;
-+                    if (!inteira && a.desenhado && a.sujo)
-+                    {
-+                        lePedacoAlvo(a, fbp, tx, ty, rw, rh);
-+                        invalidaTexturas(q, q + 1u);
-+                        ++paginasParciaisLidas;
-+                    }
-+                    else if (inteira)
-+                        ++paginasParciaisInteiras;
-+                    pendentes.push_back({fbp, tx, ty, rw, rh});
-+                    if (std::find(a.paginasVram.begin(), a.paginasVram.end(), q) == a.paginasVram.end())
-+                        a.paginasVram.push_back(q);
-+                    tocou = true;
++                    amostra(std::min(xx, x + w - 1u), py);
++                    if (xx >= x + w - 1u)
++                        break;
 +                }
++                if (yy >= y + h - 1u)
++                    break;
++            }
++            // Pagina coberta inteira (sem leitura): so quando a escrita comeca no comeco de pagina e a linha de paginas
++            // e inteira (a conta direta vale).
++            const uint32_t wpw = 1u << f.pageShiftX, wph = 1u << f.pageShiftY, wppr = (bw * 64u) >> f.pageShiftX;
++            const bool alinhada = (bp & 31u) == 0u && wppr != 0u;
++            const uint32_t tph = c16 ? 64u : 32u, W = std::min(gl.larg, a.fbw * 64u), H = gl.alt;
++            bool tocou = false;
++            for (const uint32_t q : tocadas)
++            {
++                if (q < fbp || q >= a.p1)
++                    continue;
++                const uint32_t rel = q - fbp, tx = (rel % a.fbw) * 64u, ty = (rel / a.fbw) * tph;
++                if (tx >= W || ty >= H)
++                    continue; // pagina fora do que o FBO guarda
++                const uint32_t rw = std::min(64u, W - tx), rh = std::min(tph, H - ty);
++                bool inteira = false;
++                if (alinhada && q >= (bp >> 5u))
++                {
++                    const uint32_t wr = q - (bp >> 5u), c = wr % wppr, l = wr / wppr;
++                    inteira = c * wpw >= x && (c + 1u) * wpw <= x + w && l * wph >= y && (l + 1u) * wph <= y + h;
++                }
++                if (!inteira && a.desenhado && a.sujo && !a.paginaVram(fbp, tx, ty))
++                {
++                    lePedacoAlvo(a, fbp, tx, ty, rw, rh);
++                    invalidaTexturas(q, q + 1u);
++                    ++paginasParciaisLidas;
++                }
++                else if (inteira)
++                    ++paginasParciaisInteiras;
++                pendentes.push_back({fbp, tx, ty, rw, rh});
++                if (std::find(a.paginasVram.begin(), a.paginasVram.end(), q) == a.paginasVram.end())
++                    a.paginasVram.push_back(q);
++                tocou = true;
++            }
 +            if (tocou)
 +                ++alvosParciais;
 +            return true;
@@ -3723,10 +3761,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..b188b3e
+index 0000000..8243ea4
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,533 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3874,11 +3912,12 @@ index 0000000..b188b3e
 +                     (unsigned long long)ultimo.pmode, (unsigned long long)ultimo.smode2, (unsigned long long)ultimo.dispfb1,
 +                     (unsigned long long)ultimo.display1, (unsigned long long)ultimo.dispfb2, (unsigned long long)ultimo.display2,
 +                     (unsigned long long)ultimo.bgcolor);
-+        if (gs.alvosParciais)
-+            std::fprintf(stderr, "[proprio] escritas parciais em alvos %llu (paginas lidas %llu, inteiras sem leitura %llu)\n",
++        if (gs.alvosParciais || gs.parcialRecusado[0] || gs.parcialRecusado[1])
++            std::fprintf(stderr, "[proprio] escritas parciais em alvos %llu (paginas lidas %llu, inteiras sem leitura %llu; recusadas: alvo %llu, escrita %llu)\n",
 +                         (unsigned long long)gs.alvosParciais, (unsigned long long)gs.paginasParciaisLidas,
-+                         (unsigned long long)gs.paginasParciaisInteiras);
-+        gs.alvosParciais = gs.paginasParciaisLidas = gs.paginasParciaisInteiras = 0;
++                         (unsigned long long)gs.paginasParciaisInteiras, (unsigned long long)gs.parcialRecusado[0],
++                         (unsigned long long)gs.parcialRecusado[1]);
++        gs.alvosParciais = gs.paginasParciaisLidas = gs.paginasParciaisInteiras = gs.parcialRecusado[0] = gs.parcialRecusado[1] = 0;
 +        if (!gs.motivosDesfeito.empty())
 +        {
 +            std::fprintf(stderr, "[proprio] alvos desfeitos por escrita (alvo:psm da escrita@pagina x vezes):");

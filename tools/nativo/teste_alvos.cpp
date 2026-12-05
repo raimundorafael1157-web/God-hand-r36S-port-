@@ -33,7 +33,12 @@ static void sprite(Gs &gs, uint32_t cor, uint32_t x0, uint32_t y0, uint32_t x1, 
     gs.descarrega();
 }
 
-static Resultado roda(Fn &fn, Programa &gl, bool parcial)
+struct Escrita
+{
+    uint32_t bp, bw, x, y, w, h;
+};
+
+static Resultado roda(Fn &fn, Programa &gl, bool parcial, const Escrita &e)
 {
     using namespace nativo;
     Gs gs(fn, gl);
@@ -52,9 +57,9 @@ static Resultado roda(Fn &fn, Programa &gl, bool parcial)
     sprite(gs, 0x7F102030u, 10, 90, 200, 140);
     // escrita PSMT4 em 0x16d*32, BW 2 (128 px = 1 pagina T4 por linha). Retangulo 0,0 128x160: a 1a pagina inteira
     // (0x16d), a 2a (0x16e) so as linhas 128..159
-    const uint32_t w = 128, h = 160;
-    gs.reg(BITBLTBUF, (uint64_t(0x16du * 32u) << 32) | (2ull << 48) | (0x14ull << 56));
-    gs.reg(TRXPOS, 0);
+    const uint32_t w = e.w, h = e.h;
+    gs.reg(BITBLTBUF, (uint64_t(e.bp) << 32) | (uint64_t(e.bw) << 48) | (0x14ull << 56));
+    gs.reg(TRXPOS, (uint64_t(e.x) << 32) | (uint64_t(e.y) << 48));
     gs.reg(TRXREG, uint64_t(w) | (uint64_t(h) << 32));
     gs.reg(TRXDIR, 0);
     std::vector<uint8_t> dados(w * h / 2);
@@ -85,10 +90,15 @@ int main()
     if (!eglInitialize(dpy, nullptr, nullptr))
         return std::fprintf(stderr, "sem EGL\n"), 1;
     eglBindAPI(EGL_OPENGL_ES_API);
-    const EGLint atrib[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+    const EGLint atrib[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
     EGLConfig cfg;
     EGLint n = 0;
-    eglChooseConfig(dpy, atrib, &cfg, 1, &n);
+    if (!eglChooseConfig(dpy, atrib, &cfg, 1, &n) || n == 0)
+    {
+        const EGLint atrib2[] = {EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+        if (!eglChooseConfig(dpy, atrib2, &cfg, 1, &n) || n == 0)
+            return std::fprintf(stderr, "sem config EGL\n"), 1;
+    }
     const EGLint ca[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
     EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ca);
     if (!eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
@@ -100,39 +110,45 @@ int main()
     Programa gl;
     if (!gl.cria(fn, 640, 512))
         return 1;
-    const Resultado velho = roda(fn, gl, false), novo = roda(fn, gl, true);
+    // a pagina 0x16d inteira + parte da 0x16e; base fora do comeco da pagina; BW 1 (meia pagina de T4 por linha)
+    const Escrita casos[] = {{0x16du * 32u, 2, 0, 0, 128, 160}, {0x16du * 32u + 4u, 2, 16, 8, 64, 40}, {0x16du * 32u, 1, 0, 0, 64, 64}};
     int falhas = 0;
-    std::printf("antigo: alvos %zu, desfeitos %llu | parcial: alvos %zu, desfeitos %llu, escritas parciais %llu\n", velho.alvos,
-                (unsigned long long)velho.desfeitos, novo.alvos, (unsigned long long)novo.desfeitos, (unsigned long long)novo.parciais);
-    if (novo.desfeitos != 0 || novo.parciais != 1)
-        ++falhas, std::printf("FALHA: o caminho parcial desfez o alvo ou nao passou por alvoParcial\n");
-    size_t dif = 0, primeiro = SIZE_MAX;
-    for (size_t i = 0; i < velho.vram.size(); ++i)
-        if (velho.vram[i] != novo.vram[i])
-        {
-            ++dif;
-            if (primeiro == SIZE_MAX)
-                primeiro = i;
-        }
-    std::printf("VRAM final: %zu bytes diferentes do caminho antigo", dif);
-    if (dif)
-        std::printf(" (primeiro em 0x%zx, pagina 0x%zx)", primeiro, primeiro / 8192);
-    std::printf("\n");
-    falhas += dif != 0;
-    // FBO na pagina 0x16d = os bytes da VRAM lidos como CT32 (alfa como o FBO guarda)
-    if (novo.fboPagina.size() == 64 * 32)
+    for (size_t i = 0; i < 3; ++i)
     {
-        int ruins = 0;
-        for (uint32_t y = 0; y < 32; ++y)
-            for (uint32_t x = 0; x < 64; ++x)
+        const Resultado velho = roda(fn, gl, false, casos[i]), novo = roda(fn, gl, true, casos[i]);
+        std::printf("caso %zu: ", i);
+        std::printf("antigo: alvos %zu, desfeitos %llu | parcial: alvos %zu, desfeitos %llu, escritas parciais %llu\n", velho.alvos,
+                    (unsigned long long)velho.desfeitos, novo.alvos, (unsigned long long)novo.desfeitos, (unsigned long long)novo.parciais);
+        if (novo.desfeitos != 0 || novo.parciais != 1)
+            ++falhas, std::printf("FALHA: o caminho parcial desfez o alvo ou nao passou por alvoParcial\n");
+        size_t dif = 0, primeiro = SIZE_MAX;
+        for (size_t i = 0; i < velho.vram.size(); ++i)
+            if (velho.vram[i] != novo.vram[i])
             {
-                const auto &f = GSSwizzle::GetFormat(0);
-                const auto loc = GSSwizzle::Locate(f, 0x160u * 32u, 4, 64 + x, 96 + y);
-                const uint32_t v = GSSwizzle::LoadAt(f, &novo.vram[loc.byte], loc.shift);
-                ruins += Gs::paraFbo(v) != novo.fboPagina[y * 64 + x];
+                ++dif;
+                if (primeiro == SIZE_MAX)
+                    primeiro = i;
             }
-        std::printf("FBO da pagina escrita: %d de 2048 pixels diferentes da VRAM lida em CT32\n", ruins);
-        falhas += ruins != 0;
+        std::printf("VRAM final: %zu bytes diferentes do caminho antigo", dif);
+        if (dif)
+            std::printf(" (primeiro em 0x%zx, pagina 0x%zx)", primeiro, primeiro / 8192);
+        std::printf("\n");
+        falhas += dif != 0;
+        // FBO na pagina 0x16d = os bytes da VRAM lidos como CT32 (alfa como o FBO guarda)
+        if (i == 0 && novo.fboPagina.size() == 64 * 32)
+        {
+            int ruins = 0;
+            for (uint32_t y = 0; y < 32; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                {
+                    const auto &f = GSSwizzle::GetFormat(0);
+                    const auto loc = GSSwizzle::Locate(f, 0x160u * 32u, 4, 64 + x, 96 + y);
+                    const uint32_t v = GSSwizzle::LoadAt(f, &novo.vram[loc.byte], loc.shift);
+                    ruins += Gs::paraFbo(v) != novo.fboPagina[y * 64 + x];
+                }
+            std::printf("FBO da pagina escrita: %d de 2048 pixels diferentes da VRAM lida em CT32\n", ruins);
+            falhas += ruins != 0;
+        }
     }
     std::printf(falhas ? "FALHOU\n" : "ok\n");
     return falhas ? 1 : 0;
