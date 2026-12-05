@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..e46f37b
+index 0000000..f20f242
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1103 @@
+@@ -0,0 +1,986 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -396,6 +396,11 @@ index 0000000..e46f37b
 +    };
 +
 +    inline uint32_t bits(uint64_t v, int lo, int n) { return static_cast<uint32_t>((v >> lo) & ((1ull << n) - 1ull)); }
++    inline void paginas(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, uint32_t &p0, uint32_t &p1);
++}
++#include "runtime/nativo/gs_proprio_tex.h"
++namespace nativo::proprio
++{
 +
 +    // O programa de desenho (um so, com uniformes por lote) e o buffer de vertices.
 +    struct Programa
@@ -403,6 +408,7 @@ index 0000000..e46f37b
 +        GLuint prog = 0, vbo = 0, vao = 0;
 +        GLint uTex = -1, uUsaTex = -1, uTfx = -1, uTcc = -1, uAtst = -1, uAref = -1, uFog = -1, uFogCol = -1, uTam = -1, uFst = -1,
 +              uEscala = -1, uAlvoTex = -1;
++        tex::Locais am; // amostragem (gs_proprio_tex.h)
 +        uint32_t larg = 640, alt = 512; // tamanho de todos os alvos (em pixels do GS)
 +
 +        bool cria(const Fn &fn, uint32_t w, uint32_t h)
@@ -418,17 +424,18 @@ index 0000000..e46f37b
 +void main(){ float w = aPos.w; gl_Position = vec4(aPos.x / uTela.x * 2.0 - w, aPos.y / uTela.y * 2.0 - w, aPos.z * 2.0 - w, w);
 +  vCor = aCor; vStq = aStq; vFog = aFog; })";
 +            // Fragmento: TFX (0 modulate, 1 decal, 2/3 highlight), TCC, teste de alfa (ATST), neblina. Alfa do GS: 0x80 = 1.
-+            const char *fs = R"(#version 300 es
++            const std::string fsTexto = std::string(R"(#version 300 es
 +precision highp float;
++precision highp int;
 +in vec4 vCor; in vec3 vStq; in float vFog;
 +uniform sampler2D uTex; uniform int uUsaTex, uTfx, uTcc, uAtst, uFst, uAlvoTex; uniform float uAref; uniform int uFog; uniform vec3 uFogCol; uniform vec2 uTam, uEscala;
 +out vec4 o;
++)") + tex::kGlslAmostra + R"(
 +void main(){
 +  vec4 c = vCor;
 +  if (uUsaTex != 0) {
-+    vec2 uv = (uFst != 0 ? vStq.xy / uTam : vStq.xy / vStq.z) * uEscala;
-+    vec4 t = texture(uTex, uv) * 255.0;
-+    if (uAlvoTex != 0) t.a = texture(uTex, uv).a * 128.0; // alvo desenhado: alfa guardado como a/128
++    vec2 uv = uFst != 0 ? vStq.xy / uTam : vStq.xy / vStq.z;
++    vec4 t = amostraGs(uv, uFst != 0 ? 1.0 : vStq.z); // escala do GS; alvo desenhado: alfa guardado como a/128
 +    if (uTfx == 0) { c.rgb = t.rgb * vCor.rgb / 128.0; c.a = uTcc != 0 ? t.a * vCor.a / 128.0 : vCor.a; }
 +    else if (uTfx == 1) { c.rgb = t.rgb; c.a = uTcc != 0 ? t.a : vCor.a; }
 +    else { c.rgb = t.rgb * vCor.rgb / 128.0 + vCor.a; c.a = uTcc != 0 ? (uTfx == 2 ? t.a + vCor.a : t.a) : vCor.a; }
@@ -443,6 +450,7 @@ index 0000000..e46f37b
 +  if (uFog != 0) c.rgb = mix(uFogCol, c.rgb, vFog / 255.0);
 +  o = vec4(c.rgb / 255.0, c.a / 128.0);
 +})";
++            const char *fs = fsTexto.c_str();
 +            auto compila = [&](GLenum tipo, const char *src) {
 +                GLuint s = fn.CreateShader(tipo);
 +                fn.ShaderSource(s, 1, &src, nullptr);
@@ -485,6 +493,7 @@ index 0000000..e46f37b
 +            uEscala = fn.GetUniformLocation(prog, "uEscala");
 +            uAlvoTex = fn.GetUniformLocation(prog, "uAlvoTex");
 +            fn.Uniform1i(uTex, 0);
++            am.pega(fn, prog);
 +            fn.GenVertexArrays(1, &vao);
 +            fn.BindVertexArray(vao);
 +            fn.GenBuffers(1, &vbo);
@@ -543,14 +552,8 @@ index 0000000..e46f37b
 +            bool desenhado = false;
 +        };
 +        std::map<uint32_t, Alvo> alvos;
-+        // Texturas decodificadas, guardadas ate um upload (ou um desenho num alvo) cair nas paginas delas.
-+        struct Tex
-+        {
-+            GLuint id = 0;
-+            uint64_t t0 = 0, texa = 0, m1 = 0, m2 = 0;
-+            uint32_t tw = 0, th = 0, p0 = 0, p1 = 0, c0 = 0, c1 = 0, niveis = 1;
-+        };
-+        std::unordered_map<uint64_t, Tex> texturas;
++        // Texturas (gs_proprio_tex.h): buffer de CLUT, indices + atlas de paletas, validadas pelas paginas que leem.
++        tex::Cache texturas{fn, vram};
 +        // Areas de upload que caem num alvo do mesmo formato: copiadas da VRAM espelho para o FBO antes do proximo desenho.
 +        struct Pendente
 +        {
@@ -564,7 +567,8 @@ index 0000000..e46f37b
 +        // Diagnostico: com rastro ligado, cada lote desenhado no FBP rastroFbp sai no stderr com o estado inteiro.
 +        bool rastro = false;
 +        uint32_t rastroFbp = 0;
-+        uint64_t decodificacoes = 0, alvosDesfeitos = 0, alvosAtualizados = 0, leiturasAlvo = 0;
++        uint64_t &decodificacoes = texturas.decodificacoes;
++        uint64_t alvosDesfeitos = 0, alvosAtualizados = 0, leiturasAlvo = 0;
 +        std::map<uint32_t, uint64_t> trisPorFbp;
 +        // lote atual (mesmo estado): triangulos acumulados
 +        std::vector<float> lote;
@@ -638,151 +642,21 @@ index 0000000..e46f37b
 +        }
 +
 +        // --- texturas ---
-+        void apagaTextura(Tex &t)
++        void invalidaTexturas(uint32_t p0, uint32_t p1) { texturas.invalida(p0, p1); }
++        void limpaTexturas() { texturas.limpa(); }
++        // TEX0/TEX2: o CLD pode carregar o buffer de CLUT agora, da VRAM espelho (os alvos desenhados nas paginas da
++        // CLUT vao antes para ela). O lote em andamento e desenhado antes, com a paleta de antes.
++        void escreveTex0(int i, uint64_t v, bool tex2)
 +        {
-+            if (t.id)
-+                fn.DeleteTextures(1, &t.id);
-+            t.id = 0;
-+        }
-+        void invalidaTexturas(uint32_t p0, uint32_t p1)
-+        {
-+            for (auto it = texturas.begin(); it != texturas.end();)
-+            {
-+                const Tex &t = it->second;
-+                if ((t.p0 < p1 && p0 < t.p1) || (t.c0 < p1 && p0 < t.c1))
-+                {
-+                    apagaTextura(it->second);
-+                    it = texturas.erase(it);
-+                }
-+                else
-+                    ++it;
-+            }
-+        }
-+        void limpaTexturas()
-+        {
-+            for (auto &[k, t] : texturas)
-+                apagaTextura(t);
-+            texturas.clear();
-+        }
-+
-+        // Decodifica a textura do TEX0 para RGBA (alfa ainda na escala do GS) e sobe para a GL; guardada pela chave.
-+        // niveis > 1: mipmaps (TEX1.MXL) com as bases do MIPTBP1/2; nivel n = tamanho >> n, mesma CLUT.
-+        GLuint textura(uint64_t t0, uint32_t &tw, uint32_t &th, uint32_t niveis = 1, uint64_t m1 = 0, uint64_t m2 = 0)
-+        {
-+            const uint64_t t0m = t0 & 0x1FFFFFFFFFFFFFFFull;
-+            if (niveis <= 1)
-+                m1 = m2 = 0;
-+            const uint32_t tbp = bits(t0, 0, 14), tbw = bits(t0, 14, 6), psm = bits(t0, 20, 6);
-+            tw = 1u << std::min<uint32_t>(bits(t0, 26, 4), 10);
-+            th = 1u << std::min<uint32_t>(bits(t0, 30, 4), 10);
-+            const uint32_t cbp = bits(t0, 37, 14), cpsm = bits(t0, 51, 4), csa = bits(t0, 56, 5);
-+            const bool p8 = psm == 0x13 || psm == 0x1B, p4 = psm == 0x14 || psm == 0x24 || psm == 0x2C;
-+            const bool usaTexa = !(p8 || p4) ? psm != 0x00 : cpsm != 0;
-+            const uint64_t ta = usaTexa ? texa : 0u;
-+            const uint64_t chave = (t0m * 0x9E3779B97F4A7C15ull ^ (ta + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full) +
-+                                   (m1 * 0x165667B19E3779F9ull ^ m2 * 0x27D4EB2F165667C5ull) + niveis;
-+            auto it = texturas.find(chave);
-+            if (it != texturas.end() && it->second.t0 == t0m && it->second.texa == ta && it->second.m1 == m1 && it->second.m2 == m2 &&
-+                it->second.niveis == niveis)
-+                return it->second.id;
-+            if (it != texturas.end())
-+            {
-+                apagaTextura(it->second);
-+                texturas.erase(it);
-+            }
-+            ++decodificacoes;
-+            std::vector<uint32_t> clut;
-+            if (p8 || p4)
-+            {
-+                const uint32_t n = p8 ? 256u : 16u;
-+                clut.resize(n);
-+                for (uint32_t i = 0; i < n; ++i)
-+                {
-+                    uint32_t x, y;
-+                    if (p8)
-+                    {
-+                        const uint32_t p = (i & 0xE7u) | ((i & 0x08u) << 1) | ((i & 0x10u) >> 1);
-+                        x = p & 15u;
-+                        y = p >> 4;
-+                    }
-+                    else
-+                    {   // CSM1, 4 bits: 8x2 por bloco de 16 cores; CSA escolhe o bloco
-+                        const uint32_t e = csa * 16u + i;
-+                        const uint32_t p = (e & 0xE7u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);
-+                        x = p & 15u;
-+                        y = p >> 4;
-+                        if (cpsm != 0)
-+                        {
-+                            x = (csa & 15u) * 8u % 16u + (i & 7u);
-+                            y = (csa / 2u) * 2u + (i >> 3);
-+                        }
-+                    }
-+                    const uint32_t c = le(cpsm, cbp, 1, x, y);
-+                    clut[i] = cpsm == 0 ? c : expande16(c);
-+                }
-+            }
-+            Tex t;
-+            t.t0 = t0m;
-+            t.texa = ta;
-+            t.m1 = m1;
-+            t.m2 = m2;
-+            t.tw = tw;
-+            t.th = th;
-+            if (p8 || p4)
-+            {
-+                t.c0 = cbp >> 5u;
-+                t.c1 = t.c0 + 1u;
-+            }
-+            fn.GenTextures(1, &t.id);
-+            fn.BindTexture(k::TEXTURE_2D, t.id);
-+            fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
-+            t.p0 = 0xFFFFFFFFu;
-+            t.p1 = 0u;
-+            std::vector<uint32_t> px;
-+            uint32_t feitos = 0;
-+            for (uint32_t n = 0; n < std::max<uint32_t>(1u, niveis); ++n)
-+            {
-+                uint32_t bp = tbp, bw = tbw;
-+                if (n > 0)
-+                {
-+                    const uint64_t m = n <= 3 ? m1 : m2;
-+                    const int sh = int((n - 1u) % 3u) * 20;
-+                    bp = bits(m, sh, 14);
-+                    bw = bits(m, sh + 14, 6);
-+                }
-+                const uint32_t lw = std::max<uint32_t>(1u, tw >> n), lh = std::max<uint32_t>(1u, th >> n);
-+                if (n > 0 && (bp == 0 || bw == 0))
-+                    break;
-+                uint32_t q0, q1;
-+                paginas(psm, bp, bw, lw, lh, q0, q1);
-+                t.p0 = std::min(t.p0, q0);
-+                t.p1 = std::max(t.p1, q1);
-+                px.assign(static_cast<size_t>(lw) * lh, 0u);
-+                for (uint32_t y = 0; y < lh; ++y)
-+                    for (uint32_t x = 0; x < lw; ++x)
-+                    {
-+                        const uint32_t v = le(psm, bp, bw, x, y);
-+                        uint32_t c;
-+                        if (p8 || p4)
-+                            c = clut[v & (clut.size() - 1u)];
-+                        else if (psm == 0x00)
-+                            c = v;
-+                        else if (psm == 0x01)
-+                        {
-+                            const bool aem = bits(texa, 15, 1);
-+                            c = (v & 0xFFFFFFu) | (((aem && (v & 0xFFFFFFu) == 0) ? 0u : bits(texa, 0, 8)) << 24);
-+                        }
-+                        else
-+                            c = expande16(v);
-+                        px[static_cast<size_t>(y) * lw + x] = c;
-+                    }
-+                fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(n), k::RGBA8, lw, lh, 0, k::RGBA, k::UNSIGNED_BYTE, px.data());
-+                ++feitos;
-+            }
-+            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, static_cast<GLint>(feitos - 1u));
-+            t.niveis = niveis;
-+            texturas[chave] = t;
-+            return t.id;
++            constexpr uint64_t mascaraTex2 = (0x3Full << 20) | (~0ull << 37);
++            tex0[i] = tex2 ? (tex0[i] & ~mascaraTex2) | (v & mascaraTex2) : v;
++            if (!texturas.clut.vaiCarregar(tex0[i]))
++                return;
++            descarrega();
++            uint32_t p0, p1;
++            tex::Clut::paginasCarga(tex0[i], texclut, p0, p1);
++            alvosParaVram(p0, p1);
++            texturas.clut.escreveTex0(tex0[i], texclut, vram);
 +        }
 +
 +        // --- alvos ---
@@ -856,7 +730,7 @@ index 0000000..e46f37b
 +                        v = ((v >> 3) & 31u) | (((v >> 11) & 31u) << 5) | (((v >> 19) & 31u) << 10) | ((v >> 31) ? 0x8000u : 0u);
 +                    escreve(c16 ? a.psm : a.psm == 0x01 ? 0x01u : 0x00u, fbp * 32u, a.fbw, x, y, v);
 +                }
-+            invalidaTexturas(a.p0, a.p1); // texturas decodificadas dessas paginas sao da VRAM de antes
++            invalidaTexturas(a.p0, a.p1); // a VRAM espelho dessas paginas mudou
 +            ++leiturasAlvo;
 +        }
 +        // Grava na VRAM espelho os alvos desenhados que cobrem [p0, p1).
@@ -1104,19 +978,27 @@ index 0000000..e46f37b
 +                    ++texturasDeAlvo;
 +                }
 +                // TEX1: MXL (niveis de mipmap), MMAG, MMIN (0 nearest, 1 linear, 2-5 com mipmap). PS2X_PROPRIO_MIP=0 desliga.
++                // PS2X_PROPRIO_LODGS=1: LOD do GS (TEX1 LCM/L/K e Q) em vez do da GPU (derivadas).
 +                static const bool usaMip = [] { const char *v = std::getenv("PS2X_PROPRIO_MIP"); return !(v && *v == '0'); }();
-+                const uint32_t mxl = bits(tex1[c], 2, 3), mmin = bits(tex1[c], 6, 3);
-+                const bool mip = usaMip && mxl > 0 && mmin >= 2 && mmin <= 5 && !deAlvo;
-+                if (!deAlvo)
-+                    fn.BindTexture(k::TEXTURE_2D, textura(tex0[c], tw, th, mip ? std::min<uint32_t>(mxl, 6u) + 1u : 1u, mip1[c], mip2[c]));
-+                const bool lin = bits(tex1[c], 5, 1);
-+                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAG_FILTER, lin ? k::LINEAR : k::NEAREST);
-+                const GLenum filtros[6] = {k::NEAREST, k::LINEAR, k::NEAREST_MIPMAP_NEAREST, k::NEAREST_MIPMAP_LINEAR, k::LINEAR_MIPMAP_NEAREST,
-+                                           k::LINEAR_MIPMAP_LINEAR};
-+                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER, mip ? filtros[mmin] : (mmin == 1 || mmin == 4 || mmin == 5 ? k::LINEAR : k::NEAREST));
-+                const uint32_t wms = bits(clamp[c], 0, 2), wmt = bits(clamp[c], 2, 2);
-+                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_S, wms == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
-+                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_T, wmt == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
++                static const bool lodGs = [] { const char *v = std::getenv("PS2X_PROPRIO_LODGS"); return v && *v == '1'; }();
++                if (deAlvo)
++                {
++                    const uint32_t mmin = bits(tex1[c], 6, 3);
++                    const bool lin = bits(tex1[c], 5, 1);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAG_FILTER, lin ? k::LINEAR : k::NEAREST);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER, mmin == 1 || mmin == 4 || mmin == 5 ? k::LINEAR : k::NEAREST);
++                    const uint32_t wms = bits(clamp[c], 0, 2), wmt = bits(clamp[c], 2, 2);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_S, wms == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_T, wmt == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
++                    fn.Uniform1i(gl.am.uModo, 2);
++                    fn.Uniform2f(gl.am.uTexTam, float(tw), float(th));
++                }
++                else
++                {
++                    const tex::Ligada r = texturas.prepara(gl.am, tex0[c], texa, tex1[c], clamp[c], mip1[c], mip2[c], usaMip, lodGs);
++                    tw = r.tw;
++                    th = r.th;
++                }
 +                fn.Uniform2f(gl.uTam, float(tw) * 16.0f, float(th) * 16.0f);
 +                fn.Uniform1i(gl.uTfx, bits(tex0[c], 35, 2));
 +                fn.Uniform1i(gl.uTcc, bits(tex0[c], 34, 1));
@@ -1321,7 +1203,8 @@ index 0000000..e46f37b
 +            case XYZF3: vertice(v, true, false); break;
 +            case XYZ2: vertice(v, false, true); break;
 +            case XYZ3: vertice(v, false, false); break;
-+            case TEX0_1: case TEX0_2: tex0[r - TEX0_1] = v; break;
++            case TEX0_1: case TEX0_2: escreveTex0(r - TEX0_1, v, false); break;
++            case TEX2_1: case TEX2_2: escreveTex0(r - TEX2_1, v, true); break;
 +            case CLAMP_1: case CLAMP_2: clamp[r - CLAMP_1] = v; break;
 +            case TEX1_1: case TEX1_2: tex1[r - TEX1_1] = v; break;
 +            case XYOFFSET_1: case XYOFFSET_2: xyoff[r - XYOFFSET_1] = v; break;
@@ -1355,6 +1238,628 @@ index 0000000..e46f37b
 +        gs.fonteImagem = p;
 +        leGifPalavras([&](uint32_t q) { uint32_t w; std::memcpy(&w, p + static_cast<size_t>(q) * 4u, 4); return w; }, 0u, bytes / 16u, gs, e);
 +    }
++}
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+new file mode 100644
+index 0000000..7855094
+--- /dev/null
++++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+@@ -0,0 +1,616 @@
++#pragma once
++// Texturas do renderizador proprio (gs_proprio.h inclui este cabecalho antes do struct Gs; usa Fn, k, bits e paginas
++// de la). O que muda em relacao ao Gs::textura antigo:
++//   - buffer de CLUT emulado (512 x 16 bits), carregado na escrita do TEX0/TEX2 pelas regras do CLD (0 nao carrega,
++//     1 carrega, 2/3 carregam e guardam CBP0/CBP1, 4/5 carregam se o CBP mudou), como o GS do runtime
++//     (gs_cpu_backend.cpp LoadClut/LookupCLUT), e nao lido da VRAM na hora do desenho;
++//   - texturas de indices (PSMT8/T4/8H/4HL/4HH) decodificadas uma vez para R8, sem depender da paleta: a paleta vira
++//     uma linha de um atlas RGBA8 256 x kLinhas, achada pelo conteudo (hash das 256 cores ja com a TEXA);
++//   - textura guardada pelo lugar (TBP, TBW, PSM, tamanho, mips) e validada pela geracao das paginas que ela le; se as
++//     paginas mudaram, decodifica de novo e so sobe para a GL se o conteudo (hash) mudou;
++//   - amostragem no shader (kGlslAmostra): REPEAT, CLAMP, REGION_CLAMP, REGION_REPEAT, filtro bilinear manual para
++//     indices, mipmaps (MXL, MIPTBP1/2) com LOD do GS (TEX1 LCM/L/K) ou da GPU, e o modo de alvo desenhado (RTT).
++// Paletas guardam o alfa na escala do GS (0..0x80, ate 0xFF), como as texturas diretas.
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++
++namespace nativo::proprio::tex
++{
++    namespace kt
++    {
++        constexpr GLenum R8 = 0x8229, RED = 0x1903, TEXTURE1 = 0x84C1;
++    }
++
++    inline uint64_t mistura(uint64_t h, uint64_t v)
++    {
++        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++        return h * 0xC2B2AE3D27D4EB4Full;
++    }
++    inline uint64_t hashBytes(const void *p, size_t n)
++    {
++        const uint8_t *b = static_cast<const uint8_t *>(p);
++        uint64_t h = 0xCBF29CE484222325ull ^ n;
++        size_t i = 0;
++        for (; i + 8 <= n; i += 8)
++        {
++            uint64_t v;
++            std::memcpy(&v, b + i, 8);
++            h = mistura(h, v);
++        }
++        for (; i < n; ++i)
++            h = mistura(h, b[i]);
++        return h;
++    }
++
++    inline bool indice4(uint32_t psm) { return psm == 0x14 || psm == 0x24 || psm == 0x2C; }
++    inline bool indice8(uint32_t psm) { return psm == 0x13 || psm == 0x1B; }
++    inline bool indexado(uint32_t psm) { return indice4(psm) || indice8(psm); }
++    inline bool clut16(uint32_t cpsm) { return cpsm == 0x02 || cpsm == 0x0A; }
++    inline bool clut32(uint32_t cpsm) { return cpsm == 0x00 || cpsm == 0x01; }
++
++    // cor 32 bits do GS (alfa 0..0xFF na escala do GS) pela TEXA, como applyTexa do runtime
++    inline uint32_t aplicaTexa(uint64_t texa, uint32_t psm, uint32_t c)
++    {
++        if (psm == 0x00)
++            return c;
++        const bool aem = bits(texa, 15, 1), zero = (c & 0xFFFFFFu) == 0u;
++        uint32_t a = c >> 24;
++        if (psm == 0x01)
++            a = (aem && zero) ? 0u : bits(texa, 0, 8);
++        else if (clut16(psm))
++            a = (a & 0x80u) ? bits(texa, 32, 8) : ((aem && zero) ? 0u : bits(texa, 0, 8));
++        return (c & 0xFFFFFFu) | (a << 24);
++    }
++    inline uint32_t de5551(uint32_t v)
++    {
++        return ((v & 31u) << 3) | (((v >> 5) & 31u) << 11) | (((v >> 10) & 31u) << 19) | ((v & 0x8000u) ? 0x80000000u : 0u);
++    }
++
++    inline uint32_t leVram(const std::vector<uint8_t> &vram, uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y)
++    {
++        const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
++        if (f.kind == GSSwizzle::Kind::Invalid)
++            return 0;
++        const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
++        return GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
++    }
++
++    // O buffer de CLUT do GS.
++    struct Clut
++    {
++        uint16_t buf[512]{};
++        uint32_t cbp0 = 0, cbp1 = 0;
++        uint64_t versao = 1;   // muda quando o conteudo muda
++        uint64_t cargas = 0;   // cargas feitas (estatistica)
++
++        // O TEX0 (ou TEX0 com os campos do TEX2) pede carga? Nao muda nada.
++        bool vaiCarregar(uint64_t t0) const
++        {
++            if (!indexado(bits(t0, 20, 6)))
++                return false;
++            const uint32_t cld = bits(t0, 61, 3), cbp = bits(t0, 37, 14);
++            return cld == 1 || cld == 2 || cld == 3 || (cld == 4 && cbp != cbp0) || (cld == 5 && cbp != cbp1);
++        }
++        // Paginas da VRAM que a carga le (para o Gs gravar antes os alvos desenhados nelas).
++        static void paginasCarga(uint64_t t0, uint64_t texclut, uint32_t &p0, uint32_t &p1)
++        {
++            const uint32_t cbp = bits(t0, 37, 14), cpsm = bits(t0, 51, 4), csm = bits(t0, 55, 1);
++            if (csm == 0)
++                paginas(cpsm, cbp, 1, 16, 16, p0, p1);
++            else
++            {
++                const uint32_t cbw = std::max<uint32_t>(1u, bits(texclut, 0, 6));
++                paginas(cpsm, cbp, cbw, bits(texclut, 6, 6) * 16u + 256u, bits(texclut, 12, 10) + 1u, p0, p1);
++            }
++        }
++        // Escrita do TEX0/TEX2: aplica o CLD (guarda CBP0/CBP1) e carrega da VRAM se for o caso. true = carregou.
++        bool escreveTex0(uint64_t t0, uint64_t texclut, const std::vector<uint8_t> &vram)
++        {
++            if (!vaiCarregar(t0))
++                return false;
++            const uint32_t cld = bits(t0, 61, 3), cbp = bits(t0, 37, 14);
++            if (cld == 2 || cld == 4)
++                cbp0 = cbp;
++            else if (cld == 3 || cld == 5)
++                cbp1 = cbp;
++            carrega(t0, texclut, vram);
++            return true;
++        }
++        // LoadClutUnlocked do runtime.
++        void carrega(uint64_t t0, uint64_t texclut, const std::vector<uint8_t> &vram)
++        {
++            const uint32_t psm = bits(t0, 20, 6), cbp = bits(t0, 37, 14), cpsm = bits(t0, 51, 4), csm = bits(t0, 55, 1),
++                           csa = bits(t0, 56, 5);
++            const bool c16 = clut16(cpsm), c32 = clut32(cpsm), p4 = indice4(psm);
++            if (!c16 && !c32)
++                return;
++            ++cargas;
++            uint16_t velho[512];
++            std::memcpy(velho, buf, sizeof(buf));
++            const uint32_t n = p4 ? 16u : 256u;
++            const uint32_t base = (csa & (c16 ? 0x1Fu : 0x0Fu)) << 4;
++            const bool sufixo = csm == 0 && c32 && !p4; // CT32 CSM1 8 bits: carrega de CSA*16 ate 255 nas mesmas posicoes
++            for (uint32_t e = sufixo ? base : 0u; e < n; ++e)
++            {
++                uint32_t x, y, bw = 1;
++                if (csm == 0)
++                {
++                    const uint32_t s = (e & ~0x18u) | ((e & 0x08u) << 1) | ((e & 0x10u) >> 1);
++                    x = s & 15u;
++                    y = s >> 4;
++                }
++                else
++                {
++                    bw = std::max<uint32_t>(1u, bits(texclut, 0, 6));
++                    x = bits(texclut, 6, 6) * 16u + e;
++                    y = bits(texclut, 12, 10);
++                }
++                const uint32_t v = leVram(vram, cpsm, cbp, bw, x, y);
++                const uint32_t d = (sufixo ? e : base + e) & (c16 ? 0x1FFu : 0xFFu);
++                if (c16)
++                    buf[d] = static_cast<uint16_t>(v);
++                else
++                {
++                    buf[d] = static_cast<uint16_t>(v & 0xFFFFu);
++                    buf[d + 256u] = static_cast<uint16_t>(v >> 16);
++                }
++            }
++            if (std::memcmp(velho, buf, sizeof(buf)) != 0)
++                ++versao;
++        }
++        // Cor de um indice (LookupCLUT do runtime), ja com a TEXA.
++        uint32_t cor(uint32_t psm, uint32_t cpsm, uint32_t csm, uint32_t csa, uint32_t i, uint64_t texa) const
++        {
++            const bool c16 = clut16(cpsm);
++            const uint32_t base = (csa & (c16 ? 0x1Fu : 0x0Fu)) << 4;
++            const uint32_t s = indice4(psm) ? (i & 15u) : (i & 0xFFu);
++            uint32_t ci = (base + s) & (c16 ? 0x1FFu : 0xFFu);
++            if (!c16 && csm == 0 && indice8(psm))
++                ci = std::min<uint32_t>((s & 0xF0u) + base, 240u) + (s & 15u);
++            if (c16)
++                return aplicaTexa(texa, cpsm, de5551(buf[ci]));
++            const uint32_t raw = uint32_t(buf[ci]) | (uint32_t(buf[ci + 256u]) << 16);
++            if (cpsm == 0x01)
++                return aplicaTexa(texa, 0x01, raw & 0xFFFFFFu);
++            if (cpsm == 0x00)
++                return raw;
++            return 0xFFFF00FFu;
++        }
++    };
++
++    // Uniformes da amostragem (no programa de desenho).
++    struct Locais
++    {
++        GLint uPal = -1, uModo = -1, uLinhaPal = -1, uWms = -1, uWmt = -1, uMag = -1, uMin = -1, uNiveis = -1, uTexTam = -1,
++              uRegU = -1, uRegV = -1, uLod = -1, uLodK = -1, uLodL = -1;
++        void pega(const Fn &fn, GLuint prog)
++        {
++            uPal = fn.GetUniformLocation(prog, "uPal");
++            uModo = fn.GetUniformLocation(prog, "uModo");
++            uLinhaPal = fn.GetUniformLocation(prog, "uLinhaPal");
++            uWms = fn.GetUniformLocation(prog, "uWms");
++            uWmt = fn.GetUniformLocation(prog, "uWmt");
++            uMag = fn.GetUniformLocation(prog, "uMag");
++            uMin = fn.GetUniformLocation(prog, "uMin");
++            uNiveis = fn.GetUniformLocation(prog, "uNiveis");
++            uTexTam = fn.GetUniformLocation(prog, "uTexTam");
++            uRegU = fn.GetUniformLocation(prog, "uRegU");
++            uRegV = fn.GetUniformLocation(prog, "uRegV");
++            uLod = fn.GetUniformLocation(prog, "uLod");
++            uLodK = fn.GetUniformLocation(prog, "uLodK");
++            uLodL = fn.GetUniformLocation(prog, "uLodL");
++            fn.Uniform1i(uPal, 1);
++        }
++    };
++
++    // GLSL da amostragem: vai no shader de fragmento antes do main. amostraGs(uv, q) devolve a cor do texel na escala
++    // 0..255 do GS (alfa do GS: 0x80 = 1). uv: normalizado (s/q, t/q ou UV/tamanho), q: o Q do GS (1 com FST).
++    // uModo: 0 direta (RGBA8), 1 indices (R8) + linha uLinhaPal do atlas uPal, 2 alvo desenhado (uEscala; alfa a/128).
++    // uLod: 0 LOD da GPU (derivadas), 1 LOD do GS (TEX1: LCM=1 -> K; senao log2(1/Q)*2^L + K).
++    constexpr const char *kGlslAmostra = R"(
++uniform sampler2D uPal;
++uniform int uModo, uLinhaPal, uWms, uWmt, uMag, uMin, uNiveis, uLod, uLodL;
++uniform float uLodK;
++uniform vec2 uTexTam, uRegU, uRegV;
++// texel 0..1 -> inteiro 0..255: x*255 pode sair 254.99 (no llvmpipe ate 0,06 abaixo) e o floor do main tiraria 1
++vec4 escalaGs(vec4 t) { return floor(t * 255.0 + 0.5); }
++int envolveGs(int c, int tam, int modo, vec2 reg) {
++  if (modo == 0) return c & (tam - 1);
++  if (modo == 1) return clamp(c, 0, tam - 1);
++  if (modo == 2) return clamp(c, int(reg.x), int(reg.y));
++  return (c & int(reg.x)) | int(reg.y);
++}
++vec4 texelGs(ivec2 p, int n) {
++  ivec2 tam = max(ivec2(uTexTam) >> n, ivec2(1));
++  p = ivec2(envolveGs(p.x, tam.x, uWms, uRegU), envolveGs(p.y, tam.y, uWmt, uRegV));
++  p = clamp(p, ivec2(0), tam - 1);
++  if (uModo == 1) {
++    int i = int(texelFetch(uTex, p, n).r * 255.0 + 0.5);
++    return escalaGs(texelFetch(uPal, ivec2(i, uLinhaPal), 0));
++  }
++  return escalaGs(texelFetch(uTex, p, n));
++}
++vec4 nivelGs(vec2 uv, int n, bool lin) {
++  vec2 tam = vec2(max(ivec2(uTexTam) >> n, ivec2(1)));
++  vec2 c = uv * tam;
++  if (!lin) return texelGs(ivec2(floor(c)), n);
++  c -= 0.5;
++  vec2 b = floor(c), f = c - b;
++  ivec2 i = ivec2(b);
++  vec4 a0 = mix(texelGs(i, n), texelGs(i + ivec2(1, 0), n), f.x);
++  vec4 a1 = mix(texelGs(i + ivec2(0, 1), n), texelGs(i + ivec2(1, 1), n), f.x);
++  return mix(a0, a1, f.y);
++}
++vec4 amostraGs(vec2 uv, float q) {
++  vec2 dx = dFdx(uv * uTexTam), dy = dFdy(uv * uTexTam);
++  if (uAlvoTex != 0) {
++    vec4 t = texture(uTex, uv * uEscala);
++    return vec4(escalaGs(t).rgb, floor(t.a * 128.0 + 0.5));
++  }
++  float lod = uLod != 0 ? (uLodL < 0 ? uLodK : log2(1.0 / max(abs(q), 1e-30)) * exp2(float(uLodL)) + uLodK)
++                        : 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-30));
++  if (uModo == 0 && uWms < 2 && uWmt < 2)
++    return escalaGs(textureLod(uTex, uv, max(lod, 0.0)));
++  if (lod <= 0.0 || uMin < 2 || uNiveis <= 1) {
++    bool lin = lod <= 0.0 ? uMag != 0 : (uMin == 1 || uMin == 4 || uMin == 5);
++    return nivelGs(uv, 0, lin);
++  }
++  float l = min(lod, float(uNiveis - 1));
++  bool lin = uMin >= 4;
++  if (uMin == 2 || uMin == 4) return nivelGs(uv, int(floor(l + 0.5)), lin);
++  int n0 = int(floor(l));
++  return mix(nivelGs(uv, n0, lin), nivelGs(uv, min(n0 + 1, uNiveis - 1), lin), l - float(n0));
++}
++)";
++
++    // Resultado de prepara(): o que foi ligado.
++    struct Ligada
++    {
++        GLuint id = 0;
++        uint32_t tw = 0, th = 0, linhaPaleta = 0, niveis = 1;
++        int modo = 0; // 0 direta, 1 indices + paleta
++    };
++
++    struct Cache
++    {
++        const Fn &fn;
++        const std::vector<uint8_t> &vram;
++        Clut clut;
++        static constexpr uint32_t kPaginas = GSSwizzle::kMemorySize / 8192u; // 512
++        static constexpr uint32_t kLinhas = 512;                              // linhas do atlas de paletas
++        static constexpr size_t kMaxTexturas = 1536;
++        uint32_t geracao[kPaginas]{};
++
++        struct Entrada
++        {
++            GLuint id = 0;
++            uint32_t tw = 0, th = 0, niveis = 1, p0 = 0, p1 = 0;
++            uint64_t gens = 0, conteudo = 0, uso = 0;
++            bool indices = false;
++        };
++        std::unordered_map<uint64_t, Entrada> mapa;
++        // atlas de paletas
++        GLuint atlas = 0;
++        struct Linha
++        {
++            uint64_t hash = 0, uso = 0;
++            bool usada = false;
++        };
++        std::vector<Linha> linhas = std::vector<Linha>(kLinhas);
++        std::unordered_map<uint64_t, uint32_t> linhaDoHash;
++        uint64_t ultimaChavePal = 0, relogio = 0;
++        uint32_t ultimaLinha = 0;
++        bool temUltima = false;
++        // estatisticas
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0;
++        std::vector<uint32_t> px;
++        std::vector<uint8_t> ix;
++
++        Cache(const Fn &f, const std::vector<uint8_t> &v) : fn(f), vram(v) {}
++
++        size_t size() const { return mapa.size(); }
++
++        // As paginas [p0, p1) da VRAM mudaram (upload, primeiro desenho num alvo, alvo gravado de volta, copia).
++        void invalida(uint32_t p0, uint32_t p1)
++        {
++            if (p1 <= p0)
++                return;
++            if (p1 - p0 >= kPaginas)
++            {
++                for (uint32_t &g : geracao)
++                    ++g;
++                return;
++            }
++            for (uint32_t p = p0; p < p1; ++p)
++                ++geracao[p % kPaginas];
++        }
++        void limpa()
++        {
++            for (auto &[ch, e] : mapa)
++                if (e.id)
++                    fn.DeleteTextures(1, &e.id);
++            mapa.clear();
++            if (atlas)
++                fn.DeleteTextures(1, &atlas);
++            atlas = 0;
++            linhaDoHash.clear();
++            linhas.assign(kLinhas, Linha{});
++            temUltima = false;
++        }
++        uint64_t somaGens(uint32_t p0, uint32_t p1) const
++        {
++            uint64_t s = 0;
++            for (uint32_t p = p0; p < p1 && p < p0 + kPaginas; ++p)
++                s += uint64_t(geracao[p % kPaginas]) * (p - p0 + 1u);
++            return s;
++        }
++
++        // Linha do atlas com a paleta do TEX0 atual (buffer de CLUT + CSA + TEXA). Achada pelo conteudo.
++        uint32_t linhaPaleta(uint64_t t0, uint64_t texa)
++        {
++            const uint32_t psm = bits(t0, 20, 6), cpsm = bits(t0, 51, 4), csm = bits(t0, 55, 1), csa = bits(t0, 56, 5);
++            const uint64_t ta = clut32(cpsm) && cpsm == 0x00 ? 0u : (texa & 0xFF000080FFull);
++            uint64_t chave = mistura(mistura(mistura(clut.versao, psm | (cpsm << 8) | (csm << 12) | (csa << 16)), ta), 0x5A);
++            if (temUltima && chave == ultimaChavePal)
++            {
++                linhas[ultimaLinha].uso = ++relogio;
++                return ultimaLinha;
++            }
++            uint32_t cores[256];
++            const uint32_t n = indice4(psm) ? 16u : 256u;
++            for (uint32_t i = 0; i < 256; ++i)
++                cores[i] = i < n ? clut.cor(psm, cpsm, csm, csa, i, texa) : 0u;
++            const uint64_t h = hashBytes(cores, sizeof(cores));
++            uint32_t linha;
++            auto it = linhaDoHash.find(h);
++            if (it != linhaDoHash.end())
++                linha = it->second;
++            else
++            {
++                if (!atlas)
++                {
++                    fn.GenTextures(1, &atlas);
++                    fn.BindTexture(k::TEXTURE_2D, atlas);
++                    std::vector<uint32_t> zero(256u * kLinhas, 0u);
++                    fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
++                    fn.TexImage2D(k::TEXTURE_2D, 0, k::RGBA8, 256, kLinhas, 0, k::RGBA, k::UNSIGNED_BYTE, zero.data());
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER, k::NEAREST);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAG_FILTER, k::NEAREST);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, 0);
++                }
++                // livre, ou a usada ha mais tempo
++                linha = 0;
++                uint64_t menor = ~0ull;
++                for (uint32_t l = 0; l < kLinhas; ++l)
++                {
++                    if (!linhas[l].usada)
++                    {
++                        linha = l;
++                        break;
++                    }
++                    if (linhas[l].uso < menor)
++                    {
++                        menor = linhas[l].uso;
++                        linha = l;
++                    }
++                }
++                if (linhas[linha].usada)
++                {
++                    linhaDoHash.erase(linhas[linha].hash);
++                    ++paletasTrocadas;
++                }
++                linhas[linha].usada = true;
++                linhas[linha].hash = h;
++                linhaDoHash[h] = linha;
++                fn.BindTexture(k::TEXTURE_2D, atlas);
++                fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
++                fn.TexSubImage2D(k::TEXTURE_2D, 0, 0, static_cast<GLint>(linha), 256, 1, k::RGBA, k::UNSIGNED_BYTE, cores);
++                ++paletasNovas;
++            }
++            linhas[linha].uso = ++relogio;
++            ultimaChavePal = chave;
++            ultimaLinha = linha;
++            temUltima = true;
++            return linha;
++        }
++
++        // Decodifica um nivel: indices (1 byte por texel) ou cores (RGBA, alfa do GS) com a TEXA.
++        void decodificaNivel(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t lw, uint32_t lh, uint64_t texa, bool indices)
++        {
++            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
++            if (indices)
++                ix.assign(static_cast<size_t>(lw) * lh, 0u);
++            else
++                px.assign(static_cast<size_t>(lw) * lh, 0u);
++            if (f.kind == GSSwizzle::Kind::Invalid)
++                return;
++            for (uint32_t y = 0; y < lh; ++y)
++                for (uint32_t x = 0; x < lw; ++x)
++                {
++                    const auto loc = GSSwizzle::Locate(f, bp, bw, x & 2047u, y & 2047u);
++                    const uint32_t v = GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
++                    const size_t o = static_cast<size_t>(y) * lw + x;
++                    if (indices)
++                        ix[o] = static_cast<uint8_t>(v);
++                    else if (psm == 0x00)
++                        px[o] = v;
++                    else if (psm == 0x01)
++                        px[o] = aplicaTexa(texa, 0x01, v & 0xFFFFFFu);
++                    else
++                        px[o] = aplicaTexa(texa, psm, de5551(v));
++                }
++        }
++
++        // A textura do TEX0 (com mipmaps se niveis > 1), validada pelas paginas; sobe para a GL so se o conteudo mudou.
++        // Liga a textura na unidade 0 e o atlas na unidade 1 (quando indexada). Deixa a unidade 0 ativa.
++        Ligada textura(uint64_t t0, uint64_t texa, uint32_t niveis, uint64_t m1, uint64_t m2)
++        {
++            Ligada r;
++            const uint32_t tbp = bits(t0, 0, 14), tbw = bits(t0, 14, 6), psm = bits(t0, 20, 6);
++            r.tw = 1u << std::min<uint32_t>(bits(t0, 26, 4), 10);
++            r.th = 1u << std::min<uint32_t>(bits(t0, 30, 4), 10);
++            const bool ind = indexado(psm);
++            if (niveis <= 1)
++            {
++                niveis = 1;
++                m1 = m2 = 0;
++            }
++            const uint64_t ta = (ind || psm == 0x00) ? 0u : (texa & 0xFF000080FFull);
++            uint64_t chave = mistura(mistura(mistura(mistura(tbp | (uint64_t(tbw) << 14) | (uint64_t(psm) << 20) |
++                                                                 (uint64_t(bits(t0, 26, 8)) << 26) | (uint64_t(niveis) << 34),
++                                                             ta),
++                                                     m1),
++                                             m2),
++                                     0x7E);
++            // paginas lidas (todos os niveis)
++            uint32_t p0 = 0xFFFFFFFFu, p1 = 0;
++            uint32_t bps[8], bws[8], n = 0;
++            for (; n < niveis && n < 7; ++n)
++            {
++                uint32_t bp = tbp, bw = tbw;
++                if (n > 0)
++                {
++                    const uint64_t m = n <= 3 ? m1 : m2;
++                    const int sh = int((n - 1u) % 3u) * 20;
++                    bp = bits(m, sh, 14);
++                    bw = bits(m, sh + 14, 6);
++                    if (bp == 0 || bw == 0)
++                        break;
++                }
++                bps[n] = bp;
++                bws[n] = bw;
++                uint32_t q0, q1;
++                paginas(psm, bp, bw, std::max<uint32_t>(1u, r.tw >> n), std::max<uint32_t>(1u, r.th >> n), q0, q1);
++                p0 = std::min(p0, q0);
++                p1 = std::max(p1, q1);
++            }
++            const uint32_t feitos = std::max<uint32_t>(1u, n);
++            const uint64_t gens = somaGens(p0, p1);
++            Entrada &e = mapa[chave];
++            e.uso = ++relogio;
++            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
++            {
++                ++decodificacoes;
++                uint64_t h = 0x1234;
++                std::vector<std::vector<uint8_t>> niv(feitos);
++                for (uint32_t l = 0; l < feitos; ++l)
++                {
++                    const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
++                    decodificaNivel(psm, bps[l], bws[l], lw, lh, texa, ind);
++                    if (ind)
++                        niv[l].assign(ix.begin(), ix.end());
++                    else
++                        niv[l].assign(reinterpret_cast<const uint8_t *>(px.data()), reinterpret_cast<const uint8_t *>(px.data() + px.size()));
++                    h = mistura(h, hashBytes(niv[l].data(), niv[l].size()));
++                }
++                if (e.id && e.conteudo == h && e.niveis == feitos)
++                    ++iguais;
++                else
++                {
++                    if (!e.id)
++                        fn.GenTextures(1, &e.id);
++                    fn.BindTexture(k::TEXTURE_2D, e.id);
++                    fn.PixelStorei(k::UNPACK_ALIGNMENT, 1);
++                    for (uint32_t l = 0; l < feitos; ++l)
++                    {
++                        const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
++                        if (ind)
++                            fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), kt::R8, lw, lh, 0, kt::RED, k::UNSIGNED_BYTE, niv[l].data());
++                        else
++                            fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), k::RGBA8, lw, lh, 0, k::RGBA, k::UNSIGNED_BYTE, niv[l].data());
++                    }
++                    fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
++                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, static_cast<GLint>(feitos - 1u));
++                    ++subidas;
++                }
++                e.gens = gens;
++                e.p0 = p0;
++                e.p1 = p1;
++                e.conteudo = h;
++                e.niveis = feitos;
++                e.tw = r.tw;
++                e.th = r.th;
++                e.indices = ind;
++            }
++            r.id = e.id;
++            r.niveis = e.niveis;
++            r.modo = ind ? 1 : 0;
++            if (mapa.size() > kMaxTexturas)
++                poda();
++            return r;
++        }
++        // Tira um quarto das texturas usadas ha mais tempo.
++        void poda()
++        {
++            std::vector<uint64_t> usos;
++            usos.reserve(mapa.size());
++            for (auto &[ch, e] : mapa)
++                usos.push_back(e.uso);
++            std::nth_element(usos.begin(), usos.begin() + usos.size() / 4, usos.end());
++            const uint64_t corte = usos[usos.size() / 4];
++            for (auto it = mapa.begin(); it != mapa.end();)
++                if (it->second.uso < corte)
++                {
++                    if (it->second.id)
++                        fn.DeleteTextures(1, &it->second.id);
++                    it = mapa.erase(it);
++                }
++                else
++                    ++it;
++        }
++
++        // Prepara a amostragem de um desenho com textura (fora do modo de alvo): liga a textura (unidade 0) e o atlas
++        // (unidade 1), poe filtros/envolvimento da GL (caminho direto) e os uniformes do kGlslAmostra.
++        Ligada prepara(const Locais &u, uint64_t t0, uint64_t texa, uint64_t tex1, uint64_t clamp, uint64_t m1, uint64_t m2, bool usaMip,
++                       bool lodGs)
++        {
++            const uint32_t mxl = bits(tex1, 2, 3), mmag = bits(tex1, 5, 1), mmin = bits(tex1, 6, 3);
++            const bool mip = usaMip && mxl > 0 && mmin >= 2 && mmin <= 5;
++            const uint32_t psm = bits(t0, 20, 6);
++            uint32_t linha = 0;
++            if (indexado(psm))
++                linha = linhaPaleta(t0, texa);
++            fn.ActiveTexture(k::TEXTURE0);
++            Ligada r = textura(t0, texa, mip ? std::min<uint32_t>(mxl, 6u) + 1u : 1u, m1, m2);
++            r.linhaPaleta = linha;
++            if (r.modo == 1)
++            {
++                fn.ActiveTexture(kt::TEXTURE1);
++                fn.BindTexture(k::TEXTURE_2D, atlas);
++                fn.ActiveTexture(k::TEXTURE0);
++            }
++            fn.BindTexture(k::TEXTURE_2D, r.id);
++            const uint32_t wms = bits(clamp, 0, 2), wmt = bits(clamp, 2, 2);
++            const uint32_t mminEf = mip ? mmin : (mmin == 1 || mmin == 4 || mmin == 5 ? 1u : 0u);
++            // caminho direto pela GL: filtros e REPEAT/CLAMP; o manual (indices, REGION_*) usa texelFetch
++            const GLenum filtros[6] = {k::NEAREST, k::LINEAR, k::NEAREST_MIPMAP_NEAREST, k::NEAREST_MIPMAP_LINEAR, k::LINEAR_MIPMAP_NEAREST,
++                                       k::LINEAR_MIPMAP_LINEAR};
++            const bool viaGl = r.modo == 0;
++            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAG_FILTER, viaGl && mmag ? k::LINEAR : k::NEAREST);
++            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MIN_FILTER,
++                             viaGl ? filtros[r.niveis > 1 ? mminEf : (mminEf & 1u)] : (r.niveis > 1 ? k::NEAREST_MIPMAP_NEAREST : k::NEAREST));
++            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_S, wms == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
++            fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_WRAP_T, wmt == 0 ? k::REPEAT : k::CLAMP_TO_EDGE);
++            fn.Uniform1i(u.uModo, r.modo);
++            fn.Uniform1i(u.uLinhaPal, static_cast<GLint>(linha));
++            fn.Uniform1i(u.uWms, static_cast<GLint>(wms));
++            fn.Uniform1i(u.uWmt, static_cast<GLint>(wmt));
++            fn.Uniform1i(u.uMag, static_cast<GLint>(mmag));
++            fn.Uniform1i(u.uMin, static_cast<GLint>(r.niveis > 1 ? mminEf : (mminEf & 1u)));
++            fn.Uniform1i(u.uNiveis, static_cast<GLint>(r.niveis));
++            fn.Uniform2f(u.uTexTam, float(r.tw), float(r.th));
++            // REGION_CLAMP: MINU..MAXU; REGION_REPEAT: (u & UMSK) | UFIX (MINU = UMSK, MAXU = UFIX)
++            fn.Uniform2f(u.uRegU, float(bits(clamp, 4, 10)), float(bits(clamp, 14, 10)));
++            fn.Uniform2f(u.uRegV, float(bits(clamp, 24, 10)), float(bits(clamp, 34, 10)));
++            fn.Uniform1i(u.uLod, lodGs ? 1 : 0);
++            const int32_t kk = static_cast<int32_t>(bits(tex1, 32, 12) << 20) >> 20; // K: 1.7.4 com sinal
++            fn.Uniform1f(u.uLodK, float(kk) / 16.0f);
++            fn.Uniform1i(u.uLodL, bits(tex1, 0, 1) ? -1 : static_cast<GLint>(bits(tex1, 19, 2)));
++            return r;
++        }
++    };
 +}
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h b/runtime/ps2xRuntime/include/runtime/nativo/vif1_leitor.h
 new file mode 100644
