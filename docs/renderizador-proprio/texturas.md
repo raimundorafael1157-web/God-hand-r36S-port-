@@ -52,3 +52,15 @@ Compilar: `g++ -std=c++20 -I $R/include tools/nativo/teste_tex.cpp $R/src/lib/gs
   desenho/cópia que voltaram ao mesmo conteúdo.
 - Decodificação por linha (RowPart/ColumnPart do swizzle) em vez de Locate por texel.
 - Teste sintético: 23 casos ok.
+
+## 4ª versão (`patches/R2-proprio-tex-4.patch`, sobre ca1fea1)
+- Medido no PC com a32ba09 (luta, cache quente): decodificações 5.000–5.800 → 3.900–4.600 por 5 s; só ~25% dos
+  uploads são iguais (no menu, 99%). A luta sobe dados novos de verdade (hipótese: a mesma textura em outro endereço,
+  ou animação).
+- **Identidade pelo conteúdo:** a textura GL agora é guardada pela chave de conteúdo (hash dos blocos de 256 bytes que a
+  textura lê, na ordem dos texels de 8 em 8, mais formato, tamanho e TEXA), não pelo endereço. O mesmo conteúdo em
+  outro TBP usa a mesma textura GL, sem decodificar nem enviar (contador `deOutroEndereco`); de volta ao mesmo conteúdo
+  no mesmo lugar conta em `brutoIgual`. `texturas.size()` passa a contar texturas GL (por conteúdo).
+- `paginasMudadas` contava a mesma página várias vezes numa transferência (o swizzle alterna páginas); agora conta (e
+  invalida) cada página uma vez por transferência.
+- Teste sintético: 25 casos ok (novo: conteúdo igual em outro endereço).

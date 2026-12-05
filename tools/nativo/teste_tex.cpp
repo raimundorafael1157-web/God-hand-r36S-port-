@@ -259,22 +259,6 @@ int main(int argc, char **argv)
                 }
             }
         if (despeja && i == 8)
-        {
-            for (auto &[ch, e] : gs.texturas.mapa)
-                if (e.tw == 64 && !e.indices)
-                {
-                    GLuint f2;
-                    fn.GenFramebuffers(1, &f2);
-                    fn.BindFramebuffer(k::FRAMEBUFFER, f2);
-                    fn.FramebufferTexture2D(k::FRAMEBUFFER, k::COLOR_ATTACHMENT0, k::TEXTURE_2D, e.id, 0);
-                    uint32_t q[8];
-                    fn.ReadPixels(0, 0, 8, 1, k::RGBA, k::UNSIGNED_BYTE, q);
-                    std::printf("tex %u: ", e.id);
-                    for (uint32_t z : q) std::printf("%08x ", z);
-                    std::printf("\n");
-                }
-        }
-        if (despeja && i == 8)
             for (uint32_t v = 0; v < 2; ++v)
             {
                 for (uint32_t u = 0; u < 8; ++u)
@@ -432,6 +416,20 @@ int main(int argc, char **argv)
         confere("T8 depois do upload mudado", 320, 192, [&](uint32_t x, uint32_t y) { return Gs::paraFbo(ref::cor(t0, texa, x, y)); });
         std::printf("%-32s %s\n", "upload igual / mudado", igual && mudou ? "ok" : "DIFERE");
         if (!(igual && mudou))
+            ++falhas;
+    }
+    {   // o mesmo conteudo em outro endereco (paginas copiadas de 0x2800 para 0x3A00): mesma textura GL, sem decodificar
+        const uint64_t t0 = 0x3A00 | (2ull << 14) | (0x13ull << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34) | (1ull << 35) |
+                            (0x3F00ull << 37);
+        std::memcpy(&gs.vram[0x3A00u * 256u], &gs.vram[0x2800u * 256u], 8u * 8192u);
+        gs.invalidaTexturas(0x3A00 >> 5, (0x3A00 >> 5) + 8);
+        const uint64_t dec = gs.texturas.decodificacoes, outro = gs.texturas.deOutroEndereco;
+        gs.reg(TEX0_1, t0);
+        sprite(384, 192, 64);
+        confere("T8 em outro endereco", 384, 192, [&](uint32_t x, uint32_t y) { return Gs::paraFbo(ref::cor(t0, texa, x, y)); });
+        const bool ok = gs.texturas.decodificacoes == dec && gs.texturas.deOutroEndereco == outro + 1;
+        std::printf("%-32s %s\n", "conteudo igual em outro endereco", ok ? "ok" : "DIFERE");
+        if (!ok)
             ++falhas;
     }
     std::printf("decodificacoes %llu subidas %llu iguais %llu paletas %llu cargas de CLUT %llu\n",
