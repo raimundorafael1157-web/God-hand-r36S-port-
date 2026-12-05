@@ -47,6 +47,12 @@ linkar() { # build_da_base build_da_arvore saida
     local cmd
     cmd=$(cd "$1" && ninja -t commands godhand | tail -1)
     cmd=${cmd//runtime\/ps2xRuntime\/libps2_runtime.a/$2/runtime/ps2xRuntime/libps2_runtime.a}
+    # o IOP tambem vem da arvore (antes ficava o da base: mudancas em runtime/ps2xIOP nao entravam)
+    cmd=${cmd//runtime\/ps2xIOP\/libps2_iop.a/$2/runtime/ps2xIOP/libps2_iop.a}
+    # R2_RAYLIB=arvore: o raylib com o page flip da R0 (o da base nao tem: PS2X_DRM_FLIP=1 nao fazia nada)
+    if [ "${R2_RAYLIB:-}" = arvore ]; then
+        cmd=${cmd//_deps\/raylib-build\/raylib\/libraylib.a/$2/_deps/raylib-build/raylib/libraylib.a}
+    fi
     cmd=$(echo "$cmd" | sed -E "s# -o [^ ]+# -o $3#")
     (cd "$1" && sh -c "$cmd")
 }
