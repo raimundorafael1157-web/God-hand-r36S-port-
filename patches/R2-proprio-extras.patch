@@ -3802,10 +3802,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..f48b48a
+index 0000000..ca4067c
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,543 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3884,8 +3884,11 @@ index 0000000..f48b48a
 +        nativo::proprio::GLuint id = 0;
 +        uint32_t w = 0, h = 0, fbp = 0;
 +        bool cheio = false;
-+    } pbo[2];
++    } pbo[4];
 +    uint32_t pboAtual = 0;
++    // PBOs em anel (PS2X_PROPRIO_PBOS=2..4, padrao 3): le o mais velho, para o map nao esperar a GPU acabar o quadro
++    uint32_t nPbos = [] { const char *v = std::getenv("PS2X_PROPRIO_PBOS"); const int n = v ? std::atoi(v) : 3; return uint32_t(std::clamp(n, 2, 4)); }();
++    uint64_t nsMapa = 0, nsCopia = 0; // partes do present rapido: esperar o map, copiar e acertar o alfa
 +    uint64_t presentsTotal = 0;
 +
 +    Impl()
@@ -3949,6 +3952,9 @@ index 0000000..f48b48a
 +                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, (unsigned long long)gs.texturas.deOutroEndereco, (unsigned long long)(gs.texturas.bytesGpu / 1024u), gs.texturas.size(), gs.alvos.size(),
 +                     (unsigned long long)gs.alvosDesfeitos, (unsigned long long)gs.alvosAtualizados, (unsigned long long)gs.leiturasAlvo,
 +                     (unsigned long long)gs.texturasDeAlvo);
++        if (presents)
++            std::fprintf(stderr, "[proprio] present rapido: %.2f ms ate o map (descarrega + leitura + espera da GPU), %.2f ms copia, PBOs %u\n",
++                         nsMapa / 1e6 / double(presents), nsCopia / 1e6 / double(presents), nPbos);
 +        std::fprintf(stderr, "[proprio] tela: pmode=0x%llx smode2=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx bg=0x%llx\n",
 +                     (unsigned long long)ultimo.pmode, (unsigned long long)ultimo.smode2, (unsigned long long)ultimo.dispfb1,
 +                     (unsigned long long)ultimo.display1, (unsigned long long)ultimo.dispfb2, (unsigned long long)ultimo.display2,
@@ -3971,7 +3977,7 @@ index 0000000..f48b48a
 +            gs.motivosDesfeito.clear();
 +        }
 +        std::fflush(stderr);
-+        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
++        vsyncs = presents = bytesGif = nsGif = nsPresent = nsMapa = nsCopia = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
 +        gs.uploadsIguais = gs.paginasMudadas = 0;
 +        gs.texturas.subidas = gs.texturas.brutoIgual = gs.texturas.deOutroEndereco = gs.texturas.bytesGpu = 0;
@@ -4148,7 +4154,8 @@ index 0000000..f48b48a
 +            return frame;
 +        auto &alvo = gs.alvo(c.fbp, c.fbw, c.psm);
 +        auto &fn = m->fn;
-+        Impl::Pbo &novo = m->pbo[m->pboAtual], &velho = m->pbo[m->pboAtual ^ 1u];
++        Impl::Pbo &novo = m->pbo[m->pboAtual];
++        Impl::Pbo &velho = m->pbo[(m->pboAtual + 1u) % m->nPbos]; // o mais velho do anel (o proximo a ser reescrito)
 +        if (!novo.id)
 +            fn.GenBuffers(1, &novo.id);
 +        fn.BindBuffer(k::PIXEL_PACK_BUFFER, novo.id);
@@ -4161,11 +4168,13 @@ index 0000000..f48b48a
 +        novo.h = h;
 +        novo.fbp = c.fbp;
 +        novo.cheio = true;
-+        m->pboAtual ^= 1u;
-+        Impl::Pbo &le = velho.cheio ? velho : novo; // o primeiro present espera o proprio
++        m->pboAtual = (m->pboAtual + 1u) % m->nPbos;
++        Impl::Pbo &le = velho.cheio ? velho : novo; // os primeiros presents esperam o proprio
 +        fn.BindBuffer(k::PIXEL_PACK_BUFFER, le.id);
 +        const auto *dados = static_cast<const uint8_t *>(fn.MapBufferRange(k::PIXEL_PACK_BUFFER, 0, static_cast<nativo::proprio::GLsizeiptr>(le.w) * le.h * 4,
 +                                                                          k::MAP_READ_BIT));
++        const auto t1 = std::chrono::steady_clock::now();
++        m->nsMapa += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
 +        if (dados)
 +        {
 +            frame.pixels.assign(dados, dados + static_cast<size_t>(le.w) * le.h * 4u);
@@ -4176,6 +4185,7 @@ index 0000000..f48b48a
 +            frame.height = le.h;
 +            frame.displayFbp = frame.sourceFbp = le.fbp;
 +        }
++        m->nsCopia += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count());
 +        fn.BindBuffer(k::PIXEL_PACK_BUFFER, 0);
 +        ++m->presents;
 +        m->ultimo = request;
