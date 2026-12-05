@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..9b9049d
+index 0000000..9690bbf
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1095 @@
+@@ -0,0 +1,1102 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -684,6 +684,7 @@ index 0000000..9b9049d
 +        }
 +        // Escrita de transferencia: a textura so cai se o valor mudou (o jogo sobe de novo texturas iguais a cada quadro).
 +        uint32_t ultimoByteMudado = 0, ultimaPaginaMudada = 0xFFFFFFFFu;
++        uint64_t paginasDaTransfer[GSSwizzle::kMemorySize / 8192u / 64u]{}; // paginas ja invalidadas nesta transferencia
 +        uint64_t paginasMudadas = 0, uploadsIguais = 0;
 +        bool escreveTransfer(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
 +        {
@@ -692,9 +693,14 @@ index 0000000..9b9049d
 +            const uint32_t pg = ultimoByteMudado >> 13;
 +            if (pg != ultimaPaginaMudada)
 +            {
-+                invalidaTexturas(pg, pg + 1u);
 +                ultimaPaginaMudada = pg;
-+                ++paginasMudadas;
++                const uint64_t bit = 1ull << (pg & 63u);
++                if (!(paginasDaTransfer[pg >> 6] & bit))
++                {   // conta e invalida cada pagina uma vez por transferencia
++                    paginasDaTransfer[pg >> 6] |= bit;
++                    invalidaTexturas(pg, pg + 1u);
++                    ++paginasMudadas;
++                }
 +            }
 +            return true;
 +        }
@@ -879,6 +885,7 @@ index 0000000..9b9049d
 +            trxdir = dir & 3u;
 +            trxX = trxY = 0;
 +            ultimaPaginaMudada = 0xFFFFFFFFu;
++            std::memset(paginasDaTransfer, 0, sizeof(paginasDaTransfer));
 +            mudouNaTransfer = false;
 +            if (trxdir == 0u)
 +            {
@@ -1350,10 +1357,10 @@ index 0000000..9b9049d
 +}
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
 new file mode 100644
-index 0000000..d4159c7
+index 0000000..5d176f8
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,695 @@
 +#pragma once
 +// Texturas do renderizador proprio (gs_proprio.h inclui este cabecalho antes do struct Gs; usa Fn, k, bits e paginas
 +// de la). O que muda em relacao ao Gs::textura antigo:
@@ -1641,14 +1648,25 @@ index 0000000..d4159c7
 +        static constexpr size_t kMaxTexturas = 1536;
 +        uint32_t geracao[kPaginas]{};
 +
++        // Por endereco (TBP, TBW, PSM, tamanho, mips): qual conteudo estava la na ultima vez e a geracao das paginas.
 +        struct Entrada
 +        {
-+            GLuint id = 0;
-+            uint32_t tw = 0, th = 0, niveis = 1, p0 = 0, p1 = 0;
-+            uint64_t gens = 0, conteudo = 0, uso = 0, bruto = 0;
-+            bool indices = false;
++            uint32_t tw = 0, th = 0, p0 = 0, p1 = 0;
++            uint64_t gens = 0, conteudo = 0, uso = 0;
++            bool indices = false, valida = false;
 +        };
 +        std::unordered_map<uint64_t, Entrada> mapa;
++        // Por conteudo: a textura GL (o mesmo conteudo em outro endereco usa a mesma).
++        struct Guardada
++        {
++            GLuint id = 0;
++            uint32_t niveis = 1;
++            uint64_t uso = 0;
++        };
++        std::unordered_map<uint64_t, Guardada> porConteudo;
++        std::vector<uint64_t> hashBloco = std::vector<uint64_t>(GSSwizzle::kMemorySize / 256u);
++        std::vector<uint32_t> carimboBloco = std::vector<uint32_t>(GSSwizzle::kMemorySize / 256u);
++        uint32_t carimbo = 0;
 +        // atlas de paletas
 +        GLuint atlas = 0;
 +        struct Linha
@@ -1662,13 +1680,13 @@ index 0000000..d4159c7
 +        uint32_t ultimaLinha = 0;
 +        bool temUltima = false;
 +        // estatisticas
-+        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0;
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0, deOutroEndereco = 0;
 +        std::vector<uint32_t> px;
 +        std::vector<uint8_t> ix;
 +
 +        Cache(const Fn &f, const std::vector<uint8_t> &v) : fn(f), vram(v) {}
 +
-+        size_t size() const { return mapa.size(); }
++        size_t size() const { return porConteudo.size(); }
 +
 +        // As paginas [p0, p1) da VRAM mudaram (upload, primeiro desenho num alvo, alvo gravado de volta, copia).
 +        void invalida(uint32_t p0, uint32_t p1)
@@ -1686,9 +1704,10 @@ index 0000000..d4159c7
 +        }
 +        void limpa()
 +        {
-+            for (auto &[ch, e] : mapa)
-+                if (e.id)
-+                    fn.DeleteTextures(1, &e.id);
++            for (auto &[ch, g] : porConteudo)
++                if (g.id)
++                    fn.DeleteTextures(1, &g.id);
++            porConteudo.clear();
 +            mapa.clear();
 +            if (atlas)
 +                fn.DeleteTextures(1, &atlas);
@@ -1696,14 +1715,6 @@ index 0000000..d4159c7
 +            linhaDoHash.clear();
 +            linhas.assign(kLinhas, Linha{});
 +            temUltima = false;
-+        }
-+        // Hash dos bytes crus das paginas [p0, p1) da VRAM (bem mais barato que decodificar com o swizzle).
-+        uint64_t hashBruto(uint32_t p0, uint32_t p1) const
-+        {
-+            uint64_t h = 0x51ED27ull;
-+            for (uint32_t p = p0; p < p1 && p < p0 + kPaginas; ++p)
-+                h = mistura(h, hashBytes(&vram[size_t(p % kPaginas) * 8192u], 8192u));
-+            return h;
 +        }
 +        uint64_t somaGens(uint32_t p0, uint32_t p1) const
 +        {
@@ -1816,8 +1827,44 @@ index 0000000..d4159c7
 +        }
 +        std::vector<GSSwizzle::AxisPart> cols;
 +
-+        // A textura do TEX0 (com mipmaps se niveis > 1), validada pelas paginas; sobe para a GL so se o conteudo mudou.
-+        // Liga a textura na unidade 0 e o atlas na unidade 1 (quando indexada). Deixa a unidade 0 ativa.
++        // Identidade pelo conteudo: hash dos blocos (256 bytes) que a textura le, na ordem dos texels de 8 em 8 (todo
++        // bloco do GS tem 8x8 texels ou mais, alinhado), mais formato, tamanho e TEXA. Dois enderecos com os mesmos
++        // bytes nos mesmos lugares relativos decodificam igual. Custa ~1/64 dos Locate da decodificacao.
++        uint64_t chaveConteudo(uint32_t psm, const uint32_t *bps, const uint32_t *bws, uint32_t niveis, uint32_t tw, uint32_t th, uint64_t ta)
++        {
++            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
++            if (++carimbo == 0)
++            {
++                std::fill(carimboBloco.begin(), carimboBloco.end(), 0u);
++                carimbo = 1;
++            }
++            uint64_t h = mistura(mistura(psm | (uint64_t(tw) << 8) | (uint64_t(th) << 20) | (uint64_t(niveis) << 32), ta), 0xC0);
++            if (f.kind == GSSwizzle::Kind::Invalid)
++                return h;
++            for (uint32_t l = 0; l < niveis; ++l)
++            {
++                const uint32_t lw = std::max<uint32_t>(1u, tw >> l), lh = std::max<uint32_t>(1u, th >> l);
++                for (uint32_t y = 0; y < lh; y += 8)
++                {
++                    const GSSwizzle::AxisPart linha = GSSwizzle::RowPart(f, bps[l], bws[l], y & 2047u);
++                    for (uint32_t x = 0; x < lw; x += 8)
++                    {
++                        const uint32_t b = GSSwizzle::Combine(f, linha, GSSwizzle::ColumnPart(f, x & 2047u)).byte >> 8;
++                        if (carimboBloco[b] != carimbo)
++                        {
++                            carimboBloco[b] = carimbo;
++                            hashBloco[b] = hashBytes(&vram[size_t(b) * 256u], 256u);
++                        }
++                        h = mistura(h, hashBloco[b]);
++                    }
++                }
++            }
++            return h;
++        }
++
++        // A textura do TEX0 (com mipmaps se niveis > 1). Pelo endereco, validada pela geracao das paginas; se as paginas
++        // mudaram, pela chave de conteudo: o mesmo conteudo (aqui ou em outro endereco) usa a textura GL que ja existe;
++        // so decodifica e sobe conteudo novo.
 +        Ligada textura(uint64_t t0, uint64_t texa, uint32_t niveis, uint64_t m1, uint64_t m2)
 +        {
 +            Ligada r;
@@ -1837,7 +1884,6 @@ index 0000000..d4159c7
 +                                                     m1),
 +                                             m2),
 +                                     0x7E);
-+            // paginas lidas (todos os niveis)
 +            uint32_t p0 = 0xFFFFFFFFu, p1 = 0;
 +            uint32_t bps[8], bws[8], n = 0;
 +            for (; n < niveis && n < 7; ++n)
@@ -1860,89 +1906,103 @@ index 0000000..d4159c7
 +                p1 = std::max(p1, q1);
 +            }
 +            const uint32_t feitos = std::max<uint32_t>(1u, n);
++            if (n == 0)
++            {
++                bps[0] = tbp;
++                bws[0] = tbw;
++            }
 +            const uint64_t gens = somaGens(p0, p1);
 +            Entrada &e = mapa[chave];
 +            e.uso = ++relogio;
-+            uint64_t bruto = 0;
-+            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
++            r.modo = ind ? 1 : 0;
++            if (e.valida && e.gens == gens && e.p0 == p0 && e.p1 == p1)
 +            {
-+                bruto = hashBruto(p0, p1);
-+                if (e.id && e.p0 == p0 && e.p1 == p1 && e.bruto == bruto)
-+                {   // as paginas foram tocadas, mas os bytes sao os mesmos: nada a fazer
-+                    e.gens = gens;
-+                    ++brutoIgual;
++                auto g = porConteudo.find(e.conteudo);
++                if (g != porConteudo.end())
++                {
++                    g->second.uso = relogio;
++                    r.id = g->second.id;
++                    r.niveis = g->second.niveis;
++                    return r;
 +                }
 +            }
-+            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
++            const uint64_t ck = chaveConteudo(psm, bps, bws, feitos, r.tw, r.th, ta);
++            auto g = porConteudo.find(ck);
++            if (g != porConteudo.end())
++            {
++                if (e.valida && e.conteudo == ck)
++                    ++brutoIgual; // paginas tocadas, conteudo igual
++                else
++                    ++deOutroEndereco;
++            }
++            else
 +            {
 +                ++decodificacoes;
-+                uint64_t h = 0x1234;
-+                std::vector<std::vector<uint8_t>> niv(feitos);
++                Guardada nova;
++                nova.niveis = feitos;
++                fn.GenTextures(1, &nova.id);
++                fn.BindTexture(k::TEXTURE_2D, nova.id);
++                fn.PixelStorei(k::UNPACK_ALIGNMENT, 1);
 +                for (uint32_t l = 0; l < feitos; ++l)
 +                {
 +                    const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
 +                    decodificaNivel(psm, bps[l], bws[l], lw, lh, texa, ind);
 +                    if (ind)
-+                        niv[l].assign(ix.begin(), ix.end());
++                        fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), kt::R8, lw, lh, 0, kt::RED, k::UNSIGNED_BYTE, ix.data());
 +                    else
-+                        niv[l].assign(reinterpret_cast<const uint8_t *>(px.data()), reinterpret_cast<const uint8_t *>(px.data() + px.size()));
-+                    h = mistura(h, hashBytes(niv[l].data(), niv[l].size()));
++                        fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), k::RGBA8, lw, lh, 0, k::RGBA, k::UNSIGNED_BYTE, px.data());
 +                }
-+                if (e.id && e.conteudo == h && e.niveis == feitos)
-+                    ++iguais;
-+                else
-+                {
-+                    if (!e.id)
-+                        fn.GenTextures(1, &e.id);
-+                    fn.BindTexture(k::TEXTURE_2D, e.id);
-+                    fn.PixelStorei(k::UNPACK_ALIGNMENT, 1);
-+                    for (uint32_t l = 0; l < feitos; ++l)
-+                    {
-+                        const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
-+                        if (ind)
-+                            fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), kt::R8, lw, lh, 0, kt::RED, k::UNSIGNED_BYTE, niv[l].data());
-+                        else
-+                            fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), k::RGBA8, lw, lh, 0, k::RGBA, k::UNSIGNED_BYTE, niv[l].data());
-+                    }
-+                    fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
-+                    fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, static_cast<GLint>(feitos - 1u));
-+                    ++subidas;
-+                }
-+                e.gens = gens;
-+                e.p0 = p0;
-+                e.p1 = p1;
-+                e.bruto = bruto;
-+                e.conteudo = h;
-+                e.niveis = feitos;
-+                e.tw = r.tw;
-+                e.th = r.th;
-+                e.indices = ind;
++                fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
++                fn.TexParameteri(k::TEXTURE_2D, k::TEXTURE_MAX_LEVEL, static_cast<GLint>(feitos - 1u));
++                ++subidas;
++                g = porConteudo.emplace(ck, nova).first;
 +            }
-+            r.id = e.id;
-+            r.niveis = e.niveis;
-+            r.modo = ind ? 1 : 0;
-+            if (mapa.size() > kMaxTexturas)
++            g->second.uso = relogio;
++            e.valida = true;
++            e.gens = gens;
++            e.p0 = p0;
++            e.p1 = p1;
++            e.conteudo = ck;
++            e.tw = r.tw;
++            e.th = r.th;
++            e.indices = ind;
++            r.id = g->second.id;
++            r.niveis = g->second.niveis;
++            if (porConteudo.size() > kMaxTexturas || mapa.size() > 4 * kMaxTexturas)
 +                poda();
 +            return r;
 +        }
-+        // Tira um quarto das texturas usadas ha mais tempo.
++        // Tira um quarto das texturas GL usadas ha mais tempo (e os enderecos que nao sao usados ha tanto tempo).
 +        void poda()
 +        {
 +            std::vector<uint64_t> usos;
-+            usos.reserve(mapa.size());
-+            for (auto &[ch, e] : mapa)
-+                usos.push_back(e.uso);
-+            std::nth_element(usos.begin(), usos.begin() + usos.size() / 4, usos.end());
-+            const uint64_t corte = usos[usos.size() / 4];
-+            for (auto it = mapa.begin(); it != mapa.end();)
-+                if (it->second.uso < corte)
-+                {
-+                    if (it->second.id)
-+                        fn.DeleteTextures(1, &it->second.id);
-+                    it = mapa.erase(it);
-+                }
-+                else
-+                    ++it;
++            usos.reserve(porConteudo.size());
++            for (auto &[ch, g] : porConteudo)
++                usos.push_back(g.uso);
++            if (!usos.empty())
++            {
++                std::nth_element(usos.begin(), usos.begin() + usos.size() / 4, usos.end());
++                const uint64_t corte = usos[usos.size() / 4];
++                for (auto it = porConteudo.begin(); it != porConteudo.end();)
++                    if (it->second.uso < corte)
++                    {
++                        if (it->second.id)
++                            fn.DeleteTextures(1, &it->second.id);
++                        it = porConteudo.erase(it);
++                    }
++                    else
++                        ++it;
++            }
++            if (mapa.size() > 2 * kMaxTexturas)
++            {
++                usos.clear();
++                for (auto &[ch, e] : mapa)
++                    usos.push_back(e.uso);
++                std::nth_element(usos.begin(), usos.begin() + usos.size() / 2, usos.end());
++                const uint64_t corte = usos[usos.size() / 2];
++                for (auto it = mapa.begin(); it != mapa.end();)
++                    it = it->second.uso < corte ? mapa.erase(it) : std::next(it);
++            }
 +        }
 +
 +        // Prepara a amostragem de um desenho com textura (fora do modo de alvo): liga a textura (unidade 0) e o atlas
@@ -3418,7 +3478,7 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..72e3746
+index 0000000..0670ca1
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 @@ -0,0 +1,504 @@
@@ -3553,11 +3613,11 @@ index 0000000..72e3746
 +        ultimoRelatorio = agora;
 +        std::fprintf(stderr,
 +                     "[proprio] %.1f s: vsyncs %llu, presents %llu | GIF %.1f MB/s, %.2f ms/vsync | present %.2f ms | tris %llu, desenhos %llu, "
-+                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu (subidas %llu, bruto igual %llu), texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
++                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu (subidas %llu, bruto igual %llu, de outro endereco %llu), texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
 +                     s, (unsigned long long)vsyncs, (unsigned long long)presents, bytesGif / s / 1048576.0,
 +                     vsyncs ? nsGif / 1e6 / double(vsyncs) : 0.0, presents ? nsPresent / 1e6 / double(presents) : 0.0,
 +                     (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.desenhos, (unsigned long long)gs.uploads,
-+                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, gs.texturas.size(), gs.alvos.size(),
++                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, (unsigned long long)gs.texturas.deOutroEndereco, gs.texturas.size(), gs.alvos.size(),
 +                     (unsigned long long)gs.alvosDesfeitos, (unsigned long long)gs.alvosAtualizados, (unsigned long long)gs.leiturasAlvo,
 +                     (unsigned long long)gs.texturasDeAlvo);
 +        std::fprintf(stderr, "[proprio] tela: pmode=0x%llx smode2=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx bg=0x%llx\n",
@@ -3568,7 +3628,7 @@ index 0000000..72e3746
 +        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
 +        gs.uploadsIguais = gs.paginasMudadas = 0;
-+        gs.texturas.subidas = gs.texturas.brutoIgual = 0;
++        gs.texturas.subidas = gs.texturas.brutoIgual = gs.texturas.deOutroEndereco = 0;
 +        gs.alvosDesfeitos = gs.alvosAtualizados = gs.leiturasAlvo = gs.texturasDeAlvo = 0;
 +    }
 +
