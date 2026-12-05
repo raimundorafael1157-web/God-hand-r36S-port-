@@ -285,7 +285,7 @@ index 0b5e293..c1f32a7 100644
      std::vector<uint8_t> m_open;
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..e65d517
+index 0000000..37f773c
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 @@ -0,0 +1,1387 @@
@@ -1046,8 +1046,8 @@ index 0000000..e65d517
 +        // Pagina que a escrita cobre inteira nao precisa ser lida (a escrita troca todos os bytes); pagina tocada so em
 +        // parte vai antes para a VRAM espelho (se o alvo tem desenho novo). Depois da escrita, essas paginas voltam da VRAM
 +        // para o FBO (pendentes, lidas no formato do alvo, como o GS faria). false = caso que nao sabe tratar (desfaz).
-+        // PS2X_PROPRIO_PARCIAL=0 desliga.
-+        bool parcialLigado = true;
++        // PS2X_PROPRIO_PARCIAL=1 liga (desligado por padrao: no jogo o cabelo do 4945 sai errado e fica mais lento).
++        bool parcialLigado = true; // o backend do jogo poe false sem a variavel; o teste_alvos usa direto
 +        uint64_t alvosParciais = 0, paginasParciaisLidas = 0, paginasParciaisInteiras = 0;
 +        uint64_t parcialRecusado[2]{}; // alvo de formato que nao sabe ler, escrita de formato invalido
 +        bool alvoParcial(Alvo &a, uint32_t fbp, uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
@@ -3802,7 +3802,7 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..8243ea4
+index 0000000..f48b48a
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 @@ -0,0 +1,533 @@
@@ -3892,7 +3892,7 @@ index 0000000..8243ea4
 +    {
 +        gs.fbpAlvo = 0xFFFFFFFFu;
 +        const char *v = std::getenv("PS2X_PROPRIO_PARCIAL");
-+        gs.parcialLigado = !(v && *v == '0');
++        gs.parcialLigado = v && *v == '1'; // desligado: no 4945 estraga o cabelo (textura T4 em 0x2dad) e no PC e mais lento
 +    } // ate o GL abrir: so a VRAM espelho e os registradores
 +
 +    bool garante()
