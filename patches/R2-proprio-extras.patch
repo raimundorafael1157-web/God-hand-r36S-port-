@@ -4340,7 +4340,7 @@ index 0000000..f48b48a
 +
 +#endif
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
-index 5247240..3d5731c 100644
+index 5247240..d76e895 100644
 --- a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 @@ -6,6 +6,7 @@
@@ -4402,7 +4402,7 @@ index 5247240..3d5731c 100644
          return;
      if (reason == GSSyncReason::Finish)
      {
-@@ -815,6 +837,28 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
+@@ -815,6 +837,29 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
          PublishLocked();
          return {};
      }
@@ -4411,7 +4411,8 @@ index 5247240..3d5731c 100644
 +        bool enfileira;
 +        {
 +            std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
-+            enfileira = !m_asyncQueued;
++            static const bool umPorVez = [] { const char *v = std::getenv("PS2X_GS_PRESENT_UNICO"); return !(v && *v == '0'); }();
++            enfileira = !umPorVez || !m_asyncQueued;
 +            m_asyncQueued = true;
 +        }
 +        if (enfileira)
