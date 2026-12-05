@@ -88,3 +88,10 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
   contexto EGL próprio (`GSGL::Context`), quadro pela leitura do FBO do DISPFB (`Present`), relatório `[proprio]` a
   cada 5 s (GIF ms/vsync, present ms, desenhos, decodificações, alvos). Alvos 640x512 (`PS2X_PROPRIO_ALVO=LxA`).
 - Ainda roda o VU1 (as malhas conhecidas chegam pela conta de CPU do frontend). Falta medir no PC e no aparelho.
+
+### Onde parou (05/12, 01:05 de Brasília, pausa pedida pelo usuário)
+- Medido no aparelho: pacote combinado 0ba06943 (próprio = 3d65643) deu 1,73 fields/s contra 1,17–1,21 do atual (+45%).
+- Último commit: e5c02d2 (= ec91e2d + texturas 5). Ainda não medido no PC: o passo 3h (quem desfaz alvos, onde a thread
+  do jogo espera pelo gráfico, PS2X_PROF=2 + PS2X_GS_WAIT_STATS=1) estava rodando no PC quando parou.
+- Próximos: cortar leituras de alvo (14–22 por 5 s no aparelho) e a espera da thread do jogo (48%); a frente de funções
+  leva o cd8f:0x358 para o jogo (PS2X_VU1_NATIVE_358=1); a frente de texturas cuida do custo do IMAGE.
