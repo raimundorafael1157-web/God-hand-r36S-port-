@@ -195,7 +195,9 @@ Base: renderizador próprio 3d65643 (igual ao d66dc272) + lotes 2 e 3. Rodadas d
 ## VU1 nativo do cd8f:0x358 (05/12, PC; `PS2X_VU1_NATIVE_358`)
 - **Patch:** `R2-vu1-nativo-358.patch` (941 linhas, sha256 24a27dc3…747174e; só `ps2_vu1_core.cpp` + `vu1_native_358.inl`
   novo). Aplica sobre base + R0-tela + árvore-completa + `R2-proprio-extras` do f32f62f (sem os lotes de funções), e
-  também sobre a árvore combo. Vai para o branch do renderizador próprio (lpcwwr) junto do pacote.
+  também sobre a árvore combo. Commitado no branch do renderizador próprio: lpcwwr 55ec46a
+  (`patches/R2-vu1-nativo-358.patch`); vai no pacote e74c2b50 (rodadas P, PV, PU, N, P2, PV2, PM). No PC o PV saiu
+  idêntico byte a byte ao P no 4945, 16,18 µs por chamada.
 - **Variável:** `PS2X_VU1_NATIVE_358=1` troca o 0x358 pela versão nativa; `=check` roda o original e compara.
 - **Teste diferencial (medido, luta de 100 s):** 28.672/28.672 chamadas idênticas: bytes de cada XGKICK (faixa e
   leques do recorte; 69.470 XGKICKs, 51 MB), memória do VU1 (16 KB), vf/vi/acc/Q/P/I/clip/MAC/status/pc. Sem ±1 ulp.
