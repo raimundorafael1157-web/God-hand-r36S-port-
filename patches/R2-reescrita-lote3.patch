@@ -1,0 +1,487 @@
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gera_lote3.py b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gera_lote3.py
+new file mode 100755
+index 0000000..513be6e
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gera_lote3.py
+@@ -0,0 +1,109 @@
++#!/usr/bin/env python3
++"""Reescrita lote 3: gera as copias do codigo gerado das arvores quentes com as chamadas diretas sem o despacho.
++
++    python3 -I gera_lote3.py <pasta generated> <saida.cpp>     # copias (dados do jogo: a saida nunca vai para o git)
++    python3 -I gera_lote3.py --vazio <saida.cpp>              # lista vazia (build sem o codigo gerado)
++
++Para cada funcao de COPIAS: le <nome>_0x<endereco>.cpp, renomeia para l3_<nome>, troca cada
++runtime->dispatchGuestBranch(..., GuestBranchKind::DirectCall, ...) por l3Chama(..., g_l3Fn[k], ...) (k = indice da
++filha) e o eeCheckpointDue dos lacos por (!g_semAgendador && ...). IndirectCall (jalr), IndirectJump (jr por tabela) e
++Return ficam como estao. Os READ*/WRITE* passam pela auditoria (nativas_lote3.h, GODHAND_L3_COPIAS).
++"""
++import os
++import re
++import sys
++
++# As funcoes com filhas (jal) das arvores: ChkLine, 12ED60, 12F288, 12F750, 151398, 107360, cModel_Trans e as filhas
++# delas que tambem chamam outras. As do lote 1/2 (nativas) e as folhas nao sao copiadas: sao chamadas pelo ponteiro.
++COPIAS = [
++    0x131E10, 0x12ED60, 0x12F288, 0x12F4C8, 0x12F750, 0x130700, 0x136458, 0x1365B8, 0x135EC8, 0x136030, 0x1361A0,
++    0x151398, 0x151990, 0x151CC0, 0x151688, 0x151FA0, 0x150F68, 0x151168, 0x150DC8, 0x31A650,
++    0x107360,
++    0x14A3E8, 0x14D828, 0x14DFD8, 0x31A6B0, 0x31A600,
++]
++
++DIRETA = re.compile(r'runtime->dispatchGuestBranch\(rdram, ctx, 0x([0-9A-Fa-f]+)u, 0x([0-9A-Fa-f]+)u, 0x([0-9A-Fa-f]+)u, '
++                    r'PS2Runtime::GuestBranchKind::DirectCall, "[A-Z]+"\)')
++CKPT = re.compile(r'runtime->eeCheckpointDue\(([^()]*)\)')
++
++CABECALHO = '''// GERADO por gera_lote3.py a partir do codigo gerado do jogo. NAO vai para o git (dados do jogo).
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++#define GODHAND_L3_COPIAS
++#include "../nativas_lote3.h"
++
++namespace godhand_nativas
++{
++'''
++
++
++def gera_vazio(saida):
++    with open(saida, 'w', encoding='utf-8') as f:
++        f.write(CABECALHO)
++        f.write('    const Lote3Gerado *lote3Gerado()\n    {\n'
++                '        static const Lote3Gerado g{nullptr, 0u, nullptr, nullptr, 0u};\n        return &g;\n    }\n}\n')
++
++
++def gera(pasta, saida):
++    por_endereco = {}
++    for nome in os.listdir(pasta):
++        m = re.match(r'(.+)_0x([0-9a-fA-F]+)\.cpp$', nome)
++        if m:
++            por_endereco[int(m.group(2), 16)] = (m.group(1), nome)
++    filhas = []  # enderecos, na ordem em que aparecem
++    corpos = []
++    copias = []
++    for k, end in enumerate(COPIAS):
++        if end not in por_endereco:
++            sys.exit('nao achei a funcao 0x%x em %s' % (end, pasta))
++        nome, arquivo = por_endereco[end]
++        texto = open(os.path.join(pasta, arquivo), encoding='utf-8').read()
++        assert texto.count('// Function: ') == 1, arquivo
++        texto = texto[texto.index('// Function: '):]
++        simbolo = '%s_0x%x' % (nome, end)
++        decl = 'void %s(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {' % simbolo
++        assert texto.count(decl) == 1, (arquivo, 'declaracao')
++        texto = texto.replace(decl, 'void l3_%s(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n'
++                              '    constexpr int kL3Id = %d;' % (nome, k))
++
++        def troca(m):
++            alvo = int(m.group(1), 16)
++            if alvo not in filhas:
++                filhas.append(alvo)
++            return 'l3Chama(rdram, ctx, runtime, g_l3Fn[%d], 0x%sU, 0x%sU, 0x%sU)' % (
++                filhas.index(alvo), m.group(1), m.group(2), m.group(3))
++
++        texto, n = DIRETA.subn(troca, texto)
++        assert n > 0, (arquivo, 'sem chamada direta')
++        assert 'GuestBranchKind::DirectCall' not in texto, (arquivo, 'DirectCall fora do padrao')
++        texto = CKPT.sub(lambda m: '(!g_semAgendador && runtime->eeCheckpointDue(%s))' % m.group(1), texto)
++        # o resto de runtime->... (despacho de jalr/jr/Return, handleBreak) fica; avisa se aparecer algo novo
++        outros = set(re.findall(r'runtime->([A-Za-z0-9_]+)\(', texto)) - {'dispatchGuestBranch', 'eeCheckpointDue', 'handleBreak'}
++        if outros:
++            sys.exit('%s: chamadas ao runtime nao previstas: %s' % (arquivo, sorted(outros)))
++        corpos.append(texto)
++        copias.append((end, nome))
++        print('0x%06x %-28s %3d chamadas diretas' % (end, nome, n))
++    with open(saida, 'w', encoding='utf-8') as f:
++        f.write(CABECALHO)
++        f.write('    PS2Runtime::RecompiledFunction g_l3Fn[%d] = {};\n\n' % len(filhas))
++        for c in corpos:
++            f.write(c.rstrip() + '\n\n')
++        f.write('    const uint32_t kL3Filhas[%d] = {%s};\n' % (len(filhas), ', '.join('0x%06Xu' % a for a in filhas)))
++        f.write('    const Lote3Copia kL3Copias[%d] = {\n' % len(copias))
++        for end, nome in copias:
++            f.write('        {0x%08Xu, "%s", &l3_%s},\n' % (end, nome, nome))
++        f.write('    };\n')
++        f.write('    const Lote3Gerado *lote3Gerado()\n    {\n'
++                '        static const Lote3Gerado g{kL3Copias, %d, kL3Filhas, g_l3Fn, %d};\n        return &g;\n    }\n}\n'
++                % (len(copias), len(filhas)))
++    print('%d copias, %d filhas -> %s' % (len(copias), len(filhas), saida))
++
++
++if __name__ == '__main__':
++    if len(sys.argv) == 3 and sys.argv[1] == '--vazio':
++        gera_vazio(sys.argv[2])
++    elif len(sys.argv) == 3:
++        gera(sys.argv[1], sys.argv[2])
++    else:
++        sys.exit(__doc__)
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gerado/.gitignore b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gerado/.gitignore
+new file mode 100644
+index 0000000..7d6e111
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gerado/.gitignore
+@@ -0,0 +1,3 @@
++# codigo gerado do jogo (gera_lote3.py): nunca no git
++*
++!.gitignore
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+index 5ef751e..6379fe2 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "runtime/godhand_nativas.h"
+ #include "godhand_nativas_lista.h"
++#include "nativas_lote3.h"
+ 
+ #include "ps2_runtime.h"
+ #include "ps2_runtime_macros.h"
+@@ -28,7 +29,7 @@ namespace godhand_nativas
+             const char *nome;
+             PS2Runtime::RecompiledFunction nativa;
+             PS2Runtime::RecompiledFunction original = nullptr;
+-            uint64_t chamadas = 0u, checadas = 0u, iguais = 0u, diferentes = 0u, abandonadas = 0u;
++            uint64_t chamadas = 0u, checadas = 0u, iguais = 0u, diferentes = 0u, abandonadas = 0u, abandonadasNativa = 0u;
+             int mostradas = 0;
+         };
+ 
+@@ -53,6 +54,10 @@ namespace godhand_nativas
+         };
+         constexpr size_t kTotal = sizeof(g_lista) / sizeof(g_lista[0]);
+ 
++        // Lote 3: as copias do codigo gerado (gerado/lote3_copias.cpp), preenchidas na instalacao.
++        Nativa g_lote3[kL3Max] = {};
++        size_t g_nLote3 = 0u;
++
+         bool g_allRegs = false;
+         uint64_t g_first = 200u, g_every = 1000u;
+ 
+@@ -126,9 +131,9 @@ namespace godhand_nativas
+ 
+         void relatorio(const Nativa &n)
+         {
+-            std::fprintf(stderr, "[nativas] %s @%08x: chamadas %llu checadas %llu iguais %llu DIFERENTES %llu abandonadas %llu\n", n.nome, n.endereco,
+-                         (unsigned long long)n.chamadas, (unsigned long long)n.checadas, (unsigned long long)n.iguais,
+-                         (unsigned long long)n.diferentes, (unsigned long long)n.abandonadas);
++            std::fprintf(stderr, "[nativas] %s @%08x: chamadas %llu checadas %llu iguais %llu DIFERENTES %llu abandonadas %llu (nativa parou %llu)\n",
++                         n.nome, n.endereco, (unsigned long long)n.chamadas, (unsigned long long)n.checadas, (unsigned long long)n.iguais,
++                         (unsigned long long)n.diferentes, (unsigned long long)n.abandonadas, (unsigned long long)n.abandonadasNativa);
+         }
+ 
+         void relatorioAs10s();
+@@ -137,6 +142,7 @@ namespace godhand_nativas
+         // dela, as outras rodam recompiladas e sem teste: um teste dentro do outro trocava os buffers de RAM guardados
+         // (estaticos) e dava diferencas falsas; e assim a comparacao fica nativa inteira x recompilada inteira.
+         int g_dentroDaRecompilada = 0;
++        int g_dentroDaNativa = 0;
+ 
+         void chamadaChecada(Nativa &n, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+         {
+@@ -146,6 +152,13 @@ namespace godhand_nativas
+                 n.original(rdram, ctx, runtime);
+                 return;
+             }
++            // Lote 3: dentro da nativa em teste, um jalr pelo despacho pode chegar a outra da lista: ali roda a nativa,
++            // sem teste (o mesmo motivo do g_dentroDaRecompilada: os buffers guardados sao um so).
++            if (g_dentroDaNativa > 0)
++            {
++                n.nativa(rdram, ctx, runtime);
++                return;
++            }
+             const bool agora = n.chamadas <= g_first || (n.chamadas % g_every) == 0u;
+             if (!agora)
+             {
+@@ -160,6 +173,8 @@ namespace godhand_nativas
+             ramAntes.assign(rdram, rdram + PS2_RAM_SIZE);
+             spAntes.assign(sp, sp + PS2_SCRATCHPAD_SIZE);
+             bool nativaOk = true;
++            g_semAgendador = true; // a nativa vai ate o fim sem troca do agendador (lote 3)
++            ++g_dentroDaNativa;
+             try
+             {
+                 n.nativa(rdram, ctx, runtime);
+@@ -168,6 +183,8 @@ namespace godhand_nativas
+             {
+                 nativaOk = false;
+             }
++            --g_dentroDaNativa;
++            g_semAgendador = false;
+             const R5900Context daNativa = *ctx;
+             ramNativa.assign(rdram, rdram + PS2_RAM_SIZE);
+             spNativa.assign(sp, sp + PS2_SCRATCHPAD_SIZE);
+@@ -183,6 +200,14 @@ namespace godhand_nativas
+             {
+                 ++n.abandonadas;
+             }
++            else if (daNativa.pc != retorno)
++            {
++                // lote 3: a nativa parou antes do fim (ex.: troca do agendador num jalr pelo despacho) e a recompilada
++                // foi ate o fim. Conta a parte e mostra as primeiras, para nao esconder um pc errado.
++                if (n.abandonadasNativa++ < 6u)
++                    std::fprintf(stderr, "[nativas] %s: nativa parou em pc %08x (recompilada voltou a %08x) na chamada %llu\n", n.nome,
++                                 daNativa.pc, retorno, (unsigned long long)n.chamadas);
++            }
+             else
+             {
+                 ++n.checadas;
+@@ -235,6 +260,14 @@ namespace godhand_nativas
+             for (const Nativa &n : g_lista)
+                 if (n.original)
+                     relatorio(n);
++            for (size_t i = 0; i < g_nLote3; ++i)
++            {
++                if (g_lote3[i].original)
++                    relatorio(g_lote3[i]);
++                if (g_l3Fora[i])
++                    std::fprintf(stderr, "[nativas] AUDITORIA lote 3: %s %llu acessos fora da RAM/scratchpad (o primeiro em %08x)\n",
++                                 g_lote3[i].nome, (unsigned long long)g_l3Fora[i], g_l3ForaPrimeiro[i]);
++            }
+         }
+ 
+         template <size_t I>
+@@ -243,11 +276,35 @@ namespace godhand_nativas
+             chamadaChecada(g_lista[I], rdram, ctx, runtime);
+         }
+ 
++        template <size_t I>
++        void trampolim3(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            chamadaChecada(g_lote3[I], rdram, ctx, runtime);
++        }
++
+         template <size_t... I>
+         constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(I)> trampolins(std::index_sequence<I...>)
+         {
+             return {&trampolim<I>...};
+         }
++
++        template <size_t... I>
++        constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(I)> trampolins3(std::index_sequence<I...>)
++        {
++            return {&trampolim3<I>...};
++        }
++
++        // Filha de uma copia do lote 3: a nativa ligada nesse endereco (lote 1/2/3), senao a funcao da tabela.
++        PS2Runtime::RecompiledFunction resolverFilha(PS2Runtime &runtime, uint32_t endereco)
++        {
++            for (const Nativa &n : g_lista)
++                if (n.endereco == endereco && n.original)
++                    return n.nativa;
++            for (size_t i = 0; i < g_nLote3; ++i)
++                if (g_lote3[i].endereco == endereco && g_lote3[i].original)
++                    return g_lote3[i].nativa;
++            return runtime.lookupFunction(endereco);
++        }
+     }
+ 
+     void instalar(PS2Runtime &runtime)
+@@ -280,6 +337,39 @@ namespace godhand_nativas
+             ++ligadas;
+             testadas += testar ? 1 : 0;
+         }
+-        std::fprintf(stderr, "[nativas] %d funcoes nativas no lugar das recompiladas (%d com teste diferencial, %zu na lista)\n", ligadas, testadas, kTotal);
++        // Lote 3: copias com as chamadas diretas
++        static const auto kTrampolins3 = trampolins3(std::make_index_sequence<kL3Max>{});
++        const Lote3Gerado *g = lote3Gerado();
++        g_nLote3 = std::min<size_t>(g ? g->nCopias : 0u, kL3Max);
++        int ligadas3 = 0;
++        for (size_t i = 0; i < g_nLote3; ++i)
++        {
++            Nativa &n = g_lote3[i];
++            n.endereco = g->copias[i].endereco;
++            n.nome = g->copias[i].nome;
++            n.nativa = g->copias[i].copia;
++            if (nomeNaLista(skip, n.nome))
++                continue;
++            n.original = runtime.lookupFunction(n.endereco);
++            if (!n.original)
++            {
++                std::fprintf(stderr, "[nativas] %s @%08x: sem funcao recompilada nesse endereco, fica de fora\n", n.nome, n.endereco);
++                continue;
++            }
++            const bool testar = nomeNaLista(diff, n.nome);
++            runtime.registerFunction(n.endereco, testar ? kTrampolins3[i] : n.nativa);
++            ++ligadas3;
++            testadas += testar ? 1 : 0;
++        }
++        int semFilha = 0;
++        for (size_t i = 0; g && i < g->nFilhas; ++i)
++        {
++            g->fnFilhas[i] = resolverFilha(runtime, g->filhas[i]);
++            semFilha += g->fnFilhas[i] ? 0 : 1; // essas vao pelo despacho (l3Chama)
++        }
++        std::fprintf(stderr, "[nativas] lote 3: %d copias ligadas de %zu, %zu filhas diretas (%d sem funcao, pelo despacho)\n", ligadas3,
++                     g_nLote3, g ? g->nFilhas : 0u, semFilha);
++        std::fprintf(stderr, "[nativas] %d funcoes nativas no lugar das recompiladas (%d com teste diferencial, %zu na lista)\n", ligadas + ligadas3,
++                     testadas, kTotal + g_nLote3);
+     }
+ }
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.cpp
+new file mode 100755
+index 0000000..d2629e2
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.cpp
+@@ -0,0 +1,25 @@
++// Reescrita lote 3: estado comum das copias (ver nativas_lote3.h). As copias ficam em gerado/lote3_copias.cpp.
++
++#include "nativas_lote3.h"
++
++#include <cstdio>
++
++namespace godhand_nativas
++{
++    bool g_semAgendador = false;
++    uint64_t g_l3Fora[kL3Max] = {};
++    uint32_t g_l3ForaPrimeiro[kL3Max] = {};
++
++    void l3AcessoFora(int id, uint32_t endereco)
++    {
++        if (id < 0 || id >= kL3Max)
++            return;
++        if (g_l3Fora[id]++ == 0u)
++        {
++            g_l3ForaPrimeiro[id] = endereco;
++            const Lote3Gerado *g = lote3Gerado();
++            const char *nome = (g && size_t(id) < g->nCopias) ? g->copias[id].nome : "?";
++            std::fprintf(stderr, "[nativas] AUDITORIA lote 3: %s acessou %08x (fora da RAM e do scratchpad)\n", nome, endereco);
++        }
++    }
++}
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.h b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.h
+new file mode 100755
+index 0000000..e3a2f7e
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote3.h
+@@ -0,0 +1,134 @@
++#pragma once
++
++// Reescrita lote 3: copias do codigo gerado das arvores quentes (ChkLine/12ED60/12F288/12F750, 151398, 107360,
++// cModel_Trans e filhas) com as chamadas diretas (jal) feitas sem o despacho. As copias sao geradas por
++// gera_lote3.py a partir do codigo gerado do SEU disco (gerado/lote3_copias.cpp, fora do git: dados do jogo).
++//
++// O que muda numa copia em relacao a recompilada:
++// - jal para uma filha: l3Chama() no lugar de runtime->dispatchGuestBranch(... DirectCall ...). A mesma cobranca do
++//   agendador (checkpointDue(kGuestDispatchCycles)) e as mesmas saidas (transferencia, unwinding, parada, pc 0); a filha
++//   e chamada pelo ponteiro resolvido na instalacao (nativa do lote 1/2, outra copia ou a recompilada).
++// - jalr (IndirectCall) e jr por tabela (IndirectJump) continuam no despacho.
++// - eeCheckpointDue dos lacos fica igual (so e pulado durante a execucao da nativa no teste diferencial).
++// - READ*/WRITE*: auditoria dos acessos a enderecos especiais fora do scratchpad (I/O, GS, VU, BIOS): conta por copia.
++
++#include <cstddef>
++#include <cstdint>
++
++#include "ps2_runtime.h"
++#include "runtime/ee_scheduler.h"
++
++namespace godhand_nativas
++{
++    // Durante a execucao da nativa no teste diferencial: sem pontos de troca do agendador (nem cobranca de ciclos), para
++    // a nativa ir ate o fim; a recompilada roda depois normalmente.
++    extern bool g_semAgendador;
++
++    constexpr int kL3Max = 64;
++    extern uint64_t g_l3Fora[kL3Max];      // acessos fora da RAM/scratchpad por copia
++    extern uint32_t g_l3ForaPrimeiro[kL3Max];
++    void l3AcessoFora(int id, uint32_t endereco); // conta e avisa na primeira vez
++
++    struct Lote3Copia
++    {
++        uint32_t endereco;
++        const char *nome;
++        PS2Runtime::RecompiledFunction copia;
++    };
++
++    struct Lote3Gerado
++    {
++        const Lote3Copia *copias;
++        size_t nCopias;
++        const uint32_t *filhas; // enderecos das filhas chamadas por jal nas copias
++        PS2Runtime::RecompiledFunction *fnFilhas; // resolvidas na instalacao (mesmo indice de filhas)
++        size_t nFilhas;
++    };
++
++    // Definida em gerado/lote3_copias.cpp (gera_lote3.py; com --vazio, uma lista vazia para builds sem o jogo).
++    const Lote3Gerado *lote3Gerado();
++
++    static inline bool l3Especial(uint32_t endereco, int id)
++    {
++        if (!PS2Runtime::isSpecialAddress(endereco))
++            return false;
++        if (endereco - 0x70000000u >= 0x4000u) // o scratchpad nao conta
++            l3AcessoFora(id, endereco);
++        return true;
++    }
++
++    // Chamada direta de uma filha: o mesmo que dispatchGuestBranch faz para DirectCall, sem a busca na tabela.
++    static inline bool l3Chama(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime::RecompiledFunction fn,
++                               uint32_t alvo, uint32_t origem, uint32_t volta)
++    {
++        if (!fn)
++            return runtime->dispatchGuestBranch(rdram, ctx, alvo, origem, volta, PS2Runtime::GuestBranchKind::DirectCall, "JAL");
++        ctx->pc = alvo;
++        EeScheduler &s = runtime->eeScheduler();
++        if (!g_semAgendador && s.checkpointDue(EeScheduler::kGuestDispatchCycles))
++            return false;
++        fn(rdram, ctx, runtime);
++        if (s.transferPending() || s.unwinding() || runtime->isStopRequested() || ctx->pc == 0u)
++            return false;
++        // [hipotese] o despacho so faz isto se nao houve jr pelo despacho no meio (g_guestJumpSerial, interno);
++        // nas filhas destas arvores um jr pelo despacho sai com pc != alvo, entao da no mesmo.
++        if (ctx->pc == alvo)
++            ctx->pc = volta;
++        return ctx->pc == volta;
++    }
++}
++
++#ifdef GODHAND_L3_COPIAS
++// Os macros de memoria da copia: iguais aos de ps2_runtime_macros.h, com a auditoria no caminho especial.
++#undef READ8
++#undef READ16
++#undef READ32
++#undef READ64
++#undef READ128
++#undef WRITE8
++#undef WRITE16
++#undef WRITE32
++#undef WRITE64
++#undef WRITE128
++#define L3_LER(T, n, addr, mask) ([&]() -> T {                       \
++    uint32_t _addr = (uint32_t)(addr) mask;                            \
++    return ::godhand_nativas::l3Especial(_addr, kL3Id)                 \
++        ? runtime->Load##n(rdram, ctx, _addr)                          \
++        : FAST_READ##n(_addr); }())
++#define READ8(addr) L3_LER(uint8_t, 8, addr, )
++#define READ16(addr) L3_LER(uint16_t, 16, addr, )
++#define READ32(addr) L3_LER(uint32_t, 32, addr, )
++#define READ64(addr) L3_LER(uint64_t, 64, addr, )
++#define READ128(addr) L3_LER(__m128i, 128, addr, &~0xFu)
++#define L3_ESCREVER(T, n, addr, val, mask)                                         \
++    do                                                                             \
++    {                                                                              \
++        uint32_t _addr = (uint32_t)(addr) mask;                                    \
++        if (::godhand_nativas::l3Especial(_addr, kL3Id))                           \
++            runtime->Store##n(rdram, ctx, _addr, (val));                           \
++        else                                                                       \
++        {                                                                          \
++            ps2TraceGuestWrite(rdram, _addr, n / 8u, (T)(val), 0u, "WRITE" #n, ctx); \
++            FAST_WRITE##n(_addr, (val));                                           \
++        }                                                                          \
++    } while (0)
++#define WRITE8(addr, val) L3_ESCREVER(uint8_t, 8, addr, val, )
++#define WRITE16(addr, val) L3_ESCREVER(uint16_t, 16, addr, val, )
++#define WRITE32(addr, val) L3_ESCREVER(uint32_t, 32, addr, val, )
++#define WRITE64(addr, val) L3_ESCREVER(uint64_t, 64, addr, val, )
++#define WRITE128(addr, val)                                                          \
++    do                                                                               \
++    {                                                                                \
++        uint32_t _addr = (uint32_t)(addr) & ~0xFu;                                   \
++        __m128i _value = (val);                                                      \
++        if (::godhand_nativas::l3Especial(_addr, kL3Id))                             \
++            runtime->Store128(rdram, ctx, _addr, _value);                            \
++        else                                                                         \
++        {                                                                            \
++            const uint64_t _lo = static_cast<uint64_t>(PS2_EXTRACT_EPI64_0(_value)); \
++            const uint64_t _hi = static_cast<uint64_t>(PS2_EXTRACT_EPI64_1(_value)); \
++            ps2TraceGuestWrite(rdram, _addr, 16u, _lo, _hi, "WRITE128", ctx);        \
++            FAST_WRITE128(_addr, _value);                                            \
++        }                                                                            \
++    } while (0)
++#endif

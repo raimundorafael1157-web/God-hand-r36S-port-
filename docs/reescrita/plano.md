@@ -147,3 +147,26 @@ Rótulos: **medido**, **código**, **terceiros** (fonte externa), **hipótese**.
   levantadas em `docs/reescrita/lote3-WIP.txt`.
 - **Estado:** sem pacote do aparelho (ganho isolado abaixo do ruído das rodadas). Pausado em 05/12 a pedido do usuário
   para ajudar o renderizador próprio; retomar o lote 3 quando o renderizador sair com a imagem certa.
+
+## Lote 3 (05/12, PC; `patches/R2-reescrita-lote3.patch`, aplica sobre o lote 2)
+- **Como montar (código):** `python3 -I runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gera_lote3.py <generated>
+  runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/gerado/lote3_copias.cpp` lê o código gerado do disco do usuário
+  (a saída é dado do jogo e fica fora do git: `gerado/.gitignore`). Sem o jogo: `gera_lote3.py --vazio <saída>`. Depois
+  rodar o cmake de novo (o glob precisa ver o arquivo novo) e `r2.sh build-pc`.
+- **O que faz (código):** copia 26 funções com filhas das árvores ChkLine (131E10, 12ED60, 12F288, 12F4C8, 12F750,
+  130700, 135EC8, 136030, 1361A0, 136458, 1365B8), 151398 (151990, 151CC0, 151688, 151FA0, 150F68, 151168, 150DC8,
+  31A650), 107360 e cModel_Trans (14A3E8, 14D828, 14DFD8, 31A6B0, 31A600). Cada `jal` (132 chamadas, 44 filhas) vira
+  `l3Chama()`: mesma cobrança do agendador e mesmas saídas do despacho, sem a busca na tabela. A filha vai por ponteiro
+  resolvido na instalação (nativa do lote 1/2, outra cópia ou a recompilada). `jalr` e `jr` por tabela continuam no
+  despacho. Auditoria nos READ/WRITE das cópias conta acessos fora da RAM/scratchpad.
+- **Teste diferencial (medido, PC, luta, 150 s, todos os registradores):** 41 funções (lotes 1+2+3), 1.726 execuções
+  checadas, **0 diferentes**, 0 abandonadas, 0 "nativa parou". Auditoria: 0 acessos fora da RAM/scratchpad.
+- **Imagem (medido):** 4945 idêntico desligado × ligado. 4946: 5 pixels com diferença 1, a mesma que aparece entre a
+  rodada desligada e a do teste diferencial (que roda só as recompiladas): variação entre rodadas.
+- **Perfil no PC (medido):** despacho 112,8 mil → 104,4 mil por field (−7,4%); tempo próprio do lote 3 209 → 142
+  amostras (−32%; 12F750 31→14, 12ED60 29→12, 151398 21→10); lotes 1+2 173 → 93; total sem a espera 1.506 → 1.346
+  (−10,6%, com ruído A/A ~6%).
+- **Ressalva (hipótese):** o despacho também olha um contador interno de `jr` (`g_guestJumpSerial`) no caso pc == alvo;
+  `l3Chama` não tem acesso a ele. Nas filhas destas árvores um `jr` pelo despacho sai com pc != alvo.
+- **Próximo (hipótese):** medir no aparelho; depois reescrever à mão 12F750, 12ED60 e 151398 (registradores em
+  variáveis locais, sem gravar pc a cada instrução), com as cópias como referência no teste diferencial.
