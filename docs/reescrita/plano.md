@@ -115,3 +115,35 @@ Rótulos: **medido**, **código**, **terceiros** (fonte externa), **hipótese**.
     não de reescrever as folhas isoladas.
 - **Próximo:** reescrever `func_001F8AD8` (200 instruções, 1,41%) com `func_2A3930`, `sceVu0ApplyMatrix` e as outras
   filhas por dentro. Depois, medir o custo do despacho por chamada (quantas chamadas por field, quanto cada uma custa).
+
+## Perfil do aparelho (rodada F do pacote a6b0d3bc, 04/12; medido no R36H)
+- 27.333 amostras da GameThread: gs-wait 44,4%, vu1 27,4%, ee 20,3%, gif 4,1%, vif 2,7%, iop 1,2%.
+- Do "ee" (5.538 amostras), 46% é o laço de espera de vblank da `main` (`func_002B4BC0` 34,1% + `func_0030AC40` 12,2%)
+  e 5,5% é `func_0031A538`, cujo pc quente (0x31A5F0) é o `sw` em `D1_CHCR` que dispara o DMA do VIF1: o GS/VU1 roda
+  síncrono dentro desse store (código). **Código do jogo de verdade ≈ 10% da thread (~40 ms/field).**
+- Depois disso a cauda é longa: nenhuma função passa de 1,7%; as 60 maiores somam ~30% do ee.
+- **Leitura (hipótese):** com o gráfico de hoje, a reescrita sozinha dá no máximo ~+15% de fields/s. Ela passa a
+  decidir o fps depois que o renderizador próprio tirar GS/VU1 do caminho.
+
+## Lote 2 (04–05/12, PC; `patches/R2-reescrita-lote2.patch`)
+- Montado sobre `R2-proprio-extras.patch` (a pilha exata do a6b0d3bc não aplica: falha no hunk cd8f de
+  `gs_gpu_raster.inc`). Atrás de `PS2X_NATIVAS=1`.
+- **Novas (13):** sceVu0ApplyMatrix, sceVu0CopyVector, capVu0Length, _sceVu0ecossin, sceVu0RotMatrixX/Y/Z,
+  sceVu0RotMatrix, func_002A38E8, MtxMultiply, Tramp_001F7DF8_00101E28, MtxInitRotVec e func_001F8AD8 (teste da caixa
+  do objeto contra o volume de visão, com as filhas chamadas direto em C++). Cada uma tem `corpo_*` (sem o pc final)
+  para as mães chamarem sem o despacho.
+- **Correção do teste diferencial (código):** dentro da recompilada de uma função testada, as outras da lista rodam
+  recompiladas e sem teste (`g_dentroDaRecompilada`). Antes, um teste aninhado sobrescrevia a RAM guardada e dava
+  diferenças falsas.
+- **Teste diferencial (medido, PC, luta, todos os registradores):** 0 diferenças em todas (ex.: ApplyMatrix 100.867
+  chamadas/300 checadas; MtxMultiply 96.000/296; MtxInitRotVec 20.760/220; func_001F8AD8 10.421/210).
+- **Imagem (medido):** quadros 4945 e 4946 idênticos desligado × ligado (0 pixels).
+- **Perfil no PC (medido, 150 s, dois pares):** o bloco reescrito caiu ~40% (146→87 e 125→77 amostras); o tempo
+  próprio total sem a espera caiu 3,4% e 5,3%, dentro do ruído A/A (~6%).
+- **Custo do despacho (medido no PC, novo relatório `[gs-prof]` com `PS2X_PROF=2`):** ~112,6 mil
+  `dispatchGuestBranch` por field a ~25–35 ns (≈2,8 ms/field) e ~48,2 mil checkpoints do agendador a ~42 ns. Com o
+  lote 2 ligado: ~108,0 mil (−4%). **Hipótese:** no A35 isso pesa dezenas de % do código do jogo; não medido no aparelho.
+- **De fora:** cModel_Trans (jalr e árvore funda) e ChkLine (árvore 12ED60→12F288/12F750...). Plano e árvores
+  levantadas em `docs/reescrita/lote3-WIP.txt`.
+- **Estado:** sem pacote do aparelho (ganho isolado abaixo do ruído das rodadas). Pausado em 05/12 a pedido do usuário
+  para ajudar o renderizador próprio; retomar o lote 3 quando o renderizador sair com a imagem certa.

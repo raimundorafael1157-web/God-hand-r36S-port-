@@ -1,0 +1,848 @@
+diff --git a/runtime/ps2xRuntime/include/ps2_prof.h b/runtime/ps2xRuntime/include/ps2_prof.h
+index 1a402f1..e60b7ea 100644
+--- a/runtime/ps2xRuntime/include/ps2_prof.h
++++ b/runtime/ps2xRuntime/include/ps2_prof.h
+@@ -96,6 +96,7 @@ namespace ps2x_prof
+     };
+ 
+     inline Counters g_game;
++    inline std::atomic<uint64_t> g_fieldTick{0}; // ultimo vblank (field) do agendador, para o relatorio por field
+ 
+     constexpr uint32_t kSampleEvery = 128; // power of two
+ 
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+index 0965cdf..4a64c58 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
+@@ -2861,6 +2861,7 @@ void EeScheduler::processEvent(const EeEvent &event)
+                 m_runtime.gs().unlockDisplaySnapshot();
+             }
+         }
++        ps2x_prof::g_fieldTick.store(m_vsyncTick, std::memory_order_relaxed); // reescrita lote 2: chamadas por field
+         ps2xVu1SnapVblank(m_vsyncTick); // R2 fase 1 (diagnostico): marca de field no PS2X_VU1_SNAP
+         {   // R1 (measurement): PS2X_GS_FIELD_DUMP=<from>,<to>,<dir> latches the displayed image at this vblank on the
+             // guest timeline (deterministic, unlike the host window's latch) and writes <dir>/gsfield-<tick>.ppm.
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+index 769692b..4f756f9 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/godhand_nativas_lista.h
+@@ -14,4 +14,36 @@ namespace godhand_nativas
+     // nativas_vu0.cpp: biblioteca matematica do SDK (VU0 em modo macro)
+     void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+     void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++
++    // Corpos (sem o pc final), para as nativas que chamam outras direto, sem o despacho
++    void corpo_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0ApplyMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0CopyVector(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_capVu0Length(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo__sceVu0ecossin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0RotMatrixX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0RotMatrixY(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0RotMatrixZ(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_sceVu0RotMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_func_002A38E8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_MtxMultiply(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_Tramp_001F7DF8_00101E28(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    bool corpo_MtxInitRotVec(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void corpo_func_001F8AD8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++
++    // nativas_lote2.cpp (lote 2): folhas do VU0 que faltavam e func_001F8AD8 com as filhas por dentro
++    void nat_sceVu0ApplyMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_sceVu0CopyVector(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_capVu0Length(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat__sceVu0ecossin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_sceVu0RotMatrixX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_sceVu0RotMatrixY(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_sceVu0RotMatrixZ(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_sceVu0RotMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_func_002A38E8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_MtxMultiply(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_Tramp_001F7DF8_00101E28(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_MtxInitRotVec(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
++    void nat_func_001F8AD8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+ }
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+index 9dba800..5ef751e 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas.cpp
+@@ -36,6 +36,20 @@ namespace godhand_nativas
+         Nativa g_lista[] = {
+             {0x0030A2E0u, "sceVu0MulMatrix", &nat_sceVu0MulMatrix},
+             {0x002A3930u, "func_002A3930", &nat_func_002A3930},
++            // lote 2
++            {0x0030A2B0u, "sceVu0ApplyMatrix", &nat_sceVu0ApplyMatrix},
++            {0x0030A538u, "sceVu0CopyVector", &nat_sceVu0CopyVector},
++            {0x001F7DF8u, "capVu0Length", &nat_capVu0Length},
++            {0x0030A5D0u, "_sceVu0ecossin", &nat__sceVu0ecossin},
++            {0x0030A700u, "sceVu0RotMatrixX", &nat_sceVu0RotMatrixX},
++            {0x0030A7B8u, "sceVu0RotMatrixY", &nat_sceVu0RotMatrixY},
++            {0x0030A650u, "sceVu0RotMatrixZ", &nat_sceVu0RotMatrixZ},
++            {0x0030A870u, "sceVu0RotMatrix", &nat_sceVu0RotMatrix},
++            {0x002A38E8u, "func_002A38E8", &nat_func_002A38E8},
++            {0x00147548u, "MtxMultiply", &nat_MtxMultiply},
++            {0x00101E28u, "Tramp_001F7DF8_00101E28", &nat_Tramp_001F7DF8_00101E28},
++            {0x00147728u, "MtxInitRotVec", &nat_MtxInitRotVec},
++            {0x001F8AD8u, "func_001F8AD8", &nat_func_001F8AD8},
+         };
+         constexpr size_t kTotal = sizeof(g_lista) / sizeof(g_lista[0]);
+ 
+@@ -119,9 +133,19 @@ namespace godhand_nativas
+ 
+         void relatorioAs10s();
+ 
++        // Lote 2: a recompilada de uma funcao testada chama outras da lista (RotMatrix chama _sceVu0ecossin...). Dentro
++        // dela, as outras rodam recompiladas e sem teste: um teste dentro do outro trocava os buffers de RAM guardados
++        // (estaticos) e dava diferencas falsas; e assim a comparacao fica nativa inteira x recompilada inteira.
++        int g_dentroDaRecompilada = 0;
++
+         void chamadaChecada(Nativa &n, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+         {
+             ++n.chamadas;
++            if (g_dentroDaRecompilada > 0)
++            {
++                n.original(rdram, ctx, runtime);
++                return;
++            }
+             const bool agora = n.chamadas <= g_first || (n.chamadas % g_every) == 0u;
+             if (!agora)
+             {
+@@ -151,7 +175,9 @@ namespace godhand_nativas
+             std::memcpy(rdram, ramAntes.data(), PS2_RAM_SIZE);
+             std::memcpy(sp, spAntes.data(), PS2_SCRATCHPAD_SIZE);
+             *ctx = antes;
++            ++g_dentroDaRecompilada;
+             n.original(rdram, ctx, runtime);
++            --g_dentroDaRecompilada;
+             const uint32_t retorno = GPR_U32((&antes), 31);
+             if (!nativaOk || ctx->pc != retorno)
+             {
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote2.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote2.cpp
+new file mode 100755
+index 0000000..123a7b1
+--- /dev/null
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_lote2.cpp
+@@ -0,0 +1,628 @@
++// Reescrita lote 2 (docs/reescrita/plano.md): as folhas da biblioteca matematica do VU0 que faltavam e a primeira
++// funcao "pai" (func_001F8AD8) com as filhas chamadas direto em C++, sem runtime->dispatchGuestBranch.
++//
++// Regra de cada corpo_*: deixa registradores, VU0 e memoria exatamente como a recompilada deixaria, menos o pc (quem
++// chama decide). A aritmetica usa as mesmas operacoes do codigo gerado (PS2_VMUL/PS2_VADD/PS2_VSUB com o clamp do VU,
++// FPU_ADD_S/FPU_SUB_S, mesmas mascaras), entao o resultado e o mesmo bit a bit no PC (SSE) e no aparelho (NEON via
++// sse2neon). As chamadas entre elas nao pagam o despacho (busca na tabela, eventos de desvio, cobranca do agendador).
++// Diferenca de proposito: nenhum ponto de parada do agendador dentro delas (as do lote 1 tambem nao tem).
++
++#include "godhand_nativas_lista.h"
++
++#include <cstring>
++
++#include "ps2_runtime.h"
++#include "ps2_runtime_macros.h"
++
++namespace godhand_nativas
++{
++    namespace
++    {
++        template <int L>
++        inline __m128 bc(__m128 v) { return _mm_shuffle_ps(v, v, _MM_SHUFFLE(L, L, L, L)); }
++
++        // grava em `destino` so os campos da mascara (como o .xyzw das instrucoes do VU)
++        template <int X, int Y, int Z, int W>
++        inline void campos(__m128 &destino, __m128 valor)
++        {
++            destino = _mm_blendv_ps(destino, valor, _mm_castsi128_ps(_mm_set_epi32(W ? -1 : 0, Z ? -1 : 0, Y ? -1 : 0, X ? -1 : 0)));
++        }
++
++        inline float lerFloat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t endereco)
++        {
++            const uint32_t bits = READ32(endereco);
++            float f;
++            std::memcpy(&f, &bits, sizeof(f));
++            return f;
++        }
++
++        inline void gravarFloat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t endereco, float f)
++        {
++            uint32_t bits;
++            std::memcpy(&bits, &f, sizeof(bits));
++            WRITE32(endereco, bits);
++        }
++
++        inline void setF(R5900Context *ctx, int i, uint32_t bits) { std::memcpy(&ctx->f[i], &bits, sizeof(bits)); }
++
++        inline uint32_t sp(R5900Context *ctx) { return GPR_U32(ctx, 29); }
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Folhas
++
++    // sceVu0ApplyMatrix(a0 = destino, a1 = matriz, a2 = vetor) @0x30A2B0: vf4..vf7 = matriz, vf8 = vetor,
++    // vf9 = vf4*x + vf5*y + vf6*z + vf7*w (o ACC fica com as tres primeiras parcelas).
++    void corpo_sceVu0ApplyMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t a1 = GPR_U32(ctx, 5);
++        ctx->vu0_vf[4] = _mm_castsi128_ps(READ128(ADD32(a1, 0)));
++        ctx->vu0_vf[5] = _mm_castsi128_ps(READ128(ADD32(a1, 16)));
++        ctx->vu0_vf[6] = _mm_castsi128_ps(READ128(ADD32(a1, 32)));
++        ctx->vu0_vf[7] = _mm_castsi128_ps(READ128(ADD32(a1, 48)));
++        const __m128 v = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 6), 0)));
++        ctx->vu0_vf[8] = v;
++        __m128 acc = PS2_VMUL(ctx->vu0_vf[4], bc<0>(v));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[5], bc<1>(v)));
++        acc = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[6], bc<2>(v)));
++        ctx->vu0_acc = acc;
++        ctx->vu0_vf[9] = PS2_VADD(acc, PS2_VMUL(ctx->vu0_vf[7], bc<3>(v)));
++        WRITE128(ADD32(GPR_U32(ctx, 4), 0), _mm_castps_si128(ctx->vu0_vf[9]));
++    }
++
++    // sceVu0CopyVector(a0 = destino, a1 = origem) @0x30A538: lq a2 / sq a2 (a2 fica com o vetor inteiro).
++    void corpo_sceVu0CopyVector(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        SET_GPR_VEC(ctx, 6, READ128(ADD32(GPR_U32(ctx, 5), 0)));
++        WRITE128(ADD32(GPR_U32(ctx, 4), 0), GPR_VEC(ctx, 6));
++    }
++
++    // capVu0Length(a0 = vetor) @0x1F7DF8: f0 = v0 = sqrt(x*x + y*y + z*z), pelo Q do VU0 (com o clamp e os flags).
++    void corpo_capVu0Length(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        __m128 &vf4 = ctx->vu0_vf[4];
++        vf4 = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 4), 0)));
++        campos<1, 1, 1, 0>(vf4, PS2_VMUL(vf4, vf4));
++        campos<1, 0, 0, 0>(vf4, PS2_VADD(vf4, bc<1>(vf4)));
++        campos<1, 0, 0, 0>(vf4, PS2_VADD(vf4, bc<2>(vf4)));
++        ctx->vu0_q = ps2VuSqrt(ctx->vu0_status, _mm_cvtss_f32(bc<0>(vf4)));
++        campos<1, 0, 0, 0>(vf4, PS2_VADD(ctx->vu0_vf[0], _mm_set1_ps(ctx->vu0_q)));
++        SET_GPR_VEC(ctx, 2, _mm_castps_si128(vf4));
++        setF(ctx, 0, GPR_U32(ctx, 2));
++    }
++
++    // _sceVu0ecossin @0x30A5D0 (rotina interna das RotMatrix): com o angulo em vf6.x e a3 = quadrante, poe o seno em
++    // vf4.x e o cosseno em vf4.y pela serie com as constantes de 0x3C3C90 (t0 fica com esse endereco).
++    void corpo__sceVu0ecossin(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        __m128 *vf = ctx->vu0_vf;
++        SET_GPR_S32(ctx, 8, (int32_t)0x003C3C90);
++        vf[5] = _mm_castsi128_ps(FAST_READ128(0x3C3C90u));
++        campos<0, 0, 0, 1>(vf[6], _mm_shuffle_ps(vf[6], vf[6], _MM_SHUFFLE(0, 3, 2, 1))); // vmr32.w
++        campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[0], bc<0>(vf[6])));
++        campos<1, 0, 0, 0>(vf[6], PS2_VMUL(vf[6], vf[6]));
++        campos<0, 1, 1, 1>(vf[4], PS2_VMUL(vf[4], bc<0>(vf[0])));
++        vf[8] = PS2_VMUL(vf[5], bc<3>(vf[6]));
++        vf[5] = PS2_VSUB(vf[0], vf[0]);
++        vf[8] = PS2_VMUL(vf[8], bc<0>(vf[6]));
++        campos<1, 1, 1, 0>(vf[8], PS2_VMUL(vf[8], bc<0>(vf[6])));
++        campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[4], bc<3>(vf[8])));
++        campos<1, 1, 0, 0>(vf[8], PS2_VMUL(vf[8], bc<0>(vf[6])));
++        campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[4], bc<2>(vf[8])));
++        campos<1, 0, 0, 0>(vf[8], PS2_VMUL(vf[8], bc<0>(vf[6])));
++        campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[4], bc<1>(vf[8])));
++        campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[4], bc<0>(vf[8])));
++        campos<1, 1, 0, 0>(vf[4], PS2_VADD(vf[5], bc<0>(vf[4])));
++        campos<1, 0, 0, 0>(vf[7], PS2_VMUL(vf[4], vf[4]));
++        campos<0, 0, 0, 1>(vf[7], PS2_VSUB(vf[0], bc<0>(vf[7])));
++        ctx->vu0_q = ps2VuSqrt(ctx->vu0_status, _mm_cvtss_f32(bc<3>(vf[7])));
++        campos<1, 0, 0, 0>(vf[7], PS2_VADD(vf[0], _mm_set1_ps(ctx->vu0_q)));
++        if (GPR_U64(ctx, 7) != 0u)
++            campos<1, 0, 0, 0>(vf[4], PS2_VSUB(vf[5], bc<0>(vf[7])));
++        else
++            campos<1, 0, 0, 0>(vf[4], PS2_VADD(vf[5], bc<0>(vf[7])));
++    }
++
++    namespace
++    {
++        // Comeco comum de sceVu0RotMatrixX/Y/Z: f12 = pi/2 -+ angulo (a3 = 1 se o angulo e negativo), vf6 = t0 = os
++        // bits dele, a2 = ra; chama _sceVu0ecossin (ra so muda no meio e volta de a2).
++        inline void rotComeco(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            setF(ctx, 0, 0u);
++            ctx->fcr31 = (FPU_C_OLT_S(ctx->f[12], ctx->f[0])) ? (ctx->fcr31 | 0x800000) : (ctx->fcr31 & ~0x800000);
++            SET_GPR_S32(ctx, 1, (int32_t)((uint32_t)16329 << 16));
++            SET_GPR_U64(ctx, 1, GPR_U64(ctx, 1) | (uint64_t)(uint16_t)4059);
++            setF(ctx, 0, GPR_U32(ctx, 1));
++            if (!(ctx->fcr31 & 0x800000))
++            {
++                ctx->f[12] = FPU_SUB_S(ctx->f[0], ctx->f[12]);
++                SET_GPR_U64(ctx, 7, 0u);
++            }
++            else
++            {
++                ctx->f[12] = FPU_ADD_S(ctx->f[0], ctx->f[12]);
++                SET_GPR_S32(ctx, 7, 1);
++            }
++            uint32_t bits;
++            std::memcpy(&bits, &ctx->f[12], sizeof(bits));
++            SET_GPR_U32(ctx, 8, bits);
++            ctx->vu0_vf[6] = _mm_castsi128_ps(GPR_VEC(ctx, 8));
++            SET_GPR_U64(ctx, 6, GPR_U64(ctx, 31));
++            corpo__sceVu0ecossin(rdram, ctx, runtime);
++            SET_GPR_U64(ctx, 31, GPR_U64(ctx, 6));
++        }
++
++        // Fim comum: a3 = 4 linhas, destino[i] = (vf6 vf7 vf8 vf9) * origem[i]; a0, a1 andam 64 bytes.
++        inline void rotLaco(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            __m128 *vf = ctx->vu0_vf;
++            uint32_t a0 = GPR_U32(ctx, 4), a1 = GPR_U32(ctx, 5);
++            for (int i = 0; i < 4; ++i)
++            {
++                vf[4] = _mm_castsi128_ps(READ128(a1));
++                __m128 acc = PS2_VMUL(vf[6], bc<0>(vf[4]));
++                acc = PS2_VADD(acc, PS2_VMUL(vf[7], bc<1>(vf[4])));
++                acc = PS2_VADD(acc, PS2_VMUL(vf[8], bc<2>(vf[4])));
++                ctx->vu0_acc = acc;
++                vf[5] = PS2_VADD(acc, PS2_VMUL(vf[9], bc<3>(vf[4])));
++                WRITE128(a0, _mm_castps_si128(vf[5]));
++                a1 = ADD32(a1, 16);
++                a0 = ADD32(a0, 16);
++            }
++            SET_GPR_S32(ctx, 7, 0);
++            SET_GPR_S32(ctx, 5, (int32_t)a1);
++            SET_GPR_S32(ctx, 4, (int32_t)a0);
++        }
++    }
++
++    // sceVu0RotMatrixX(a0 = destino, a1 = origem, f12 = angulo) @0x30A700
++    void corpo_sceVu0RotMatrixX(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        rotComeco(rdram, ctx, runtime);
++        __m128 *vf = ctx->vu0_vf;
++        vf[6] = vf[5];
++        vf[7] = vf[5];
++        vf[8] = vf[5];
++        vf[9] = vf[5];
++        campos<1, 0, 0, 0>(vf[6], PS2_VADD(vf[5], bc<3>(vf[0])));
++        campos<0, 0, 0, 1>(vf[9], PS2_VADD(vf[5], bc<3>(vf[0])));
++        campos<0, 0, 1, 1>(vf[4], PS2_VSUB(vf[4], vf[4]));
++        campos<0, 0, 1, 0>(vf[7], PS2_VADD(vf[5], bc<0>(vf[4])));
++        campos<0, 1, 0, 0>(vf[7], PS2_VADD(vf[5], bc<1>(vf[4])));
++        campos<0, 1, 0, 0>(vf[8], PS2_VSUB(vf[5], bc<0>(vf[4])));
++        campos<0, 0, 1, 0>(vf[8], PS2_VADD(vf[5], bc<1>(vf[4])));
++        rotLaco(rdram, ctx, runtime);
++    }
++
++    // sceVu0RotMatrixY @0x30A7B8
++    void corpo_sceVu0RotMatrixY(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        rotComeco(rdram, ctx, runtime);
++        __m128 *vf = ctx->vu0_vf;
++        vf[6] = vf[5];
++        vf[7] = vf[5];
++        vf[8] = vf[5];
++        vf[9] = vf[5];
++        campos<0, 1, 0, 0>(vf[7], PS2_VADD(vf[5], bc<3>(vf[0])));
++        campos<0, 0, 0, 1>(vf[9], PS2_VADD(vf[5], bc<3>(vf[0])));
++        campos<0, 0, 1, 1>(vf[4], PS2_VSUB(vf[4], vf[4]));
++        campos<0, 0, 1, 0>(vf[6], PS2_VSUB(vf[5], bc<0>(vf[4])));
++        campos<1, 0, 0, 0>(vf[6], PS2_VADD(vf[5], bc<1>(vf[4])));
++        campos<1, 0, 0, 0>(vf[8], PS2_VADD(vf[5], bc<0>(vf[4])));
++        campos<0, 0, 1, 0>(vf[8], PS2_VADD(vf[5], bc<1>(vf[4])));
++        rotLaco(rdram, ctx, runtime);
++    }
++
++    // sceVu0RotMatrixZ @0x30A650
++    void corpo_sceVu0RotMatrixZ(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        rotComeco(rdram, ctx, runtime);
++        __m128 *vf = ctx->vu0_vf;
++        vf[6] = vf[5];
++        vf[7] = vf[5];
++        vf[9] = vf[0];
++        campos<1, 1, 1, 0>(vf[9], PS2_VSUB(vf[9], vf[9]));
++        vf[8] = _mm_shuffle_ps(vf[9], vf[9], _MM_SHUFFLE(0, 3, 2, 1)); // vmr32
++        campos<0, 0, 1, 1>(vf[4], PS2_VSUB(vf[4], vf[4]));
++        campos<0, 1, 0, 0>(vf[6], PS2_VADD(vf[5], bc<0>(vf[4])));
++        campos<1, 0, 0, 0>(vf[6], PS2_VADD(vf[5], bc<1>(vf[4])));
++        campos<1, 0, 0, 0>(vf[7], PS2_VSUB(vf[5], bc<0>(vf[4])));
++        campos<0, 1, 0, 0>(vf[7], PS2_VADD(vf[5], bc<1>(vf[4])));
++        rotLaco(rdram, ctx, runtime);
++    }
++
++    // func_002A38E8 @0x2A38E8 (folha): carrega a matriz de a1 em vf4..vf7 e faz o mesmo que func_002A3930 com o vetor
++    // de a2: vf12 = M * (x, y, z, 1), clipping em v0, grava em a0.
++    void corpo_func_002A38E8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        const uint32_t a1 = GPR_U32(ctx, 5);
++        ctx->vu0_vf[4] = _mm_castsi128_ps(READ128(ADD32(a1, 0)));
++        ctx->vu0_vf[5] = _mm_castsi128_ps(READ128(ADD32(a1, 16)));
++        ctx->vu0_vf[6] = _mm_castsi128_ps(READ128(ADD32(a1, 32)));
++        ctx->vu0_vf[7] = _mm_castsi128_ps(READ128(ADD32(a1, 48)));
++        // o resto e o func_002A3930 lendo o vetor de a2 em vez de a1
++        const uint64_t a1Velho = GPR_U64(ctx, 5);
++        SET_GPR_U64(ctx, 5, GPR_U64(ctx, 6));
++        corpo_func_002A3930(rdram, ctx, runtime);
++        SET_GPR_U64(ctx, 5, a1Velho);
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Funcoes com filhas: as filhas sao chamadas direto. ra recebe o endereco de volta antes de cada filha, como o jal
++    // faria (algumas filhas gravam ra na pilha ou copiam para a2).
++
++    // MtxMultiply @0x147548: quadro de 16 bytes com ra e sceVu0MulMatrix.
++    void corpo_MtxMultiply(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0xFFFFFFF0u));
++        WRITE64(sp(ctx), GPR_U64(ctx, 31));
++        SET_GPR_U32(ctx, 31, 0x147558u);
++        corpo_sceVu0MulMatrix(rdram, ctx, runtime);
++        SET_GPR_U64(ctx, 31, READ64(sp(ctx)));
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 16u));
++    }
++
++    // Tramp_001F7DF8_00101E28 @0x101E28: o mesmo quadro em volta de capVu0Length.
++    void corpo_Tramp_001F7DF8_00101E28(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0xFFFFFFF0u));
++        WRITE64(sp(ctx), GPR_U64(ctx, 31));
++        SET_GPR_U32(ctx, 31, 0x101E38u);
++        corpo_capVu0Length(rdram, ctx, runtime);
++        SET_GPR_U64(ctx, 31, READ64(sp(ctx)));
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 16u));
++    }
++
++    namespace
++    {
++        enum class Eixo { X, Y, Z };
++        // jal para uma RotMatrix com a0 = a1 = s0 e f12 = *(s1 + 4*eixo); `volta` = endereco depois do jal
++        inline void rotEm(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, Eixo e, uint32_t volta)
++        {
++            ctx->f[12] = lerFloat(rdram, ctx, runtime, ADD32(GPR_U32(ctx, 17), 4u * static_cast<uint32_t>(e)));
++            SET_GPR_U64(ctx, 4, GPR_U64(ctx, 16));
++            SET_GPR_U64(ctx, 5, GPR_U64(ctx, 16));
++            SET_GPR_U32(ctx, 31, volta);
++            switch (e)
++            {
++            case Eixo::X: corpo_sceVu0RotMatrixX(rdram, ctx, runtime); break;
++            case Eixo::Y: corpo_sceVu0RotMatrixY(rdram, ctx, runtime); break;
++            case Eixo::Z: corpo_sceVu0RotMatrixZ(rdram, ctx, runtime); break;
++            }
++        }
++
++        inline void quadroS0S1Entra(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, int a, int b)
++        {
++            SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0xFFFFFFD0u));
++            WRITE128(ADD32(sp(ctx), 32), GPR_VEC(ctx, 16));
++            WRITE128(ADD32(sp(ctx), 16), GPR_VEC(ctx, 17));
++            SET_GPR_U64(ctx, 16, GPR_U64(ctx, a));
++            WRITE64(sp(ctx), GPR_U64(ctx, 31));
++            SET_GPR_U64(ctx, 17, GPR_U64(ctx, b));
++        }
++
++        inline void quadroS0S1Sai(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++        {
++            SET_GPR_VEC(ctx, 16, READ128(ADD32(sp(ctx), 32)));
++            SET_GPR_VEC(ctx, 17, READ128(ADD32(sp(ctx), 16)));
++            SET_GPR_U64(ctx, 31, READ64(sp(ctx)));
++            SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 48u));
++        }
++    }
++
++    // sceVu0RotMatrix(a0 = destino, a1 = origem, a2 = angulos) @0x30A870: Z, depois Y, depois X.
++    void corpo_sceVu0RotMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        quadroS0S1Entra(rdram, ctx, runtime, 4, 6);
++        // a primeira chamada usa o a1 de quem chamou (as outras, a1 = s0)
++        ctx->f[12] = lerFloat(rdram, ctx, runtime, ADD32(GPR_U32(ctx, 17), 8));
++        SET_GPR_U32(ctx, 31, 0x30A890u);
++        corpo_sceVu0RotMatrixZ(rdram, ctx, runtime);
++        rotEm(rdram, ctx, runtime, Eixo::Y, 0x30A8A0u);
++        rotEm(rdram, ctx, runtime, Eixo::X, 0x30A8B0u);
++        quadroS0S1Sai(rdram, ctx, runtime);
++    }
++
++    // MtxInitRotVec(a0 = matriz, a1 = angulos, a2 = ordem) @0x147728: identidade e, para ordem 0..5, as tres rotacoes
++    // na ordem da tabela em 0x41EA00 (salto indireto). Ordem >= 6: so a identidade.
++    // Devolve false se saiu por um salto indireto desconhecido (o despacho ja deixou o pc).
++    bool corpo_MtxInitRotVec(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        __m128 *vf = ctx->vu0_vf;
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0xFFFFFFD0u));
++        SET_GPR_U64(ctx, 3, GPR_U64(ctx, 6) & (uint64_t)(uint16_t)0xFF);
++        WRITE128(ADD32(sp(ctx), 32), GPR_VEC(ctx, 16));
++        WRITE128(ADD32(sp(ctx), 16), GPR_VEC(ctx, 17));
++        SET_GPR_U64(ctx, 16, GPR_U64(ctx, 4));
++        WRITE64(sp(ctx), GPR_U64(ctx, 31));
++        SET_GPR_U64(ctx, 17, GPR_U64(ctx, 5));
++        vf[4] = vf[0];
++        vf[5] = _mm_shuffle_ps(vf[4], vf[4], _MM_SHUFFLE(0, 3, 2, 1));
++        vf[6] = _mm_shuffle_ps(vf[5], vf[5], _MM_SHUFFLE(0, 3, 2, 1));
++        vf[7] = _mm_shuffle_ps(vf[6], vf[6], _MM_SHUFFLE(0, 3, 2, 1));
++        const uint32_t s0 = GPR_U32(ctx, 16);
++        WRITE128(ADD32(s0, 48), _mm_castps_si128(vf[4]));
++        WRITE128(ADD32(s0, 32), _mm_castps_si128(vf[5]));
++        WRITE128(ADD32(s0, 16), _mm_castps_si128(vf[6]));
++        WRITE128(ADD32(s0, 0), _mm_castps_si128(vf[7]));
++        SET_GPR_U64(ctx, 2, (GPR_U64(ctx, 3) < (uint64_t)(int64_t)6) ? 1u : 0u);
++        const bool tabela = GPR_U64(ctx, 2) != 0u;
++        SET_GPR_S32(ctx, 2, (int32_t)((uint32_t)66 << 16));
++        if (tabela)
++        {
++            SET_GPR_S32(ctx, 3, (int32_t)SLL32(GPR_U32(ctx, 3), 2));
++            SET_GPR_S32(ctx, 2, (int32_t)ADD32(GPR_U32(ctx, 2), 0xFFFFEA00u));
++            SET_GPR_S32(ctx, 3, (int32_t)ADD32(GPR_U32(ctx, 3), GPR_U32(ctx, 2)));
++            SET_GPR_S32(ctx, 4, (int32_t)READ32(ADD32(GPR_U32(ctx, 3), 0)));
++            const uint32_t alvo = GPR_U32(ctx, 4);
++            switch (alvo)
++            {
++            case 0x147788u:
++                rotEm(rdram, ctx, runtime, Eixo::X, 0x147798u);
++                rotEm(rdram, ctx, runtime, Eixo::Y, 0x1477A8u);
++                rotEm(rdram, ctx, runtime, Eixo::Z, 0x147808u);
++                break;
++            case 0x1477B0u:
++                rotEm(rdram, ctx, runtime, Eixo::X, 0x1477C0u);
++                rotEm(rdram, ctx, runtime, Eixo::Z, 0x1477D0u);
++                rotEm(rdram, ctx, runtime, Eixo::Y, 0x147878u);
++                break;
++            case 0x1477D8u:
++                rotEm(rdram, ctx, runtime, Eixo::Y, 0x1477E8u);
++                rotEm(rdram, ctx, runtime, Eixo::X, 0x1477F8u);
++                rotEm(rdram, ctx, runtime, Eixo::Z, 0x147808u);
++                break;
++            case 0x147810u:
++                rotEm(rdram, ctx, runtime, Eixo::Y, 0x147820u);
++                rotEm(rdram, ctx, runtime, Eixo::Z, 0x147830u);
++                rotEm(rdram, ctx, runtime, Eixo::X, 0x147840u);
++                break;
++            case 0x147848u:
++                rotEm(rdram, ctx, runtime, Eixo::Z, 0x147858u);
++                rotEm(rdram, ctx, runtime, Eixo::X, 0x147868u);
++                rotEm(rdram, ctx, runtime, Eixo::Y, 0x147878u);
++                break;
++            case 0x147880u:
++                SET_GPR_U64(ctx, 4, GPR_U64(ctx, 16));
++                SET_GPR_U64(ctx, 6, GPR_U64(ctx, 17));
++                SET_GPR_U32(ctx, 31, 0x147890u);
++                SET_GPR_U64(ctx, 5, GPR_U64(ctx, 4));
++                corpo_sceVu0RotMatrix(rdram, ctx, runtime);
++                break;
++            default:
++                // como o codigo gerado: alvo fora da tabela conhecida vai pelo despacho (nunca visto)
++                ctx->pc = alvo;
++                (void)runtime->dispatchGuestBranch(rdram, ctx, alvo, 0x147780u, 0x0u, PS2Runtime::GuestBranchKind::IndirectJump, "JR");
++                return false;
++            }
++        }
++        quadroS0S1Sai(rdram, ctx, runtime);
++        return true;
++    }
++
++    // func_001F8AD8 @0x1F8AD8 (200 instrucoes): teste da caixa de um objeto contra o volume de visao. Monta os 8 cantos
++    // (centro em a0[0..2], meias medidas em a0[3..5]) no quadro de pilha, transforma pela matriz de visao
++    // (*(0x5CAFF0) + 0x80 vezes a matriz do objeto a1) e devolve v0 = 0 se os 8 cantos ficam todos fora do mesmo
++    // plano, 1 se nao. Filhas, todas direto: sceVu0ApplyMatrix, sceVu0CopyVector x3, MtxMultiply (sceVu0MulMatrix),
++    // func_002A38E8 e func_002A3930 x7.
++    void corpo_func_001F8AD8(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        auto S = [&](uint32_t o) { return ADD32(sp(ctx), o); };
++        auto fbits = [&](int i) { uint32_t b; std::memcpy(&b, &ctx->f[i], 4); return b; };
++        auto swc1 = [&](int fi, uint32_t endereco) { WRITE32(endereco, fbits(fi)); };
++        auto lwc1 = [&](int fi, uint32_t endereco) { setF(ctx, fi, READ32(endereco)); };
++        auto neg = [&](int fd, int fs) { ctx->f[fd] = FPU_NEG_S(ctx->f[fs]); };
++
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0xFFFFFE60u));
++        WRITE128(S(0x180), GPR_VEC(ctx, 16));
++        WRITE128(S(0x170), GPR_VEC(ctx, 17));
++        SET_GPR_S32(ctx, 16, (int32_t)S(0x20));
++        WRITE128(S(0x160), GPR_VEC(ctx, 18));
++        SET_GPR_U64(ctx, 17, GPR_U64(ctx, 4));
++        swc1(20, S(0x190));
++        SET_GPR_U64(ctx, 18, GPR_U64(ctx, 5));
++        WRITE128(S(0x150), GPR_VEC(ctx, 19));
++        WRITE128(S(0x140), GPR_VEC(ctx, 20));
++        WRITE128(S(0x130), GPR_VEC(ctx, 21));
++        WRITE128(S(0x120), GPR_VEC(ctx, 22));
++        WRITE128(S(0x110), GPR_VEC(ctx, 23));
++        WRITE128(S(0x100), GPR_VEC(ctx, 30));
++        WRITE64(S(0xF0), GPR_U64(ctx, 31));
++        SET_GPR_S32(ctx, 1, (int32_t)0x3F800000);
++        setF(ctx, 20, GPR_U32(ctx, 1));
++        const uint32_t s1 = GPR_U32(ctx, 17);
++        lwc1(2, ADD32(s1, 0));
++        lwc1(1, ADD32(s1, 4));
++        lwc1(0, ADD32(s1, 8));
++        swc1(2, S(0));
++        swc1(1, S(4));
++        swc1(0, S(8));
++        swc1(20, S(0xC));
++        ctx->vu0_vf[4] = _mm_castsi128_ps(READ128(S(0)));
++        WRITE128(S(0x20), _mm_castps_si128(ctx->vu0_vf[4]));
++        // centro pela matriz do objeto
++        SET_GPR_U64(ctx, 4, GPR_U64(ctx, 16));
++        SET_GPR_U64(ctx, 5, GPR_U64(ctx, 18));
++        SET_GPR_U32(ctx, 31, 0x1F8B50u);
++        SET_GPR_U64(ctx, 6, GPR_U64(ctx, 16));
++        corpo_sceVu0ApplyMatrix(rdram, ctx, runtime);
++        ctx->vu0_vf[4] = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 16), 0)));
++        WRITE128(S(0x10), _mm_castps_si128(ctx->vu0_vf[4]));
++        SET_GPR_S32(ctx, 30, (int32_t)S(0x10));
++        lwc1(0, S(0x10));
++        if (GPR_U64(ctx, 29) != GPR_U64(ctx, 30)) // sempre (fp = sp + 0x10)
++        {
++            lwc1(1, S(0x14));
++            lwc1(2, S(0x18));
++            swc1(0, S(0));
++            swc1(1, S(4));
++            swc1(2, S(8));
++        }
++        // as tres linhas de cima da matriz do objeto
++        for (uint32_t i = 0; i < 3u; ++i)
++        {
++            static const uint32_t kVolta[3] = {0x1F8B84u, 0x1F8B90u, 0x1F8B9Cu};
++            SET_GPR_S32(ctx, 4, (int32_t)S(0x30 + 0x10 * i));
++            SET_GPR_U32(ctx, 31, kVolta[i]);
++            if (i == 0)
++                SET_GPR_U64(ctx, 5, GPR_U64(ctx, 18));
++            else
++                SET_GPR_S32(ctx, 5, (int32_t)ADD32(GPR_U32(ctx, 18), 0x10u * i));
++            corpo_sceVu0CopyVector(rdram, ctx, runtime);
++        }
++        // os 8 cantos
++        SET_GPR_S32(ctx, 18, (int32_t)S(0x80));
++        lwc1(6, ADD32(s1, 0xC));
++        SET_GPR_U64(ctx, 23, GPR_U64(ctx, 18));
++        lwc1(8, ADD32(s1, 0x14));
++        SET_GPR_S32(ctx, 18, (int32_t)S(0xA0));
++        neg(7, 6);
++        SET_GPR_U64(ctx, 20, GPR_U64(ctx, 18));
++        lwc1(3, S(0));
++        lwc1(1, S(4));
++        neg(2, 8);
++        lwc1(4, S(8));
++        SET_GPR_S32(ctx, 18, (int32_t)S(0xB0));
++        lwc1(0, ADD32(s1, 0x10));
++        SET_GPR_U64(ctx, 22, GPR_U64(ctx, 18));
++        swc1(3, S(0x60));
++        SET_GPR_S32(ctx, 17, (int32_t)S(0x70));
++        swc1(1, S(0x64));
++        SET_GPR_S32(ctx, 18, (int32_t)S(0xC0));
++        swc1(4, S(0x68));
++        SET_GPR_U64(ctx, 19, GPR_U64(ctx, 18));
++        swc1(20, S(0x6C));
++        neg(5, 0);
++        swc1(7, S(0x70));
++        SET_GPR_S32(ctx, 18, (int32_t)S(0xD0));
++        swc1(0, ADD32(GPR_U32(ctx, 17), 4));
++        SET_GPR_U64(ctx, 21, GPR_U64(ctx, 18));
++        swc1(2, ADD32(GPR_U32(ctx, 17), 8));
++        SET_GPR_S32(ctx, 2, (int32_t)0x005D0000);
++        swc1(20, ADD32(GPR_U32(ctx, 17), 0xC));
++        SET_GPR_S32(ctx, 18, (int32_t)S(0xE0));
++        const uint32_t s3 = GPR_U32(ctx, 19), s4 = GPR_U32(ctx, 20), s5 = GPR_U32(ctx, 21), s6 = GPR_U32(ctx, 22),
++                       s7 = GPR_U32(ctx, 23), s2 = GPR_U32(ctx, 18);
++        swc1(2, ADD32(s3, 8));
++        SET_GPR_S32(ctx, 16, (int32_t)S(0x30));
++        swc1(6, S(0x80));
++        SET_GPR_U64(ctx, 4, GPR_U64(ctx, 16));
++        swc1(7, S(0x90));
++        SET_GPR_U64(ctx, 6, GPR_U64(ctx, 16));
++        swc1(6, S(0xA0));
++        swc1(7, S(0xB0));
++        swc1(6, S(0xC0));
++        swc1(0, ADD32(s7, 4));
++        swc1(2, ADD32(s7, 8));
++        swc1(0, S(0x94));
++        swc1(8, S(0x98));
++        swc1(0, ADD32(s4, 4));
++        swc1(8, ADD32(s4, 8));
++        swc1(5, ADD32(s6, 4));
++        swc1(2, ADD32(s6, 8));
++        swc1(5, ADD32(s3, 4));
++        swc1(20, ADD32(s7, 0xC));
++        swc1(20, S(0x9C));
++        swc1(20, ADD32(s4, 0xC));
++        swc1(20, ADD32(s6, 0xC));
++        swc1(20, ADD32(s3, 0xC));
++        swc1(7, S(0xD0));
++        swc1(6, S(0xE0));
++        SET_GPR_S32(ctx, 5, (int32_t)READ32(ADD32(GPR_U32(ctx, 2), 0xFFFFAFF0u)));
++        swc1(5, ADD32(s2, 4));
++        swc1(8, ADD32(s2, 8));
++        SET_GPR_S32(ctx, 5, (int32_t)ADD32(GPR_U32(ctx, 5), 0x80u));
++        swc1(20, ADD32(s2, 0xC));
++        swc1(5, ADD32(s5, 4));
++        swc1(8, ADD32(s5, 8));
++        SET_GPR_U32(ctx, 31, 0x1F8C9Cu);
++        swc1(20, ADD32(s5, 0xC));
++        // matriz de visao * matriz do objeto (em sp + 0x30)
++        corpo_MtxMultiply(rdram, ctx, runtime);
++        // primeiro canto carrega a matriz; os outros 7 usam vf4..vf7
++        SET_GPR_U64(ctx, 6, GPR_U64(ctx, 17));
++        SET_GPR_U64(ctx, 5, GPR_U64(ctx, 16));
++        SET_GPR_U32(ctx, 31, 0x1F8CACu);
++        SET_GPR_U64(ctx, 4, GPR_U64(ctx, 30));
++        corpo_func_002A38E8(rdram, ctx, runtime);
++        struct Canto
++        {
++            int reg;          // registrador com o endereco do canto (0 = sp + 0x90)
++            uint32_t volta;   // endereco depois do jal
++        };
++        static const Canto kCantos[7] = {{23, 0x1F8CB8u}, {20, 0x1F8CC4u}, {0, 0x1F8CD0u}, {22, 0x1F8CE0u},
++                                         {19, 0x1F8CECu}, {18, 0x1F8CF8u}, {21, 0x1F8D04u}};
++        for (int i = 0; i < 7; ++i)
++        {
++            if (kCantos[i].reg == 0)
++                SET_GPR_S32(ctx, 5, (int32_t)S(0x90));
++            else
++                SET_GPR_U64(ctx, 5, GPR_U64(ctx, kCantos[i].reg));
++            SET_GPR_U32(ctx, 31, kCantos[i].volta);
++            SET_GPR_U64(ctx, 4, GPR_U64(ctx, 30));
++            corpo_func_002A3930(rdram, ctx, runtime);
++            if (i == 2)
++                SET_GPR_U64(ctx, 16, GPR_U64(ctx, 2)); // flags dos 4 primeiros cantos
++        }
++        SET_GPR_U64(ctx, 4, GPR_U64(ctx, 2)); // flags dos 4 ultimos
++        // fora do mesmo plano nos 8: (s0 tem o bit nos 4 primeiros) e (a0 nos 4 ultimos), plano por plano
++        static const uint32_t kPlanos[6] = {0x208208u, 0x104104u, 0x082082u, 0x041041u, 0x820820u, 0x410410u};
++        const uint64_t f0 = GPR_U64(ctx, 16), f1 = GPR_U64(ctx, 4);
++        uint64_t v1 = 0u, v0 = 1u;
++        for (uint32_t m : kPlanos)
++        {
++            v1 = f0 & m;
++            if (v1 == m && (f1 & v1) == v1)
++            {
++                v0 = 0u;
++                break;
++            }
++        }
++        SET_GPR_U64(ctx, 3, v1);
++        SET_GPR_U64(ctx, 2, v0);
++        // volta
++        SET_GPR_VEC(ctx, 16, READ128(S(0x180)));
++        SET_GPR_VEC(ctx, 17, READ128(S(0x170)));
++        SET_GPR_VEC(ctx, 18, READ128(S(0x160)));
++        SET_GPR_VEC(ctx, 19, READ128(S(0x150)));
++        SET_GPR_VEC(ctx, 20, READ128(S(0x140)));
++        SET_GPR_VEC(ctx, 21, READ128(S(0x130)));
++        SET_GPR_VEC(ctx, 22, READ128(S(0x120)));
++        SET_GPR_VEC(ctx, 23, READ128(S(0x110)));
++        SET_GPR_VEC(ctx, 30, READ128(S(0x100)));
++        SET_GPR_U64(ctx, 31, READ64(S(0xF0)));
++        lwc1(20, S(0x190));
++        SET_GPR_S32(ctx, 29, (int32_t)ADD32(sp(ctx), 0x1A0u));
++    }
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // Pontos de entrada (a tabela): corpo + pc = ra
++
++#define GH_NATIVA(nome)                                                          \
++    void nat_##nome(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)      \
++    {                                                                            \
++        corpo_##nome(rdram, ctx, runtime);                                                \
++        ctx->pc = GPR_U32(ctx, 31);                                              \
++    }
++
++    GH_NATIVA(sceVu0ApplyMatrix)
++    GH_NATIVA(sceVu0CopyVector)
++    GH_NATIVA(capVu0Length)
++    GH_NATIVA(_sceVu0ecossin)
++    GH_NATIVA(sceVu0RotMatrixX)
++    GH_NATIVA(sceVu0RotMatrixY)
++    GH_NATIVA(sceVu0RotMatrixZ)
++    GH_NATIVA(sceVu0RotMatrix)
++    GH_NATIVA(func_002A38E8)
++    GH_NATIVA(MtxMultiply)
++    GH_NATIVA(Tramp_001F7DF8_00101E28)
++    GH_NATIVA(func_001F8AD8)
++#undef GH_NATIVA
++
++    void nat_MtxInitRotVec(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        if (corpo_MtxInitRotVec(rdram, ctx, runtime))
++            ctx->pc = GPR_U32(ctx, 31);
++    }
++}
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+index 9a61c7f..908cbce 100644
+--- a/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/godhand_nativas/nativas_vu0.cpp
+@@ -27,7 +27,7 @@ namespace godhand_nativas
+     // sceVu0MulMatrix(a0 = destino, a1 = A, a2 = B) @0x30A2E0: destino[i] = A * B[i], i = 0..3 (linhas de 16 bytes).
+     // Recompilada: lqc2 vf4..vf7 = A; a3 = 4; laco: vf8 = B[i]; ACC = vf4*vf8.x + vf5*vf8.y + vf6*vf8.z;
+     // vf9 = ACC + vf7*vf8.w; sqc2 vf9 -> destino; a3--, a2 += 16, a0 += 16; jr ra.
+-    void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    void corpo_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const uint32_t a1 = GPR_U32(ctx, 5);
+         uint32_t a0 = GPR_U32(ctx, 4), a2 = GPR_U32(ctx, 6);
+@@ -51,12 +51,17 @@ namespace godhand_nativas
+         SET_GPR_S32(ctx, 7, 0);
+         SET_GPR_S32(ctx, 6, static_cast<int32_t>(a2));
+         SET_GPR_S32(ctx, 4, static_cast<int32_t>(a0));
++    }
++
++    void nat_sceVu0MulMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        corpo_sceVu0MulMatrix(rdram, ctx, runtime);
+         ctx->pc = GPR_U32(ctx, 31);
+     }
+ 
+     // func_002A3930 @0x2A3930 (folha, 29 instrucoes): vf12 = vf4*v.x + vf5*v.y + vf6*v.z + vf7*vf0.w com v = *(a1);
+     // vclipw.xyz vf12, vf12w; *(a0) = vf12; v0 = flags de clipping. Transforma um ponto pela matriz em vf4..vf7.
+-    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    void corpo_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+     {
+         const __m128 v = _mm_castsi128_ps(READ128(ADD32(GPR_U32(ctx, 5), 0)));
+         ctx->vu0_vf[8] = v;
+@@ -78,6 +83,11 @@ namespace godhand_nativas
+         ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | flags) & 0xFFFFFF;
+         WRITE128(ADD32(GPR_U32(ctx, 4), 0), _mm_castps_si128(r));
+         SET_GPR_U32(ctx, 2, ctx->vu0_clip_flags & 0x00FFFFFFu);
++    }
++
++    void nat_func_002A3930(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
++    {
++        corpo_func_002A3930(rdram, ctx, runtime);
+         ctx->pc = GPR_U32(ctx, 31);
+     }
+ }
+diff --git a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+index 6a27ba3..a54a17a 100644
+--- a/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
++++ b/runtime/ps2xRuntime/src/lib/gs/gpu/gs_gpu_raster.inc
+@@ -2614,6 +2614,45 @@ void main()
+             }
+             for (int i = 0; i < ps2x_prof::Count; ++i)
+                 prev[i] = cur[i];
++            // Reescrita lote 2: custo do despacho entre funcoes do jogo (dispatchGuestBranch), estimado pelas chamadas
++            // cronometradas (1 em 128) sem o tempo da funcao chamada e sem o caminho do agendador (sched, a parte).
++            {
++                static ps2x_prof::SampledSnapshot sPrev;
++                static double bias = -1.0;
++                static uint64_t t0Ticks = 0u;
++                static std::chrono::steady_clock::time_point t0Clock;
++                if (bias < 0.0)
++                {
++                    bias = ps2x_prof::emptyIntervalTicks();
++                    t0Ticks = ps2x_prof::ticks();
++                    t0Clock = std::chrono::steady_clock::now();
++                }
++                const ps2x_prof::SampledSnapshot sNow = ps2x_prof::sampledSnapshot();
++                static uint64_t fieldPrev = 0u;
++                const uint64_t fieldNow = ps2x_prof::g_fieldTick.load(std::memory_order_relaxed);
++                const uint64_t fields = fieldNow - std::min(fieldPrev, fieldNow);
++                const uint64_t hw = ps2x_prof::ticksPerSecondFromHardware();
++                const double segs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0Clock).count();
++                const double tps = hw ? double(hw) : (segs > 0.0 ? double(ps2x_prof::ticks() - t0Ticks) / segs : 0.0);
++                for (int sec : {int(ps2x_prof::Dispatch), int(ps2x_prof::Sched)})
++                {
++                    const uint64_t calls = sNow.calls[sec] - sPrev.calls[sec], timed = sNow.timed[sec] - sPrev.timed[sec];
++                    double own = 0.0;
++                    for (int q = 0; q < ps2x_prof::Count; ++q)
++                        own += std::max(0.0, double(sNow.inside[sec][q] - sPrev.inside[sec][q]) -
++                                                 double(sNow.intervals[sec][q] - sPrev.intervals[sec][q]) * bias);
++                    if (timed > 0u && tps > 0.0)
++                    {
++                        const double ms = own * double(calls) / double(timed) / tps * 1e3;
++                        std::fprintf(stderr, "[gs-prof] %s: %llu chamadas em %llu fields (%.0f por field), %llu cronometradas, %.1f ms, %.1f ns por chamada\n",
++                                     ps2x_prof::kNames[sec], (unsigned long long)calls, (unsigned long long)fields,
++                                     fields ? double(calls) / double(fields) : 0.0, (unsigned long long)timed, ms,
++                                     calls ? ms * 1e6 / double(calls) : 0.0);
++                    }
++                }
++                sPrev = sNow;
++                fieldPrev = fieldNow;
++            }
+         }
+         std::fprintf(stderr, "[gs-raster] flush por motivo (vezes/vazios/ms):");
+         for (int i = 0; i < 8; ++i)
