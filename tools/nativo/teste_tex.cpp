@@ -402,6 +402,37 @@ int main(int argc, char **argv)
         if (!(semDec && semSubir))
             ++falhas;
     }
+    {   // upload (IMAGE) com os mesmos bytes nao derruba a textura; com um byte diferente, derruba
+        const uint64_t t0 = 0x2800 | (2ull << 14) | (0x13ull << 20) | (6ull << 26) | (6ull << 30) | (1ull << 34) | (1ull << 35) |
+                            (0x3F00ull << 37) | (1ull << 61);
+        gs.reg(TEX0_1, t0);
+        gs.reg(CLAMP_1, 0);
+        sprite(320, 192, 64);
+        std::vector<uint8_t> d(64 * 64);
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x)
+                d[y * 64 + x] = uint8_t(ref::le(0x13, 0x2800, 2, x, y));
+        auto sobe = [&]() {
+            gs.reg(BITBLTBUF, (0x2800ull << 32) | (2ull << 48) | (0x13ull << 56));
+            gs.reg(TRXPOS, 0);
+            gs.reg(TRXREG, 64ull | (64ull << 32));
+            gs.reg(TRXDIR, 0);
+            gs.imagem(d.data(), uint32_t(d.size()));
+        };
+        const uint64_t dec = gs.texturas.decodificacoes;
+        sobe();
+        sprite(320, 192, 64);
+        const bool igual = gs.texturas.decodificacoes == dec && gs.uploadsIguais == 1;
+        d[100] ^= 0x33;
+        sobe();
+        ref::tex0(t0, 0);
+        sprite(320, 192, 64);
+        const bool mudou = gs.texturas.decodificacoes == dec + 1;
+        confere("T8 depois do upload mudado", 320, 192, [&](uint32_t x, uint32_t y) { return Gs::paraFbo(ref::cor(t0, texa, x, y)); });
+        std::printf("%-32s %s\n", "upload igual / mudado", igual && mudou ? "ok" : "DIFERE");
+        if (!(igual && mudou))
+            ++falhas;
+    }
     std::printf("decodificacoes %llu subidas %llu iguais %llu paletas %llu cargas de CLUT %llu\n",
                 (unsigned long long)gs.texturas.decodificacoes, (unsigned long long)gs.texturas.subidas,
                 (unsigned long long)gs.texturas.iguais, (unsigned long long)gs.texturas.paletasNovas,

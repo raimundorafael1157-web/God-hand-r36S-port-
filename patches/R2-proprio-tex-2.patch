@@ -1,0 +1,118 @@
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
+index f20f242..b3663ad 100644
+--- a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
++++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
+@@ -332,21 +332,44 @@ void main(){
+             const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
+             return GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
+         }
+-        void escreve(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
++        // Devolve se o valor na VRAM mudou.
++        bool escreve(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
+         {
+             const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
+             if (f.kind == GSSwizzle::Kind::Invalid)
+-                return;
++                return false;
+             const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
++            const size_t n = f.kind == GSSwizzle::Kind::Bits32 || f.kind == GSSwizzle::Kind::Bits24 ? 4u : f.kind == GSSwizzle::Kind::Bits16 ? 2u : 1u;
++            uint32_t velho = 0, novo = 0;
++            std::memcpy(&velho, &vram[loc.byte], n);
+             if (f.kind == GSSwizzle::Kind::Bits24)
+             {
+-                uint32_t velho;
+-                std::memcpy(&velho, &vram[loc.byte], 4);
+                 v = (velho & 0xFF000000u) | (v & 0x00FFFFFFu);
+                 std::memcpy(&vram[loc.byte], &v, 4);
+             }
+             else
+                 GSSwizzle::StoreAt(f, &vram[loc.byte], loc.shift, v);
++            std::memcpy(&novo, &vram[loc.byte], n);
++            if (novo == velho)
++                return false;
++            ultimoByteMudado = loc.byte;
++            return true;
++        }
++        // Escrita de transferencia: a textura so cai se o valor mudou (o jogo sobe de novo texturas iguais a cada quadro).
++        uint32_t ultimoByteMudado = 0, ultimaPaginaMudada = 0xFFFFFFFFu;
++        uint64_t paginasMudadas = 0, uploadsIguais = 0;
++        bool escreveTransfer(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
++        {
++            if (!escreve(psm, base, bw, x, y, v))
++                return false;
++            const uint32_t pg = ultimoByteMudado >> 13;
++            if (pg != ultimaPaginaMudada)
++            {
++                invalidaTexturas(pg, pg + 1u);
++                ultimaPaginaMudada = pg;
++                ++paginasMudadas;
++            }
++            return true;
+         }
+         static uint32_t bitsPorPixel(uint32_t psm)
+         {
+@@ -521,25 +544,29 @@ void main(){
+             descarrega();
+             trxdir = dir & 3u;
+             trxX = trxY = 0;
++            ultimaPaginaMudada = 0xFFFFFFFFu;
++            mudouNaTransfer = false;
+             if (trxdir == 0u)
+             {
+                 const uint32_t dbp = bits(bitblt, 32, 14), dbw = bits(bitblt, 48, 6), dpsm = bits(bitblt, 56, 6);
+                 const uint32_t dsax = bits(trxpos, 32, 11), dsay = bits(trxpos, 48, 11);
+                 const uint32_t rrw = bits(trxreg, 0, 12), rrh = bits(trxreg, 32, 12);
+-                destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh);
++                destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, false);
+             }
+             else if (trxdir == 2u)
+                 copiaLocal();
+         }
+         // A area de destino de uma escrita na VRAM vai mudar: texturas dessas paginas caem; alvos do mesmo formato
+         // recebem a area depois (pendentes), os de outro formato sao desfeitos.
+-        void destinoMuda(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++        // invalidaTex = false: as texturas caem depois, so nas paginas em que a escrita mudou algum valor (escreveTransfer).
++        void destinoMuda(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool invalidaTex = true)
+         {
+             if (w == 0 || h == 0)
+                 return;
+             uint32_t p0, p1;
+             paginas(psm, bp, bw, x + w, y + h, p0, p1);
+-            invalidaTexturas(p0, p1);
++            if (invalidaTex)
++                invalidaTexturas(p0, p1);
+             for (auto it = alvos.begin(); it != alvos.end();)
+             {
+                 Alvo &a = it->second;
+@@ -578,10 +605,10 @@ void main(){
+             uint32_t p0, p1;
+             paginas(spsm, sbp, sbw, ssax + rrw, ssay + rrh, p0, p1);
+             alvosParaVram(p0, p1);
+-            destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh);
++            destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, false);
+             for (uint32_t y = 0; y < rrh; ++y)
+                 for (uint32_t x = 0; x < rrw; ++x)
+-                    escreve(dpsm, dbp, dbw, dsax + x, dsay + y, le(spsm, sbp, sbw, ssax + x, ssay + y));
++                    escreveTransfer(dpsm, dbp, dbw, dsax + x, dsay + y, le(spsm, sbp, sbw, ssax + x, ssay + y));
+         }
+         // Local -> host: os bytes da area pedida (os alvos desenhados que ela cobre vao antes para a VRAM espelho).
+         void preparaLeitura(std::vector<uint8_t> &saida)
+@@ -631,14 +658,17 @@ void main(){
+                 else
+                     for (uint32_t j = 0; j < bitsPx / 8; ++j)
+                         v |= uint32_t(dados[(b >> 3) + j]) << (8 * j);
+-                escreve(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
++                mudouNaTransfer |= escreveTransfer(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
+                 if (++trxX == rrw)
+                 {
+                     trxX = 0;
+                     ++trxY;
++                    if (trxY == rrh && !mudouNaTransfer)
++                        ++uploadsIguais;
+                 }
+             }
+         }
++        bool mudouNaTransfer = false;
+ 
+         // --- estado do desenho e lotes ---
+         // O lote e desenhado com o estado de quando comecou (o registrador que fecha o lote ja mudou o estado atual).

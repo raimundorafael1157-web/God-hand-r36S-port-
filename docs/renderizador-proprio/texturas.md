@@ -33,3 +33,13 @@ Compilar: `g++ -std=c++20 -I $R/include tools/nativo/teste_tex.cpp $R/src/lib/gs
 - Rodar o `renderiza` no field 4945 com o patch e comparar com o gsfield-4946 (imagem e contagem de decodificações).
 - Hipóteses para o "claro/granulado" que este patch pode mexer: paletas de 4 bits com CSA erradas (corrigido) e LOD
   dos mipmaps pela GPU em vez do GS (testar `PS2X_PROPRIO_LODGS=1`).
+
+## 2ª versão (`patches/R2-proprio-tex-2.patch`, sobre 2e9d25f)
+- Medido no PC pela thread do renderizador com 2e9d25f: ~5.000–5.700 decodificações por 5 s no jogo, ~10 mil
+  uploads (56–62 MB) por 5 s, e ~11–14 fields/s contra ~14–16 antes.
+- Hipótese: o jogo sobe de novo, a cada quadro, texturas iguais às que já estão na VRAM, e cada upload derrubava as
+  páginas inteiras. Agora o upload (IMAGE) e a cópia local→local só derrubam as páginas em que algum valor mudou
+  (`escreveTransfer`); o alvo continua tratado pelo `destinoMuda` como antes. Contadores novos no Gs: `uploadsIguais`
+  (uploads em que nada mudou) e `paginasMudadas`.
+- Teste sintético: 23 casos ok, inclusive upload igual (sem decodificar) e upload com 1 byte mudado (decodifica e a
+  imagem bate).
