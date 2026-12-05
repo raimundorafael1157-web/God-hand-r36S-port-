@@ -395,10 +395,11 @@ int main(int argc, char **argv)
         sprite(192, 192, 64);
         confere("T4 outra CSA, sem decodificar", 192, 192, [&](uint32_t x, uint32_t y) { return Gs::paraFbo(ref::cor(t0, texa, x, y)); });
         const bool semDec = gs.texturas.decodificacoes == dec;
+        const uint64_t br = gs.texturas.brutoIgual;
         gs.invalidaTexturas(0x2900 >> 5, (0x2900 >> 5) + 1);
         sprite(256, 192, 64);
-        const bool semSubir = gs.texturas.subidas == sub && gs.texturas.decodificacoes == dec + 1;
-        std::printf("%-32s %s\n", "cache (paleta / conteudo igual)", semDec && semSubir ? "ok" : "DIFERE");
+        const bool semSubir = gs.texturas.subidas == sub && gs.texturas.decodificacoes == dec && gs.texturas.brutoIgual == br + 1;
+        std::printf("%-32s %s\n", "cache (paleta / bytes iguais)", semDec && semSubir ? "ok" : "DIFERE");
         if (!(semDec && semSubir))
             ++falhas;
     }

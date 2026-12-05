@@ -1,0 +1,89 @@
+diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+index 7855094..d4159c7 100644
+--- a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
++++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
+@@ -289,7 +289,7 @@ vec4 amostraGs(vec2 uv, float q) {
+         {
+             GLuint id = 0;
+             uint32_t tw = 0, th = 0, niveis = 1, p0 = 0, p1 = 0;
+-            uint64_t gens = 0, conteudo = 0, uso = 0;
++            uint64_t gens = 0, conteudo = 0, uso = 0, bruto = 0;
+             bool indices = false;
+         };
+         std::unordered_map<uint64_t, Entrada> mapa;
+@@ -306,7 +306,7 @@ vec4 amostraGs(vec2 uv, float q) {
+         uint32_t ultimaLinha = 0;
+         bool temUltima = false;
+         // estatisticas
+-        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0;
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0;
+         std::vector<uint32_t> px;
+         std::vector<uint8_t> ix;
+ 
+@@ -341,6 +341,14 @@ vec4 amostraGs(vec2 uv, float q) {
+             linhas.assign(kLinhas, Linha{});
+             temUltima = false;
+         }
++        // Hash dos bytes crus das paginas [p0, p1) da VRAM (bem mais barato que decodificar com o swizzle).
++        uint64_t hashBruto(uint32_t p0, uint32_t p1) const
++        {
++            uint64_t h = 0x51ED27ull;
++            for (uint32_t p = p0; p < p1 && p < p0 + kPaginas; ++p)
++                h = mistura(h, hashBytes(&vram[size_t(p % kPaginas) * 8192u], 8192u));
++            return h;
++        }
+         uint64_t somaGens(uint32_t p0, uint32_t p1) const
+         {
+             uint64_t s = 0;
+@@ -428,10 +436,15 @@ vec4 amostraGs(vec2 uv, float q) {
+                 px.assign(static_cast<size_t>(lw) * lh, 0u);
+             if (f.kind == GSSwizzle::Kind::Invalid)
+                 return;
++            cols.resize(lw);
++            for (uint32_t x = 0; x < lw; ++x)
++                cols[x] = GSSwizzle::ColumnPart(f, x & 2047u);
+             for (uint32_t y = 0; y < lh; ++y)
++            {
++                const GSSwizzle::AxisPart linha = GSSwizzle::RowPart(f, bp, bw, y & 2047u);
+                 for (uint32_t x = 0; x < lw; ++x)
+                 {
+-                    const auto loc = GSSwizzle::Locate(f, bp, bw, x & 2047u, y & 2047u);
++                    const auto loc = GSSwizzle::Combine(f, linha, cols[x]);
+                     const uint32_t v = GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
+                     const size_t o = static_cast<size_t>(y) * lw + x;
+                     if (indices)
+@@ -443,7 +456,9 @@ vec4 amostraGs(vec2 uv, float q) {
+                     else
+                         px[o] = aplicaTexa(texa, psm, de5551(v));
+                 }
++            }
+         }
++        std::vector<GSSwizzle::AxisPart> cols;
+ 
+         // A textura do TEX0 (com mipmaps se niveis > 1), validada pelas paginas; sobe para a GL so se o conteudo mudou.
+         // Liga a textura na unidade 0 e o atlas na unidade 1 (quando indexada). Deixa a unidade 0 ativa.
+@@ -492,6 +507,16 @@ vec4 amostraGs(vec2 uv, float q) {
+             const uint64_t gens = somaGens(p0, p1);
+             Entrada &e = mapa[chave];
+             e.uso = ++relogio;
++            uint64_t bruto = 0;
++            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
++            {
++                bruto = hashBruto(p0, p1);
++                if (e.id && e.p0 == p0 && e.p1 == p1 && e.bruto == bruto)
++                {   // as paginas foram tocadas, mas os bytes sao os mesmos: nada a fazer
++                    e.gens = gens;
++                    ++brutoIgual;
++                }
++            }
+             if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
+             {
+                 ++decodificacoes;
+@@ -530,6 +555,7 @@ vec4 amostraGs(vec2 uv, float q) {
+                 e.gens = gens;
+                 e.p0 = p0;
+                 e.p1 = p1;
++                e.bruto = bruto;
+                 e.conteudo = h;
+                 e.niveis = feitos;
+                 e.tw = r.tw;

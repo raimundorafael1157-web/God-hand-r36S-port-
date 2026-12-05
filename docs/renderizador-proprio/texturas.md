@@ -43,3 +43,12 @@ Compilar: `g++ -std=c++20 -I $R/include tools/nativo/teste_tex.cpp $R/src/lib/gs
   (uploads em que nada mudou) e `paginasMudadas`.
 - Teste sintético: 23 casos ok, inclusive upload igual (sem decodificar) e upload com 1 byte mudado (decodifica e a
   imagem bate).
+
+## 3ª versão (`patches/R2-proprio-tex-3.patch`, sobre a32ba09; só gs_proprio_tex.h)
+- Pacote do aparelho com 974c257 (sem este cache), segundo o coordenador: ~820 decodificações e 1.650 envios (9,3 MB)
+  por 5 s, 2 texturas guardadas, thread do GS em 100%.
+- Antes de decodificar uma textura cujas páginas foram tocadas, compara o hash dos bytes crus dessas páginas com o da
+  última decodificação; igual = nem decodifica nem envia (contador `brutoIgual`). Pega também páginas tocadas por
+  desenho/cópia que voltaram ao mesmo conteúdo.
+- Decodificação por linha (RowPart/ColumnPart do swizzle) em vez de Locate por texel.
+- Teste sintético: 23 casos ok.
