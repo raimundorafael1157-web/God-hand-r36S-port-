@@ -284,10 +284,10 @@ index 0b5e293..4bc2cea 100644
      std::vector<uint8_t> m_open;
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..7654582
+index 0000000..e65d517
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1387 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -675,6 +675,10 @@ index 0000000..7654582
 +            // Paginas em que uma escrita de outro formato caiu (alvoParcial): valem pela VRAM espelho ate um desenho do
 +            // alvo passar por elas; a ida do FBO para a VRAM pula essas (a volta pelo FBO perde o alfa acima de 0x80).
 +            std::vector<uint32_t> paginasVram;
++            // Paginas do FBO com desenho desde a ultima ida para a VRAM espelho (pelo retangulo dos vertices de cada lote,
++            // cortado pela tesoura): a escrita parcial so le essas. Indice = linha de paginas * fbw + coluna.
++            std::vector<uint8_t> paginaSuja;
++            uint32_t alturaPagina() const { return (psm == 0x02 || psm == 0x0A) ? 64u : 32u; }
 +            bool paginaVram(uint32_t fbp, uint32_t x, uint32_t y) const
 +            {
 +                if (paginasVram.empty())
@@ -893,6 +897,7 @@ index 0000000..7654582
 +                return;
 +            aplicaPendentes(fbp); // escritas que cairam no alvo entram no FBO antes (senao o FBO velho as apagaria da VRAM)
 +            a.sujo = false;
++            std::fill(a.paginaSuja.begin(), a.paginaSuja.end(), uint8_t(0));
 +            const uint32_t W = gl.larg, w = std::min(W, a.fbw * 64u), H = std::min(gl.alt, a.altura ? a.altura : gl.alt);
 +            static thread_local std::vector<uint32_t> px;
 +            px.resize(static_cast<size_t>(w) * H);
@@ -1102,15 +1107,19 @@ index 0000000..7654582
 +                    const uint32_t wr = q - (bp >> 5u), c = wr % wppr, l = wr / wppr;
 +                    inteira = c * wpw >= x && (c + 1u) * wpw <= x + w && l * wph >= y && (l + 1u) * wph <= y + h;
 +                }
-+                if (!inteira && a.desenhado && a.sujo && !a.paginaVram(fbp, tx, ty))
++                const bool suja = a.sujo && rel < a.paginaSuja.size() && a.paginaSuja[rel];
++                if (!inteira && a.desenhado && suja && !a.paginaVram(fbp, tx, ty))
 +                {
 +                    lePedacoAlvo(a, fbp, tx, ty, rw, rh);
++                    a.paginaSuja[rel] = 0;
 +                    invalidaTexturas(q, q + 1u);
 +                    ++paginasParciaisLidas;
 +                }
 +                else if (inteira)
 +                    ++paginasParciaisInteiras;
-+                pendentes.push_back({fbp, tx, ty, rw, rh});
++                if (std::none_of(pendentes.begin(), pendentes.end(), [&](const Pendente &p)
++                                 { return p.fbp == fbp && p.x == tx && p.y == ty && p.w == rw && p.h == rh; }))
++                    pendentes.push_back({fbp, tx, ty, rw, rh});
 +                if (std::find(a.paginasVram.begin(), a.paginasVram.end(), q) == a.paginasVram.end())
 +                    a.paginasVram.push_back(q);
 +                tocou = true;
@@ -1330,18 +1339,49 @@ index 0000000..7654582
 +            const uint32_t fbp = bits(frame[c], 0, 9), fbw = bits(frame[c], 16, 6), fpsm = bits(frame[c], 24, 6);
 +            Alvo &destino = alvo(fbp, fbw, fpsm, bits(scissor[c], 48, 11) + 1u);
 +            destino.sujo = true;
-+            if (!destino.paginasVram.empty())
-+            {   // as paginas que a tesoura deixa desenhar voltam a valer pelo FBO
-+                const uint32_t sx0 = bits(scissor[c], 0, 11), sx1 = bits(scissor[c], 16, 11), sy0 = bits(scissor[c], 32, 11),
-+                               sy1 = bits(scissor[c], 48, 11);
-+                const uint32_t tph = (destino.psm == 0x02 || destino.psm == 0x0A) ? 64u : 32u;
-+                auto &pv = destino.paginasVram;
-+                pv.erase(std::remove_if(pv.begin(), pv.end(), [&](uint32_t q)
-+                                        {
-+                                            const uint32_t rel = q - fbp, px0 = (rel % destino.fbw) * 64u, py0 = (rel / destino.fbw) * tph;
-+                                            return px0 <= sx1 && sx0 < px0 + 64u && py0 <= sy1 && sy0 < py0 + tph;
-+                                        }),
-+                         pv.end());
++            {   // retangulo do lote: vertices (x, y ja na tela quando w = 1; senao divididos por w) cortados pela tesoura
++                float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
++                bool todos = true;
++                for (size_t i = 0; i + 12u <= lote.size(); i += 12u)
++                {
++                    const float w = lote[i + 3];
++                    if (!(w > 0.0f))
++                    {
++                        todos = false;
++                        break;
++                    }
++                    const float vx = w == 1.0f ? lote[i] : lote[i] / w, vy = w == 1.0f ? lote[i + 1] : lote[i + 1] / w;
++                    bx0 = std::min(bx0, vx); by0 = std::min(by0, vy); bx1 = std::max(bx1, vx); by1 = std::max(by1, vy);
++                }
++                int32_t sx0 = int32_t(bits(scissor[c], 0, 11)), sx1 = int32_t(bits(scissor[c], 16, 11)), sy0 = int32_t(bits(scissor[c], 32, 11)),
++                        sy1 = int32_t(bits(scissor[c], 48, 11));
++                if (todos && bx0 <= bx1)
++                {
++                    sx0 = std::max(sx0, int32_t(std::floor(bx0)) - 1); sy0 = std::max(sy0, int32_t(std::floor(by0)) - 1);
++                    sx1 = std::min(sx1, int32_t(std::ceil(bx1)) + 1); sy1 = std::min(sy1, int32_t(std::ceil(by1)) + 1);
++                }
++                if (sx0 <= sx1 && sy0 <= sy1 && destino.fbw)
++                {
++                    const uint32_t tph = destino.alturaPagina(), fw = destino.fbw;
++                    const uint32_t linhas = (gl.alt + tph - 1u) / tph;
++                    if (destino.paginaSuja.size() != size_t(fw) * linhas)
++                        destino.paginaSuja.assign(size_t(fw) * linhas, uint8_t(1)); // sem historico: tudo sujo
++                    const uint32_t c0 = uint32_t(sx0) / 64u, c1 = std::min(fw - 1u, uint32_t(sx1) / 64u);
++                    const uint32_t l0 = uint32_t(sy0) / tph, l1 = std::min(linhas - 1u, uint32_t(sy1) / tph);
++                    for (uint32_t l = l0; l <= l1; ++l)
++                        for (uint32_t cc = c0; cc <= c1; ++cc)
++                            destino.paginaSuja[size_t(l) * fw + cc] = 1;
++                    if (!destino.paginasVram.empty())
++                    {   // as paginas que o lote pode ter desenhado voltam a valer pelo FBO
++                        auto &pv = destino.paginasVram;
++                        pv.erase(std::remove_if(pv.begin(), pv.end(), [&](uint32_t q)
++                                                {
++                                                    const uint32_t rel = q - fbp, cc = rel % fw, l = rel / fw;
++                                                    return cc >= c0 && cc <= c1 && l >= l0 && l <= l1;
++                                                }),
++                                 pv.end());
++                    }
++                }
 +            }
 +            destino.altura = std::min(gl.alt, std::max(destino.altura, bits(scissor[c], 48, 11) + 1u));
 +            if (!destino.desenhado)
