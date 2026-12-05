@@ -1,0 +1,940 @@
+diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+--- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
+@@ -2024,6 +2024,293 @@
+                      (unsigned long long)st.macBad, (unsigned long long)st.statusBad, (unsigned long long)st.vertices, (unsigned long long)st.exact);
+ }
+ 
++// R2 (VU1 nativo, PS2X_VU1_NATIVE_358): entrada 0x358 do cd8f (cenario com recorte), transcrita em vu1_native_358.inl.
++//   PS2X_VU1_NATIVE_358=1     : roda a versao nativa no lugar do original (mesmo caminho do PS2X_VU1_NATIVE=replace).
++//   PS2X_VU1_NATIVE_358=check : o original roda; a nativa roda numa copia e compara os bytes de cada XGKICK (leques e
++//                               faixa), a memoria do VU1 inteira, os registradores, as flags, o PC e os ciclos.
++namespace
++{
++    // Modelo de ciclos do 0x358: minimos quadrados (arredondado) contra o original no PC, 8850 chamadas de uma luta de
++    // 100 s (PS2X_VU1_NATIVE_358=check PS2X_VU1_NATIVE_358_CICLOS=1). Medido: exato em toda chamada sem recorte; com
++    // recorte o original gasta de 0 a 26 ciclos a mais (esperas que dependem da ordem dos eventos, nao modeladas).
++    // k358Base e a entrada 0x0C8 (a 0x358 soma 2). Rejeicao 5 nunca vista: 60 e hipotese (passo de +3 das outras).
++    constexpr bool k358Fitted = true;
++    constexpr int64_t k358Base = 47, k358Draw = 40, k358Back = 43, k358Mark = 39, k358Clip = 42;
++    constexpr int64_t k358Rej[6] = {44, 47, 51, 54, 57, 60};
++    constexpr int64_t k358Plane[6] = {42, 42, 42, 37, 37, 54};
++    constexpr int64_t k358Empty[6] = {0, 0, 6, 0, -18, 0};
++    constexpr int64_t k358Edge[6][4] = {{52, 37, 37, 2}, {0, 0, 0, 112}, {-2, 54, 54, 6}, {22, 63, 63, 20}, {31, 75, 75, 26}, {37, 89, 89, 37}};
++    constexpr int64_t k358FanBack = 22, k358FanDrawn = 33, k358FanVert = 25;
++}
++
++int VU1InterpreterAccess::native358Mode()
++{
++    static const int mode = []
++    {
++        const char *v = std::getenv("PS2X_VU1_NATIVE_358");
++        return !v || !*v || *v == '0' ? 0 : (std::strcmp(v, "check") == 0 ? 1 : 2);
++    }();
++    return mode;
++}
++
++// Ciclos (do inicio ate o fim do XGKICK da faixa, como o original com o flush do fim): soma por caminho, ajustada
++// contra o original no PC (PS2X_VU1_NATIVE_358=check, formula exata em todas as chamadas conferidas).
++uint64_t VU1InterpreterAccess::native358Cycles(const Native358Info &info, uint32_t startPc)
++{
++    int64_t c = k358Base + (startPc == 0x0C8u ? 0 : 2);
++    c += k358Draw * info.pDraw + k358Back * info.pBack + k358Mark * info.pMark + k358Clip * info.pClip;
++    for (uint32_t k = 0; k < 6u; ++k)
++        c += k358Rej[k] * info.pRej[k];
++    for (uint32_t p = 0; p < 6u; ++p)
++    {
++        c += k358Plane[p] * info.planeIn[p] + k358Empty[p] * info.planeEmpty[p];
++        for (uint32_t e = 0; e < 4u; ++e)
++            c += k358Edge[p][e] * info.edges[p][e];
++    }
++    c += k358FanBack * info.fanBack + k358FanDrawn * info.fanDrawn + k358FanVert * info.fanVerts;
++    return c > 0 ? static_cast<uint64_t>(c) : 1u;
++}
++
++static void n358LoadState(VU1InterpreterAccess::Native4dfe &n, const VU1State &s)
++{
++    for (uint32_t r = 0; r < 32u; ++r)
++        n.R[r] = _mm_loadu_ps(s.vf[r]);
++    n.R[32] = _mm_loadu_ps(s.acc);
++    for (uint32_t r = 0; r < 16u; ++r)
++        n.vi[r] = s.vi[r];
++    n.q = s.q; n.p = s.p; n.i = s.i; n.clip = s.clip; n.mac = s.mac; n.statusIn = s.status;
++}
++
++static uint32_t n358Status(const VU1InterpreterAccess::Native4dfe &n, const VU1InterpreterAccess::Native358Info &info)
++{
++    const auto nib = [](uint32_t m) { return ((m & 0xFu) ? 1u : 0u) | ((m & 0xF0u) ? 2u : 0u) | ((m & 0xF00u) ? 4u : 0u) | ((m & 0xF000u) ? 8u : 0u); };
++    const uint32_t sticky = (_mm_movemask_ps(n.stickyZero) ? 1u : 0u) | (_mm_movemask_ps(n.stickySign) ? 2u : 0u) | n.stickyScalar | nib(n.lastMac);
++    return ((n.statusIn & 0xFF0u) & ~0x30u) | info.lastDivDi | nib(n.lastMac) | ((sticky & 0x3Fu) << 6);
++}
++
++bool VU1InterpreterAccess::native358Replace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd)
++{
++    const uint32_t startPc = vu.m_state.pc;
++    const uint32_t top = vu.m_state.top & 0x3FFu;
++    const uint32_t count = static_cast<uint32_t>(static_cast<int16_t>(ldw(vuData, qaddr(static_cast<int32_t>(top), 0)) & 0xFFFFu) & vu.m_state.vi[8]) & 0xFFFFu;
++    if (count == 0u || count > 2048u || vu.m_state.vi[8] != 0x7FFF || !k358Fitted)
++        return false;
++    // O recorte pode passar de qualquer conta prevista: se o orcamento for curto, guarda a memoria para desfazer.
++    static thread_local std::vector<uint8_t> undo;
++    const bool tight = budgetEnd - vu.m_cycle < 4096ull + 3000ull * count;
++    if (tight)
++        undo.assign(vuData, vuData + 0x4000u);
++    alignas(16) static thread_local Native4dfe n;
++    static thread_local Native358Info info;
++    n = Native4dfe{};
++    n358LoadState(n, vu.m_state);
++    n.mem = vuData;
++    n.vuMutable = &vu;
++    static uint64_t runNs = 0, runCalls = 0, verts = 0, fans = 0, refused = 0;
++    const auto r0 = std::chrono::steady_clock::now();
++    if (!native358Run(vu, n, info))
++        return false; // forma impossivel: nada foi escrito
++    const uint64_t cycles = native358Cycles(info, startPc);
++    if (vu.m_cycle + cycles > budgetEnd)
++    {
++        ++refused;
++        if (tight)
++        {
++            std::memcpy(vuData, undo.data(), 0x4000u);
++            return false;
++        }
++        // impossivel pela conta do "tight"; segue (so muda o tempo)
++    }
++    runNs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - r0).count());
++    ++runCalls;
++    verts += n.vertices;
++    fans += info.kickSizes.size();
++    if ((runCalls & 8191u) == 0u)
++        std::fprintf(stderr, "[vu1-358] troca: chamadas %llu, %.2f us por chamada (so a conta), %.0f ns por vertice, XGKICKs do recorte %llu, recusadas (orcamento) %llu\n",
++                     (unsigned long long)runCalls, runNs / 1000.0 / runCalls, static_cast<double>(runNs) / static_cast<double>(verts),
++                     (unsigned long long)fans, (unsigned long long)refused);
++    for (uint32_t r = 1; r < 32u; ++r)
++        _mm_storeu_ps(vu.m_state.vf[r], n.R[r]);
++    _mm_storeu_ps(vu.m_state.acc, n.R[32]);
++    for (uint32_t r = 1; r < 16u; ++r)
++        vu.m_state.vi[r] = static_cast<int16_t>(n.vi[r]);
++    vu.m_state.q = n.q; vu.m_state.p = n.p; vu.m_state.i = n.i;
++    vu.m_state.clip = n.clip;
++    vu.m_workingClip = n.clip;
++    vu.m_state.mac = n.lastMac;
++    vu.m_state.status = n358Status(n, info);
++    const uint64_t end = vu.m_cycle + cycles;
++    vu.m_cycle = end - 2u;
++    // XGKICKs do recorte (tag do 0xCE0 e leques do 0xF90), na ordem, pelo mesmo caminho do XGKICK do VU1
++    for (size_t k = 0, at = 0; k < info.kickSizes.size(); at += info.kickSizes[k], ++k)
++    {
++        vu.resetXgkick();
++        std::memcpy(vu.m_xgkick.packet.data(), info.kickBytes.data() + at, info.kickSizes[k]);
++        vu.m_xgkick.totalBytes = info.kickSizes[k];
++        vu.m_xgkick.copiedBytes = info.kickSizes[k];
++        vu.m_xgkick.active = true;
++        vu.finishXgkick();
++    }
++    // faixa (0x340 XGKICK vi5): como o 0x20C0 nativo
++    static const bool mark358 = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_358_MARCA"); return !(v && *v == '0'); }();
++    g_vu1NativeStripKick = mark358;
++    vu.startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(n.vi[5])));
++    xgkickAdvance(vu, std::numeric_limits<uint64_t>::max() / 2u);
++    g_vu1NativeStripKick = false;
++    vu.m_cycle = end;
++    vu.m_state.cycles = end;
++    vu.m_state.pc = 0x358u;
++    vu.m_state.ebit = false;
++    vu1NormShadow.valid = false;
++    return true;
++}
++
++void VU1InterpreterAccess::native358Check(VU1Interpreter &vu, const VU1State &start, uint64_t startCycle, std::vector<uint8_t> &mem,
++                                          const uint8_t *finalMem, const std::vector<std::vector<uint8_t>> &packets, uint64_t budget)
++{
++    struct Stats { uint64_t runs = 0, ok = 0, bail = 0, kickBad = 0, memBad = 0, vfBad = 0, viBad = 0, accBad = 0, qpiBad = 0, clipBad = 0, macBad = 0, statusBad = 0, pcBad = 0, cycBad = 0;
++                   uint64_t vertices = 0, kicks = 0, kickBytes = 0, fans = 0, clips = 0, exact = 0, divZero = 0, minBudget = ~0ull, cycRealSum = 0, cycErrSum = 0, cycErrMax = 0; int printed = 0; };
++    static Stats st;
++    static const bool logCyc = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_358_CICLOS"); return v && *v == '1'; }();
++    alignas(16) static thread_local Native4dfe n;
++    static thread_local Native358Info info;
++    n = Native4dfe{};
++    n358LoadState(n, start);
++    n.mem = mem.data();
++    n.vuMutable = &vu;
++    const VU1State fin = vu.m_state;
++    vu.m_state.top = start.top;
++    info.seqOn = logCyc;
++    const bool ran = native358Run(vu, n, info);
++    vu.m_state = fin;
++    ++st.runs;
++    st.minBudget = std::min(st.minBudget, budget);
++    if (!ran)
++        ++st.bail;
++    else
++    {
++        st.vertices += n.vertices;
++        st.exact += n.exactOps;
++        st.clips += info.pClip;
++        st.divZero += info.divZero;
++        std::string diff;
++        auto note = [&](const char *t) { if (diff.size() < 1200) { diff += ' '; diff += t; } };
++        char t[200];
++        bool good = true;
++        // XGKICKs: os do recorte e a faixa (lida da copia no fim, como o PATH1 do original depois do E)
++        std::vector<std::vector<uint8_t>> mine;
++        for (size_t k = 0, at = 0; k < info.kickSizes.size(); at += info.kickSizes[k], ++k)
++            mine.emplace_back(info.kickBytes.begin() + at, info.kickBytes.begin() + at + info.kickSizes[k]);
++        {
++            const uint32_t qw = static_cast<uint32_t>(static_cast<uint16_t>(n.vi[5]));
++            const uint32_t bytes = n358PacketBytes(mem.data(), qw);
++            std::vector<uint8_t> f(bytes);
++            for (uint32_t b = 0; b < bytes; b += 16u)
++                std::memcpy(f.data() + b, mem.data() + (qw * 16u + b) % 0x4000u, 16u);
++            mine.push_back(std::move(f));
++        }
++        st.kicks += packets.size();
++        st.fans += info.kickSizes.size();
++        bool kb = mine.size() != packets.size();
++        if (kb)
++        {
++            std::snprintf(t, sizeof t, "xgkicks=%zu/%zu", mine.size(), packets.size());
++            note(t);
++        }
++        for (size_t k = 0; !kb && k < mine.size(); ++k)
++        {
++            st.kickBytes += packets[k].size();
++            if (mine[k].size() != packets[k].size() || std::memcmp(mine[k].data(), packets[k].data(), mine[k].size()) != 0)
++            {
++                kb = true;
++                size_t a = 0;
++                while (a + 4 <= std::min(mine[k].size(), packets[k].size()) && std::memcmp(&mine[k][a], &packets[k][a], 4) == 0)
++                    a += 4;
++                uint32_t x = 0, y = 0;
++                if (a + 4 <= mine[k].size()) std::memcpy(&x, &mine[k][a], 4);
++                if (a + 4 <= packets[k].size()) std::memcpy(&y, &packets[k][a], 4);
++                std::snprintf(t, sizeof t, "xgkick%zu(%zu/%zu bytes) byte %zu: %08x/%08x", k, mine[k].size(), packets[k].size(), a, x, y);
++                note(t);
++            }
++        }
++        if (kb) { ++st.kickBad; good = false; }
++        if (std::memcmp(mem.data(), finalMem, mem.size()) != 0)
++        {
++            ++st.memBad; good = false;
++            int shown = 0;
++            for (size_t a = 0; a < mem.size() && shown < 6; a += 4)
++            {
++                uint32_t x, y; std::memcpy(&x, &mem[a], 4); std::memcpy(&y, finalMem + a, 4);
++                if (x != y) { std::snprintf(t, sizeof t, "mem[qw %zx.%zu]=%08x/%08x", a / 16, (a / 4) & 3, x, y); note(t); ++shown; }
++            }
++        }
++        bool bad = false;
++        for (uint32_t r = 1; r < 32u; ++r)
++        {
++            uint32_t x[4], y[4]; _mm_storeu_ps(reinterpret_cast<float *>(x), n.R[r]); std::memcpy(y, fin.vf[r], 16);
++            if (std::memcmp(x, y, 16) != 0) { bad = true; std::snprintf(t, sizeof t, "vf%u=%08x,%08x,%08x,%08x/%08x,%08x,%08x,%08x", r, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]); note(t); }
++        }
++        if (bad) { ++st.vfBad; good = false; }
++        bad = false;
++        for (uint32_t r = 1; r < 16u; ++r)
++            if (static_cast<int16_t>(n.vi[r]) != static_cast<int16_t>(fin.vi[r])) { bad = true; std::snprintf(t, sizeof t, "vi%u=%d/%d", r, static_cast<int16_t>(n.vi[r]), fin.vi[r]); note(t); }
++        if (bad) { ++st.viBad; good = false; }
++        { uint32_t x[4]; _mm_storeu_ps(reinterpret_cast<float *>(x), n.R[32]); if (std::memcmp(x, fin.acc, 16) != 0) { ++st.accBad; good = false; note("acc"); } }
++        if (std::memcmp(&n.q, &fin.q, 4) || std::memcmp(&n.p, &fin.p, 4) || std::memcmp(&n.i, &fin.i, 4))
++        {
++            ++st.qpiBad; good = false;
++            uint32_t a, b; std::memcpy(&a, &n.q, 4); std::memcpy(&b, &fin.q, 4);
++            std::snprintf(t, sizeof t, "q/p/i (q %08x/%08x)", a, b); note(t);
++        }
++        if (fin.pc != 0x358u) { ++st.pcBad; good = false; std::snprintf(t, sizeof t, "pc=358/%x", fin.pc); note(t); }
++        if (n.clip != fin.clip) { ++st.clipBad; good = false; std::snprintf(t, sizeof t, "clip=%x/%x", n.clip, fin.clip); note(t); }
++        if (n.lastMac != fin.mac) { ++st.macBad; good = false; std::snprintf(t, sizeof t, "mac=%x/%x", n.lastMac, fin.mac); note(t); }
++        const uint32_t status = n358Status(n, info);
++        if ((status & 0xFFFu) != (fin.status & 0xFFFu)) { ++st.statusBad; good = false; std::snprintf(t, sizeof t, "status=%x/%x", status, fin.status); note(t); }
++        const uint64_t real = vu.m_cycle - startCycle;
++        if (k358Fitted)
++        {   // ciclos: contados a parte (o modelo nao e exato com recorte; nao entra em "identicas")
++            const uint64_t model = native358Cycles(info, start.pc);
++            st.cycRealSum += real;
++            if (model != real)
++            {
++                const uint64_t e = model > real ? model - real : real - model;
++                ++st.cycBad; st.cycErrSum += e; st.cycErrMax = std::max(st.cycErrMax, e);
++            }
++        }
++        static uint64_t logged = 0u;
++        if (logCyc && logged < 150000u && (info.pClip != 0u || (st.runs & 7u) == 0u))
++        {   // dados do ajuste do modelo de ciclos: ciclos reais, pc, caminhos, planos, arestas, leque
++            std::string s = "[vu1-358-cyc] " + std::to_string(real) + " " + std::to_string(start.pc == 0x0C8u ? 1 : 0) + " " +
++                            std::to_string(info.pDraw) + " " + std::to_string(info.pBack) + " " + std::to_string(info.pMark) + " " + std::to_string(info.pClip);
++            for (uint32_t k = 0; k < 6u; ++k) s += " " + std::to_string(info.pRej[k]);
++            for (uint32_t p = 0; p < 6u; ++p) s += " " + std::to_string(info.planeIn[p]);
++            for (uint32_t p = 0; p < 6u; ++p) s += " " + std::to_string(info.planeEmpty[p]);
++            for (uint32_t p = 0; p < 6u; ++p) for (uint32_t e = 0; e < 4u; ++e) s += " " + std::to_string(info.edges[p][e]);
++            s += " " + std::to_string(info.fanBack) + " " + std::to_string(info.fanDrawn) + " " + std::to_string(info.fanVerts) + " " + std::to_string(info.lastPath) +
++                 " " + std::to_string(n.vertices) + " " + info.seq;
++            std::fprintf(stderr, "%s\n", s.c_str());
++            ++logged;
++        }
++        if (good)
++            ++st.ok;
++        else if (st.printed < 16)
++        {
++            ++st.printed;
++            std::fprintf(stderr, "[vu1-358] diferente (chamada %llu, %u vertices, recorte %u, leques %u, ultimo caminho %u):%s\n", (unsigned long long)st.runs, n.vertices,
++                         info.pClip, info.fanDrawn, info.lastPath, diff.c_str());
++        }
++    }
++    if ((st.runs & 1023u) == 0u)
++        std::fprintf(stderr, "[vu1-358] check: chamadas %llu identicas %llu abortou %llu | xgkick %llu mem %llu vf %llu vi %llu acc %llu qpi %llu clip %llu mac %llu status %llu pc %llu ciclos %llu | vertices %llu recortes %llu XGKICKs %llu (do recorte %llu, %llu bytes) exatas %llu divzero %llu | orcamento minimo %llu | ciclos: chamadas com erro %llu, erro total %llu de %llu, maximo %llu\n",
++                     (unsigned long long)st.runs, (unsigned long long)st.ok, (unsigned long long)st.bail, (unsigned long long)st.kickBad, (unsigned long long)st.memBad,
++                     (unsigned long long)st.vfBad, (unsigned long long)st.viBad, (unsigned long long)st.accBad, (unsigned long long)st.qpiBad, (unsigned long long)st.clipBad,
++                     (unsigned long long)st.macBad, (unsigned long long)st.statusBad, (unsigned long long)st.pcBad, (unsigned long long)st.cycBad, (unsigned long long)st.vertices,
++                     (unsigned long long)st.clips, (unsigned long long)st.kicks, (unsigned long long)st.fans, (unsigned long long)st.kickBytes, (unsigned long long)st.exact,
++                     (unsigned long long)st.divZero, (unsigned long long)st.minBudget, (unsigned long long)st.cycBad, (unsigned long long)st.cycErrSum,
++                     (unsigned long long)st.cycRealSum, (unsigned long long)st.cycErrMax);
++}
++
+ bool VU1InterpreterAccess::runLoop(VU1Interpreter &vu, uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
+                                    GS &gs, PS2Memory *memory, uint32_t maxCycles, bool allowCompiled)
+ {
+@@ -2084,6 +2371,30 @@
+             return true;
+         }
+     }
++    // R2 (VU1 nativo, PS2X_VU1_NATIVE_358): entrada 0x358 do cd8f (cenario com recorte).
++    const int mode358 = native358Mode();
++    const bool e358 = mode358 != 0 && compiled && compiled == nativeCd8fImageR && (vu.m_state.pc == 0x358u || vu.m_state.pc == 0x0C8u) &&
++                      vu.m_unit == VU1Interpreter::Unit::VU1 && !vu.m_state.branchPending && !vu.m_state.ebit && dataSize == 0x4000u &&
++                      !vu.m_xgkick.active;
++    if (e358 && mode358 == 2 && vu.m_storeValid == 0u && vu.m_vfWriteValid == 0u && vu.m_viWriteValid == 0u && vu.m_accWriteValid == 0u &&
++        vu.m_flagValid == 0u && !vu.m_fdiv.valid && native358Replace(vu, vuData, budgetEnd))
++    {
++        if (changeRounding)
++            _mm_setcsr((_mm_getcsr() & ~0x6000u) | (previousCsr & 0x6000u));
++        return true;
++    }
++    std::unique_ptr<VU1State> start358;
++    std::vector<uint8_t> mem358;
++    Vu1PacketSink sink358;
++    uint64_t cycle358 = 0u;
++    if (e358 && mode358 == 1 && packetSink == nullptr)
++    {
++        start358 = std::make_unique<VU1State>(vu.m_state);
++        cycle358 = vu.m_cycle;
++        mem358.assign(vuData, vuData + dataSize);
++        sink358.forward = true;
++        packetSink = &sink358;
++    }
+     std::unique_ptr<VU1State> nativeStart;
+     std::vector<uint8_t> nativeMem;
+     static const CompiledProgram nativeCd8fImage = findCompiledVu1ProgramByHash(0xCD8F1FC2068BD71Dull);
+@@ -2159,6 +2470,12 @@
+     }
+     if (vu.m_unit == VU1Interpreter::Unit::VU1)
+         t_vu1BudgetHit = !programEnded && !vu.m_stopRequested && vu.m_cycle >= budgetEnd;
++    if (start358)
++    {
++        packetSink = nullptr;
++        if (programEnded)
++            native358Check(vu, *start358, cycle358, mem358, vuData, sink358.packets, budgetEnd - cycle358);
++    }
+     if (nativeStart && programEnded)
+         native4dfeCheck(vu, *nativeStart, nativeMem, vuData, nativeWhich);
+     vu.m_state.cycles = vu.m_cycle;
+diff -ruN a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+--- a/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/ps2_vu1_impl.inl
+@@ -4184,6 +4184,12 @@
+     static bool native4dfeReplace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd, int which);
+     static inline uint32_t s_native4dfeEndPc = 0x520u;
+     static void native4dfeCheck(VU1Interpreter &vu, const VU1State &start, std::vector<uint8_t> &mem, const uint8_t *finalMem, int which);
++#include "vu1_native_358.inl"
++    static int native358Mode();
++    static uint64_t native358Cycles(const Native358Info &info, uint32_t startPc);
++    static bool native358Replace(VU1Interpreter &vu, uint8_t *vuData, uint64_t budgetEnd);
++    static void native358Check(VU1Interpreter &vu, const VU1State &start, uint64_t startCycle, std::vector<uint8_t> &mem, const uint8_t *finalMem,
++                               const std::vector<std::vector<uint8_t>> &packets, uint64_t budget);
+ };
+ 
+ void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::CompiledProgram program);
+diff -ruN a/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
+--- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
+@@ -0,0 +1,579 @@
++    // ---------------------------------------------------------------------------------------------------------------
++    // R2 (VU1 nativo, PS2X_VU1_NATIVE_358=1): programa CD8F1FC2068BD71D, entrada 0x358 ("B 0x0C8": cenario com
++    // recorte). Transcricao instrucao a instrucao, na ordem do programa, com os mesmos auxiliares do 4DFE/0x20C0 (nF,
++    // nW, vnorm...). Inclui o caminho do recorte: rejeicao por plano ou +z (0x368..0x3E8), salvamento dos registradores
++    // (0xFD0), recorte em K contra os 6 planos (0x448..0x9D8, 0xA28, 0xBB0), projecao pelos qwords 16..19, teste de
++    // costas e o XGKICK proprio do leque (0xCB8..0xFC0), restauracao (0x10D8). Pontos de tempo resolvidos
++    // estaticamente (conferidos contra o compilado): FCAND (0x298/0x2B0) le o CLIP de 0x278; FCOR/FCAND (0x368..0x3E0)
++    // leem os 3 CLIPs de 0x2E8..0x2F8; FCGET (0xA70) le os CLIPs de 0xA48/0xA50; FMAND (0x2D8, 0xE60) le a MAC do OPMSUB
++    // logo antes; todo MULq/ADDq le o DIV anterior em ordem de programa (>= 7 ciclos depois). DIV por zero segue o
++    // divOp (Q = +-max, D/I no status), sem abortar: a versao nativa nunca devolve o controle no meio.
++    // Nao inclui dados do jogo: so a semantica das instrucoes do VU.
++    // ---------------------------------------------------------------------------------------------------------------
++    struct Native358Info
++    {
++        // XGKICKs do proprio programa (o tag do 0xCE0 e o leque do 0xF90), na ordem: bytes copiados da memoria do VU
++        // no momento do XGKICK (a regiao 30..~60 nao muda enquanto o PATH1 le).
++        std::vector<uint8_t> kickBytes;
++        std::vector<uint32_t> kickSizes;
++        // contadores (modelo de ciclos e relatorio)
++        uint32_t vertices = 0u;
++        uint32_t pDraw = 0u, pBack = 0u, pMark = 0u, pClip = 0u;
++        uint32_t pRej[6] = {};
++        uint32_t planeIn[6] = {};      // planos visitados
++        uint32_t planeEmpty[6] = {};   // plano que zerou o poligono (sai por 0x9D8)
++        uint32_t edges[6][4] = {};     // por plano: 0 = os dois fora, 1 = fora->dentro, 2 = dentro->fora, 3 = os dois dentro
++        uint32_t fanBack = 0u, fanDrawn = 0u, fanVerts = 0u;
++        uint32_t lastPath = 0u;        // caminho do ultimo vertice: 0 desenha, 1 costas, 2 marca, 3 recorte, 4+k rejeicao k
++        uint32_t divZero = 0u;
++        uint32_t lastDivDi = 0u;
++        // sequencia de eventos (so diagnostico do modelo de ciclos, PS2X_VU1_NATIVE_358_CICLOS=1)
++        bool seqOn = false;
++        std::string seq;
++        void ev(char c) { if (seqOn) seq.push_back(c); }
++    };
++
++    // Tamanho do pacote GIF a partir de qwAddress, como o progressXgkick (PACKED, REGLIST, IMAGE; ate o EOP).
++    static uint32_t n358PacketBytes(const uint8_t *mem, uint32_t qwAddress)
++    {
++        uint32_t off = 0u;
++        for (int guard = 0; guard < 64; ++guard)
++        {
++            uint64_t tagLo = 0;
++            const uint32_t src = (qwAddress * 16u + off) % 0x4000u;
++            std::memcpy(&tagLo, mem + src, sizeof(tagLo));
++            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
++            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
++            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
++            if (nreg == 0u)
++                nreg = 16u;
++            uint32_t tagBytes = 16u;
++            if (format == 0u)
++                tagBytes += nloop * nreg * 16u;
++            else if (format == 1u)
++                tagBytes += ((nloop * nreg + 1u) & ~1u) * 8u;
++            else if (format == 2u)
++                tagBytes += nloop * 16u;
++            else
++                return 0u;
++            off += tagBytes;
++            if (off > 0x4000u)
++                return 0u;
++            if (((tagLo >> 15) & 1u) != 0u)
++                return off;
++        }
++        return 0u;
++    }
++
++    static VU1_FORCE_INLINE void n358Kick(Native4dfe &n, Native358Info &info, int32_t vi)
++    {
++        const uint32_t qw = static_cast<uint32_t>(static_cast<uint16_t>(vi));
++        const uint32_t bytes = n358PacketBytes(n.mem, qw);
++        const size_t at = info.kickBytes.size();
++        info.kickBytes.resize(at + bytes);
++        for (uint32_t b = 0; b < bytes; b += 16u)
++            std::memcpy(info.kickBytes.data() + at + b, n.mem + (qw * 16u + b) % 0x4000u, 16u);
++        info.kickSizes.push_back(bytes);
++    }
++
++    // DIV q, num, den como o divOp (sem abortar no zero)
++    static VU1_FORCE_INLINE void n358Div(Native4dfe &n, Native358Info &info, float numRaw, float denRaw, const VU1Interpreter &vu)
++    {
++        const float num = vu.normalizeOperand(numRaw);
++        const float den = vu.normalizeOperand(denRaw);
++        uint32_t statusDi = 0u;
++        float result;
++        if (den == 0.0f)
++        {
++            statusDi = num == 0.0f ? 0x10u : 0x20u;
++            result = std::signbit(num) != std::signbit(den) ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max();
++            ++info.divZero;
++        }
++        else
++            result = num / den;
++        uint32_t ignored = 0u;
++        n.q = vu.normalizeResult(result, ignored);
++        info.lastDivDi = statusDi;
++        n.stickyScalar |= statusDi; // vira sticky (<< 6) na conta final do status
++    }
++
++    static VU1_FORCE_INLINE void n358Swi(Native4dfe &n, int32_t base, int32_t imm, int32_t value, uint32_t dest)
++    {
++        storeDest(reinterpret_cast<float *>(n.mem + qaddr(base, imm)),
++                  _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(static_cast<uint16_t>(value & 0xFFFF)))), dest);
++    }
++
++    static VU1_FORCE_INLINE bool n358Fcor(const Native4dfe &n, uint32_t imm) { return ((n.clip | imm) & 0xFFFFFFu) == 0xFFFFFFu; }
++
++    // Roda da entrada (0x358 ou 0x0C8) ate o E do 0x348 (o XGKICK da faixa, no 0x340, fica com o chamador).
++    // Devolve false so se a forma do lote for impossivel (contagem fora da faixa); nesse caso nada foi escrito.
++    static bool native358Run(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
++    {
++        constexpr uint32_t X = 0x8u, XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
++        const float k001 = std::bit_cast<float>(0x3C23D70Au); // LOI 0.01
++        const float k255 = 255.0f;                             // LOI 255.0 (0x437F0000)
++        __m128 &A = n.R[32];
++        int32_t *vi = n.vi;
++        for (uint32_t r = 0; r < 33u; ++r)
++            n.Nn[r] = vnorm(n.R[r]);
++        static const bool fastEnv = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_FAST"); return !v || *v != '0'; }();
++        n.fast = fastEnv;
++        n.stickyZero = _mm_setzero_ps();
++        n.stickySign = _mm_setzero_ps();
++        n.stickyScalar = 0u;
++        n.exactOps = 0u;
++        n.bail = false;
++        n.vertices = 0u;
++        n.adcSkips = 0u;
++        n.lastMac = n.mac;
++        info.kickBytes.clear();
++        info.kickSizes.clear();
++        info.lastDivDi = n.statusIn & 0x30u;
++        info.vertices = 0u;
++        info.pDraw = info.pBack = info.pMark = info.pClip = 0u;
++        for (uint32_t p = 0; p < 6u; ++p)
++        {
++            info.pRej[p] = info.planeIn[p] = info.planeEmpty[p] = 0u;
++            for (uint32_t e = 0; e < 4u; ++e)
++                info.edges[p][e] = 0u;
++        }
++        info.fanBack = info.fanDrawn = info.fanVerts = 0u;
++        info.lastPath = 0u;
++        info.divZero = 0u;
++        info.seq.clear();
++        const auto Iv = [&] { return _mm_set1_ps(vnormScalar(n.i)); };
++        const auto Qv = [&] { return nQ(n); };
++        uint32_t &mac = n.lastMac;
++        // 0x358 B 0x0C8 | 0x360 NOP (atraso)
++        vi[4] = static_cast<int32_t>(vu.m_state.top & 0x3FFu);        // 0x0C8 XTOP
++        {
++            const uint32_t count = static_cast<uint32_t>(static_cast<int16_t>(ldw(n.mem, qaddr(vi[4], 0)) & 0xFFFFu) & vi[8]) & 0xFFFFu;
++            if (count == 0u || count > 2048u)
++                return false;
++        }
++        nLQ(n, 30, vi[4], 0, XYZW);                                   // 0x0D0
++        vi[5] = i16(vi[4] + 0xD0);                                    // 0x0D8
++        nSQ(n, 30, vi[5], 0, XYZW);                                   // 0x0E0
++        nLQ(n, 30, vi[4], 1, XYZW);                                   // 0x0E8
++        nSQ(n, 30, 0, 30, XYZW);                                      // 0x0F0
++        vi[3] = i16(vi[5] + 1);                                       // 0x0F8
++        vi[7] = static_cast<int16_t>(ldw(n.mem, qaddr(vi[4], 0)) & 0xFFFFu); // 0x100 ILWR.x
++        vi[7] = i16(vi[8] & vi[7]);                                   // 0x108
++        vi[4] = i16(vi[4] + 2);                                       // 0x110
++        nLQ(n, 5, vi[4], 0, XYZW);                                    // 0x118
++        nW(n, 5, itof<0u>(n.R[5]), XYZ);                              // 0x138
++        n.i = k001;                                                   // 0x150 LOI
++        nW(n, 5, nF<FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ); // 0x158 MULi.xyz
++        nLQ(n, 7, vi[4], 1, XYZW);                                    // 0x160
++        nLQ(n, 27, 0, 8, XYZW);                                       // 0x168
++        nLQ(n, 28, 0, 9, XYZW);                                       // 0x170
++        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = -2; // 0x178
++        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); vi[12] = -2;              // 0x180
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[13] = -2;              // 0x188
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac); nW(n, 24, kVf0(), XYZW); nW(n, 23, u, XYZW); } // 0x190 | MOVE vf24,vf0
++        { const __m128 u = itof<0u>(n.R[7]); nW(n, 25, kVf0(), XYZW); nW(n, 7, u, XYZW); }  // 0x198 | MOVE vf25,vf0
++        nW(n, 14, _mm_set1_ps(1.0f), Z);                              // 0x1A0 MR32.z vf14,vf0
++        nW(n, 13, kVf0(), XYZW);                                      // 0x1A8 MOVE vf13,vf0
++        n358Div(n, info, 1.0f, lane(n.R[23], 3), vu);                 // 0x1B0
++        nLQ(n, 14, vi[4], 2, XY);                                     // 0x1C0
++        n.i = k255;                                                   // 0x1E0 LOI
++        for (;;)
++        {
++            ++n.vertices;
++            if (n.vertices > 2048u)
++                return false; // impossivel (count <= 2048); nunca visto
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 23), Qv(), _mm_setzero_ps(), &mac); nLQ(n, 18, 0, 20, XYZW); nW(n, 8, u, XYZW); } // 0x1E8
++            { const __m128 u = itof<12u>(n.R[14]); nW(n, 24, n.R[25], XYZW); nW(n, 14, u, XY); }   // 0x1F0 | MOVE vf24,vf25
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 7), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 19, 0, 21, XYZW); nW(n, 7, u, XYZW); } // 0x1F8
++            A = blendDest(A, nF<FK::Mul>(n, W, nN(n, 27), nN(n, 0), _mm_setzero_ps(), &mac), W); vi[7] = i16(vi[7] - 1); // 0x200 MULA.w
++            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 8), nN(n, 18), _mm_setzero_ps(), &mac); nSQ(n, 8, 0, 20, XYZW); nW(n, 22, u, XYZ); } // 0x208
++            { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 14), nN(n, 26), _mm_setzero_ps(), &mac); nW(n, 25, n.R[13], XYZW); nW(n, 6, u, XYZW); } // 0x210 | MOVE vf25,vf13
++            { const __m128 u = _mm_min_ps(nN(n, 7), Iv()); nSQ(n, 18, 0, 21, XYZW); nW(n, 7, u, XYZW); } // 0x218 MINIi
++            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 19), nN(n, 18), _mm_setzero_ps(), &mac); vi[11] = vi[12]; nW(n, 20, u, XYZ); } // 0x220
++            { const __m128 u = nF<FK::Madd>(n, W, nN(n, 28), nN(n, 23), A, &mac); vi[12] = vi[13]; nW(n, 8, u, W); } // 0x228 MADD.w
++            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps(), &mac); nSQ(n, 6, vi[4], 2, XY); A = u; } // 0x230
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A, &mac); vi[14] = nILW(n, vi[4], 0, 3); A = u; }        // 0x238
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A, &mac); vi[11] = i16(vi[11] + vi[12]); A = u; }       // 0x240
++            { const __m128 u = _mm_min_ps(nN(n, 8), Iv()); nLQ(n, 5, vi[4], 3, XYZW); nW(n, 8, u, W); }                               // 0x248 MINIi.w
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A, &mac); nLQ(n, 14, vi[4], 5, XY); nW(n, 13, u, XYZW); } // 0x250
++            nW(n, 7, ftoi<0u>(nN(n, 7)), XYZW);                                                                                       // 0x258
++            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 6), Qv(), _mm_setzero_ps(), &mac); vi[2] = i16(vi[14] & vi[8]); nW(n, 6, u, XYZ); } // 0x260
++            { const __m128 u = itof<0u>(n.R[5]); vi[15] = 0x20; nW(n, 5, u, XYZ); }                                                   // 0x268
++            { const __m128 u = _mm_max_ps(nN(n, 8), nB(n, 0, 0)); n.i = k001; nW(n, 8, u, W); }                                      // 0x270 MAXx.w | LOI
++            nCLIP(n, n.R[13], n.R[13]); nSQ(n, 7, vi[3], 1, XYZW);                                                                    // 0x278
++            nSQ(n, 6, vi[3], 0, XYZW);                                                                                                // 0x280
++            const bool odd = vi[2] != 0;                                                                                             // 0x288 MULi | IBNE vi2
++            nW(n, 5, nF<FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ);
++            { const __m128 u = ftoi<4u>(nN(n, 8)); n.i = k255; nW(n, 8, u, XYZW); }                                                   // 0x290 (atraso) FTOI4 | LOI
++            uint32_t crossMac = 0u;
++            if (!odd)
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 20), nN(n, 22), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x298
++                nF<FK::Opmsub>(n, XYZ, nN(n, 22), nN(n, 20), A, &crossMac); mac = crossMac;                                          // 0x2A0 (vf0)
++                vi[13] = vi[1];                                                                                                       // 0x2A8 (atraso)
++            }
++            else
++            {
++                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 22), nN(n, 20), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x2B0
++                nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 22), A, &crossMac); mac = crossMac;                                          // 0x2B8 (vf0)
++                vi[13] = vi[1];                                                                                                       // 0x2C0
++            }
++            A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = i16(vi[11] + vi[13]);                 // 0x2C8
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); nSQ(n, 8, vi[3], 2, XYZW); A = u; }             // 0x2D0
++            A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[15] = i16(static_cast<int32_t>(crossMac & static_cast<uint32_t>(static_cast<uint16_t>(vi[15])))); // 0x2D8 FMAND
++            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac);                                                 // 0x2E0 | MTIR vi9,vf8w
++              vi[9] = static_cast<int16_t>(static_cast<uint32_t>(_mm_extract_ps(n.R[8], 3)) & 0xFFFFu); nW(n, 23, u, XYZW); }
++            nCLIP(n, n.R[24], n.R[24]); vi[2] = i16(vi[14] & vi[6]);                                                                  // 0x2E8
++            nCLIP(n, n.R[25], n.R[25]); nLQ(n, 7, vi[4], 4, XYZW);                                                                    // 0x2F0
++            nCLIP(n, n.R[13], n.R[13]);                                                                                              // 0x2F8 | IBNE vi2,0x430
++            const bool marked = vi[2] != 0;
++            n358Div(n, info, 1.0f, lane(n.R[23], 3), vu);                                                                             // 0x300 (atraso)
++            bool adc = false;
++            if (marked)
++            {
++                ++info.pMark; info.lastPath = 2u; adc = true; info.ev('M');
++            }
++            else if (vi[11] > 0)                                                                                                      // 0x308 IBGTZ vi11,0x368
++            {
++                // 0x368: MULx vf31,vf31,vf0x | FCOR; rejeicao (os 3 fora do mesmo plano, ou algum alem do +z)
++                nW(n, 31, nF<FK::Mul>(n, XYZW, nN(n, 31), nB(n, 0, 0), _mm_setzero_ps(), &mac), XYZW);
++                adc = true;
++                int rej = -1;
++                vi[1] = n358Fcor(n, 0xFF7DF7u) ? 1 : 0;                                                                              // 0x368
++                vi[11] = 0x7FFF;                                                                                                      // 0x378 (atraso)
++                if (vi[1] != 0) rej = 0;
++                else
++                {
++                    vi[1] = n358Fcor(n, 0xFFBEFBu) ? 1 : 0;                                                                          // 0x380
++                    vi[2] = nILW(n, vi[4], 0, 3);                                                                                     // 0x390 (atraso)
++                    if (vi[1] != 0) rej = 1;
++                    else
++                    {
++                        vi[1] = n358Fcor(n, 0xFFDF7Du) ? 1 : 0;                                                                      // 0x398
++                        vi[2] = i16(vi[2] & vi[11]);                                                                                  // 0x3A8 (atraso)
++                        if (vi[1] != 0) rej = 2;
++                        else
++                        {
++                            vi[1] = n358Fcor(n, 0xFFEFBEu) ? 1 : 0;                                                                  // 0x3B0
++                            vi[14] = 0x400;                                                                                           // 0x3C0 (atraso)
++                            if (vi[1] != 0) rej = 3;
++                            else
++                            {
++                                vi[1] = n358Fcor(n, 0xFDF7DFu) ? 1 : 0;                                                              // 0x3C8
++                                if (vi[1] != 0) rej = 4;
++                                else
++                                {
++                                    vi[1] = (n.clip & 0x010410u) != 0u ? 1 : 0;                                                      // 0x3E0 FCAND
++                                    if (vi[1] != 0) rej = 5;
++                                }
++                            }
++                        }
++                    }
++                }
++                if (rej >= 0)
++                {
++                    ++info.pRej[rej]; info.lastPath = 4u + static_cast<uint32_t>(rej); info.ev(static_cast<char>('0' + rej));
++                }
++                else
++                {
++                    ++info.pClip; info.lastPath = 3u; info.ev('C');
++                    // 0x3F8 BAL vi15,0xFD0: salva vf5,17,21,23..31 e vi2..vi15 (pilha em vi14 = 0x400)
++                    vi[15] = 0x408 / 8;
++                    {
++                        static const uint8_t saved[12] = {5, 17, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31};
++                        for (uint32_t k = 0; k < 12u; ++k)
++                        {
++                            vi[14] = i16(vi[14] - 1);
++                            nSQ(n, saved[k], vi[14], 0, XYZW);                                                                         // 0xFD0..0x1028 SQD
++                        }
++                        vi[14] = i16(vi[14] - 1);                                                                                       // 0x1030
++                        n358Swi(n, vi[14], 0, vi[2], X); n358Swi(n, vi[14], 0, vi[3], 0x4u); n358Swi(n, vi[14], 0, vi[4], 0x2u); n358Swi(n, vi[14], 0, vi[5], W);
++                        vi[14] = i16(vi[14] - 1);
++                        n358Swi(n, vi[14], 0, vi[6], X); n358Swi(n, vi[14], 0, vi[7], 0x4u); n358Swi(n, vi[14], 0, vi[8], 0x2u); n358Swi(n, vi[14], 0, vi[9], W);
++                        vi[14] = i16(vi[14] - 1);
++                        n358Swi(n, vi[14], 0, vi[10], X); n358Swi(n, vi[14], 0, vi[11], 0x4u); n358Swi(n, vi[14], 0, vi[12], 0x2u); n358Swi(n, vi[14], 0, vi[13], W);
++                        vi[14] = i16(vi[14] - 1);
++                        n358Swi(n, vi[14], 0, vi[14], X); n358Swi(n, vi[14], 0, vi[15], 0x4u);                                       // 0x10B0/0x10B8
++                    }
++                    // 0x10C8 JR vi15 -> 0x408 BAL vi15,0x448
++                    vi[15] = 0x418 / 8;
++                    native358Recorte(vu, n, info);
++                    // 0x9D8 JR vi15 -> 0x418 BAL vi15,0x10D8: restaura
++                    vi[15] = 0x428 / 8;
++                    vi[1] = vi[15];                                                                                                    // 0x10D8
++                    n358Swi(n, vi[14], 0, vi[14], X); n358Swi(n, vi[14], 0, vi[15], 0x4u);                                            // 0x10E0/0x10E8
++                    vi[14] = i16(vi[14] + 1);
++                    vi[10] = nILW(n, vi[14], 0, 0); vi[11] = nILW(n, vi[14], 0, 1); vi[12] = nILW(n, vi[14], 0, 2); vi[13] = nILW(n, vi[14], 0, 3);
++                    vi[14] = i16(vi[14] + 1);
++                    vi[6] = nILW(n, vi[14], 0, 0); vi[7] = nILW(n, vi[14], 0, 1); vi[8] = nILW(n, vi[14], 0, 2); vi[9] = nILW(n, vi[14], 0, 3);
++                    vi[14] = i16(vi[14] + 1);
++                    vi[2] = nILW(n, vi[14], 0, 0); vi[3] = nILW(n, vi[14], 0, 1); vi[4] = nILW(n, vi[14], 0, 2); vi[5] = nILW(n, vi[14], 0, 3);
++                    vi[14] = i16(vi[14] + 1);
++                    {
++                        static const uint8_t back[12] = {31, 30, 29, 28, 27, 26, 25, 24, 23, 21, 17, 5};
++                        for (uint32_t k = 0; k < 12u; ++k)
++                        {
++                            nLQ(n, back[k], vi[14], 0, XYZW);                                                                          // 0x1170..0x11C8 LQI
++                            vi[14] = i16(vi[14] + 1);
++                        }
++                    }
++                    // 0x11D8 JR vi1 -> 0x428
++                    n358Div(n, info, 1.0f, lane(n.R[23], 3), vu);                                                                     // 0x428
++                }
++            }
++            else if (vi[15] != 0)                                                                                                     // 0x318 IBNE vi15,0x430
++            {
++                ++info.pBack; info.lastPath = 1u; adc = true; info.ev('B');
++            }
++            else
++            {
++                ++info.pDraw; info.lastPath = 0u; info.ev('D');
++            }
++            if (adc)
++            {
++                vi[9] = i16(vi[9] + vi[6]);                                                                                           // 0x430
++                n358Swi(n, vi[3], 2, vi[9], W);                                                                                       // 0x440 ISW.w (atraso do B 0x328)
++            }
++            else
++                ++n.adcSkips;
++            { const __m128 u = itof<0u>(n.R[7]); vi[4] = i16(vi[4] + 3); nW(n, 7, u, XYZW); }                                        // 0x328
++            const bool again = vi[7] != 0;                                                                                            // 0x330 IBNE vi7
++            vi[3] = i16(vi[3] + 3);                                                                                                   // 0x338 (atraso)
++            if (!again)
++                break;
++        }
++        info.vertices = n.vertices;
++        // 0x340 XGKICK vi5 (chamador), 0x348 E, 0x350 NOP
++        return true;
++    }
++
++    // Uma aresta do recorte (0xA28, chamada com BAL vi2): copia o vertice atual para vf17..19, carrega o proximo em
++    // vf21..23, testa os dois contra o plano (CLIP; FCGET & vi5 / vi6) e grava 0, 1 ou 2 vertices na saida (vi9).
++    static VU1_FORCE_INLINE void n358Edge(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info, uint32_t plane)
++    {
++        constexpr uint32_t X = 0x8u, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u;
++        int32_t *vi = n.vi;
++        uint32_t &mac = n.lastMac;
++        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 21, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 17, u, XYZW); } // 0xA28
++        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 22), _mm_setzero_ps(), &mac); nLQ(n, 22, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 18, u, XYZW); } // 0xA30
++        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 23), _mm_setzero_ps(), &mac); nLQ(n, 23, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 19, u, XYZW); } // 0xA38
++        nCLIP(n, n.R[17], n.R[17]);                                                                    // 0xA48
++        nCLIP(n, n.R[21], n.R[21]);                                                                    // 0xA50
++        vi[1] = static_cast<int16_t>(n.clip & 0x0FFFu);                                                // 0xA70 FCGET
++        vi[4] = i16(vi[1] & vi[5]);                                                                    // 0xA78
++        const auto inter = [&](uint32_t link)
++        {   // 0xBB0 (BAL vi1): ponto do plano entre vf17 e vf21 (e o mesmo t para os outros 2 qwords)
++            vi[1] = static_cast<int32_t>(link / 8u);
++            nW(n, 25, nF<FK::Mul>(n, W, nN(n, 17), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB0
++            nW(n, 26, nF<FK::Mul>(n, W, nN(n, 21), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB8
++            vi[12] = vi[7];                                                                            // 0xBC0
++            nW(n, 25, nF<FK::Sub>(n, XYZW, nN(n, 17), nB(n, 25, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBC8
++            nW(n, 26, nF<FK::Sub>(n, XYZW, nN(n, 21), nB(n, 26, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBD0
++            while (vi[12] != 0)                                                                        // 0xBE0 IBEQ vi12
++            {
++                nW(n, 25, _mm_shuffle_ps(n.R[25], n.R[25], _MM_SHUFFLE(0, 3, 2, 1)), XYZW);            // 0xBF0 MR32
++                nW(n, 26, _mm_shuffle_ps(n.R[26], n.R[26], _MM_SHUFFLE(0, 3, 2, 1)), XYZW);            // 0xBF8 MR32
++                vi[12] = i16(vi[12] - 1);                                                              // 0xC00
++            }
++            nW(n, 27, nF<FK::Sub>(n, XYZ, nN(n, 26), nN(n, 25), _mm_setzero_ps(), &mac), XYZ);        // 0xC20
++            n358Div(n, info, lane(n.R[25], 0), lane(n.R[27], 0), vu);                                 // 0xC40 DIV q,vf25x,vf27x (+ WAITQ)
++            nW(n, 29, nF<FK::Add>(n, X, nN(n, 0), nQ(n), _mm_setzero_ps(), &mac), X);                 // 0xC50 ADDq.x
++            nW(n, 29, absN(nN(n, 29)), X);                                                             // 0xC58 ABS.x
++            nW(n, 25, nF<FK::Sub>(n, XYZW, nN(n, 21), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC60
++            nW(n, 26, nF<FK::Sub>(n, XYZW, nN(n, 22), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC68
++            nW(n, 27, nF<FK::Sub>(n, XYZW, nN(n, 23), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xC70
++            nW(n, 25, nF<FK::Mul>(n, XYZW, nN(n, 25), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC78
++            nW(n, 26, nF<FK::Mul>(n, XYZW, nN(n, 26), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC80
++            nW(n, 27, nF<FK::Mul>(n, XYZW, nN(n, 27), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC88
++            nW(n, 25, nF<FK::Add>(n, XYZW, nN(n, 25), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC90
++            nW(n, 26, nF<FK::Add>(n, XYZW, nN(n, 26), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC98
++            nW(n, 27, nF<FK::Add>(n, XYZW, nN(n, 27), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xCA0
++            // 0xCA8 JR vi1
++        };
++        const auto out = [&](uint32_t r)
++        {
++            nSQ(n, r, vi[9], 0, XYZW);
++            vi[9] = i16(vi[9] + 1);
++        };
++        if (vi[4] != 0)                                                                                 // 0xA88 IBEQ vi4,0xB08 (vf17 fora)
++        {
++            vi[4] = i16(vi[1] & vi[6]);                                                                // 0xA98
++            if (vi[4] != 0)                                                                            // 0xAA8 IBEQ vi4,0xAC8
++                { ++info.edges[plane][0]; info.ev('a'); }                                                             // 0xAB8 B 0xBA0: os dois fora
++            else
++            {   // 0xAC8: fora -> dentro
++                ++info.edges[plane][1]; info.ev('b');
++                inter(0xAD8u);
++                out(25); out(26); out(27);                                                             // 0xAD8..0xAE8 SQI
++                vi[11] = i16(vi[11] + 1);                                                              // 0xAF0
++            }
++        }
++        else
++        {
++            vi[4] = i16(vi[1] & vi[6]);                                                                // 0xB08
++            if (vi[4] != 0)                                                                            // 0xB18 IBEQ vi4,0xB80
++            {   // 0xB28: dentro -> fora
++                ++info.edges[plane][2]; info.ev('c');
++                inter(0xB38u);
++                out(17); out(18); out(19); out(25); out(26); out(27);                                  // 0xB38..0xB60
++                vi[11] = i16(vi[11] + 2);                                                              // 0xB68
++            }
++            else
++            {   // 0xB80: os dois dentro
++                ++info.edges[plane][3]; info.ev('d');
++                out(17); out(18); out(19);
++                vi[11] = i16(vi[11] + 1);                                                              // 0xB98
++            }
++        }
++        // 0xBA0 JR vi2
++    }
++
++    // 0x448 (BAL vi15): monta o triangulo (k-1, k-2, k ou k-2, k-1, k, pela paridade vi2) em K com cor e UV, recorta
++    // contra os 6 planos (lista em 0x3D <-> 0x65) e, se sobrar poligono, manda o leque (0xCB8).
++    static void native358Recorte(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
++    {
++        constexpr uint32_t X = 0x8u, XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
++        __m128 &A = n.R[32];
++        int32_t *vi = n.vi;
++        uint32_t &mac = n.lastMac;
++        vi[8] = 0x3D;                                                                                  // 0x448
++        vi[9] = 0x65;                                                                                  // 0x450
++        const bool par = vi[2] != 0;                                                                   // 0x458 IBNE vi2,0x500
++        nSQ(n, 13, vi[8], 6, XYZW);                                                                    // 0x460 (atraso)
++        if (!par)
++        {
++            nSQ(n, 25, vi[8], 0, XYZW); nSQ(n, 24, vi[8], 3, XYZW); nSQ(n, 25, vi[8], 9, XYZW);       // 0x468..0x478
++            nLQ(n, 22, vi[4], -1, XYZW); nLQ(n, 23, vi[4], -4, XYZW); nLQ(n, 24, vi[4], 2, XYZW);     // 0x480..0x490
++            nSQ(n, 22, vi[8], 2, XYZW); nSQ(n, 23, vi[8], 5, XYZW); nSQ(n, 24, vi[8], 8, XYZW); nSQ(n, 22, vi[8], 11, XYZW); // 0x498..0x4B0
++            nLQ(n, 22, vi[3], -2, XYZW);                                                               // 0x4B8
++            { const __m128 u = itof<0u>(n.R[22]); nLQ(n, 23, vi[3], -5, XYZW); nW(n, 22, u, XYZW); }  // 0x4C0
++            { const __m128 u = itof<0u>(n.R[23]); nLQ(n, 24, vi[3], 1, XYZW); nW(n, 23, u, XYZW); }   // 0x4C8
++            { const __m128 u = itof<0u>(n.R[24]); nSQ(n, 22, vi[8], 1, XYZW); nW(n, 24, u, XYZW); }   // 0x4D0
++            nSQ(n, 23, vi[8], 4, XYZW); nSQ(n, 24, vi[8], 7, XYZW); nSQ(n, 22, vi[8], 10, XYZW);      // 0x4D8..0x4E8
++        }
++        else
++        {
++            nSQ(n, 24, vi[8], 0, XYZW); nSQ(n, 25, vi[8], 3, XYZW); nSQ(n, 24, vi[8], 9, XYZW);       // 0x500..0x510
++            nLQ(n, 22, vi[4], -4, XYZW); nLQ(n, 23, vi[4], -1, XYZW); nLQ(n, 24, vi[4], 2, XYZW);     // 0x518..0x528
++            nSQ(n, 22, vi[8], 2, XYZW); nSQ(n, 23, vi[8], 5, XYZW); nSQ(n, 24, vi[8], 8, XYZW); nSQ(n, 22, vi[8], 11, XYZW); // 0x530..0x548
++            nLQ(n, 22, vi[3], -5, XYZW);                                                               // 0x550
++            { const __m128 u = itof<0u>(n.R[22]); nLQ(n, 23, vi[3], -2, XYZW); nW(n, 22, u, XYZW); }  // 0x558
++            { const __m128 u = itof<0u>(n.R[23]); nLQ(n, 24, vi[3], 1, XYZW); nW(n, 23, u, XYZW); }   // 0x560
++            { const __m128 u = itof<0u>(n.R[24]); nSQ(n, 22, vi[8], 1, XYZW); nW(n, 24, u, XYZW); }   // 0x568
++            nSQ(n, 23, vi[8], 4, XYZW); nSQ(n, 24, vi[8], 7, XYZW); nSQ(n, 22, vi[8], 10, XYZW);      // 0x570..0x580
++        }
++        // planos: vi5/vi6 (bit do vf17 / do vf21 no CLIP), vi7 (MR32 ate o eixo ir para x), sinal do vf30.x, listas
++        struct Plano { int32_t m5, m6, mr; bool mais; int32_t de, para; uint32_t lk, lkc; };
++        static const Plano planos[6] = {
++            {0x800, 0x20, 2, false, 0x3D, 0x65, 0x5F0u, 0x628u}, {0x400, 0x10, 2, true, 0x65, 0x3D, 0x6A0u, 0x6D8u},
++            {0x080, 0x02, 0, false, 0x3D, 0x65, 0x750u, 0x788u}, {0x040, 0x01, 0, true, 0x65, 0x3D, 0x800u, 0x838u},
++            {0x200, 0x08, 1, false, 0x3D, 0x65, 0x8B0u, 0x8E8u}, {0x100, 0x04, 1, true, 0x65, 0x3D, 0x960u, 0x998u}};
++        for (uint32_t p = 0; p < 6u; ++p)
++        {
++            const Plano &pl = planos[p];
++            ++info.planeIn[p]; info.ev('p');
++            vi[5] = pl.m5; vi[6] = pl.m6; vi[7] = pl.mr; vi[8] = pl.de; vi[9] = pl.para;
++            vi[10] = p == 0u ? 3 : vi[11];
++            vi[11] = 0;
++            // SUBw.x / ADDw.x vf30, vf0, vf0w
++            nW(n, 30, pl.mais ? nF<FK::Add>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac)
++                              : nF<FK::Sub>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac), X);
++            for (uint32_t k = 0; k < 3u; ++k)
++            {   // LQI vf21..23 (vi8++)
++                nLQ(n, 21u + k, vi[8], 0, XYZW);
++                vi[8] = i16(vi[8] + 1);
++            }
++            do
++            {
++                vi[2] = static_cast<int32_t>(pl.lk / 8u);                                              // BAL vi2,0xA28
++                n358Edge(vu, n, info, p);
++                vi[10] = i16(vi[10] - 1);                                                              // ISUBIU vi10
++            } while (vi[10] != 0);                                                                     // IBNE vi10
++            vi[8] = pl.para;                                                                           // IADDIU vi8 (inicio da saida)
++            vi[2] = static_cast<int32_t>(pl.lkc / 8u);                                                 // BAL vi2,0x9E8: fecha a lista
++            nLQ(n, 21, vi[8], 0, XYZW); nLQ(n, 22, vi[8], 1, XYZW); nLQ(n, 23, vi[8], 2, XYZW);        // 0x9E8..0x9F8
++            for (uint32_t k = 0; k < 3u; ++k)
++            {   // SQI vf21..23 (vi9++)
++                nSQ(n, 21u + k, vi[9], 0, XYZW);
++                vi[9] = i16(vi[9] + 1);
++            }
++            if (vi[11] == 0)                                                                           // IBEQ vi11,0x9D8
++            {
++                ++info.planeEmpty[p]; info.ev('e');
++                return;
++            }
++        }
++        // 0x9A8: leque
++        vi[8] = 0x3D; vi[9] = 0x65; vi[10] = vi[11]; vi[11] = 0;
++        vi[1] = 0x9D8 / 8;                                                                             // 0x9C8 BAL vi1,0xCB8
++        vi[2] = 0x1E;                                                                                  // 0xCB8
++        vi[3] = vi[8];                                                                                 // 0xCC0
++        vi[11] = 0x7FFF;                                                                               // 0xCC8
++        vi[11] = i16(vi[11] + 1);                                                                      // 0xCD0
++        n358Swi(n, vi[2], 0, vi[11], X);                                                               // 0xCD8 ISW.x
++        n358Kick(n, info, vi[2]);                                                                      // 0xCE0 XGKICK vi2
++        nLQ(n, 20, vi[3], 0, XYZW);                                                                    // 0xCE8
++        nLQ(n, 1, 0, 16, XYZW); nLQ(n, 2, 0, 17, XYZW); nLQ(n, 3, 0, 18, XYZW); nLQ(n, 4, 0, 19, XYZW); // 0xCF0..0xD08
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac); nLQ(n, 6, vi[3], 3, XYZW); A = u; } // 0xD10
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac); nLQ(n, 5, vi[3], 6, XYZW); A = u; }             // 0xD18
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac);                                    // 0xD20
++        nW(n, 25, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac), XYZW);                       // 0xD28
++        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 6, 0), _mm_setzero_ps(), &mac);                       // 0xD30
++        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 6, 1), A, &mac);                                     // 0xD38
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 6, 2), A, &mac);                                     // 0xD40
++        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 6, 3), A, &mac); n358Div(n, info, 1.0f, lane(n.R[25], 3), vu); nW(n, 6, u, XYZW); } // 0xD48
++        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac);                       // 0xD50
++        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac);                                     // 0xD58
++        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac);                                     // 0xD60
++        nW(n, 5, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 5, 3), A, &mac), XYZW);                         // 0xD68
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[6], 3), vu); nW(n, 20, u, XYZW); } // 0xD80
++        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 6), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[5], 3), vu); nW(n, 6, u, XYZW); }   // 0xDB8
++        nW(n, 5, nF<FK::Mul>(n, XYZW, nN(n, 5), nQ(n), _mm_setzero_ps(), &mac), XYZW);                 // 0xDF0
++        nW(n, 20, nF<FK::Sub>(n, XYZ, nN(n, 20), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);              // 0xE08
++        nW(n, 5, nF<FK::Sub>(n, XYZ, nN(n, 5), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);                // 0xE10
++        A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 5), nN(n, 20), _mm_setzero_ps(), &mac), XYZ);    // 0xE30
++        uint32_t crossMac = 0u;
++        nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 5), A, &crossMac); mac = crossMac;                     // 0xE38 (vf0)
++        vi[7] = 0x20;                                                                                  // 0xE58
++        vi[7] = i16(static_cast<int32_t>(crossMac & static_cast<uint32_t>(static_cast<uint16_t>(vi[7])))); // 0xE60 FMAND
++        if (vi[7] != 0)                                                                                // 0xE68 IBNE vi7,0xF98: de costas
++            { ++info.fanBack; info.ev('k'); }
++        else
++        {
++            ++info.fanDrawn; info.ev('f');
++            vi[7] = i16(vi[2] + 2);                                                                    // 0xE78
++            vi[11] = i16(vi[10] + 0x7FFF);                                                             // 0xE80
++            vi[11] = i16(vi[11] + 1);                                                                  // 0xE88
++            n358Swi(n, vi[2], 0, vi[11], X);                                                           // 0xE90
++            nW(n, 21, _mm_set1_ps(1.0f), Z);                                                           // 0xE98 MR32.z vf21,vf0
++            nLQ(n, 5, 0, 8, XYZW); nLQ(n, 6, 0, 9, XYZW);                                              // 0xEA0/0xEA8
++            n358Div(n, info, 1.0f, lane(n.R[25], 3), vu);                                              // 0xEB0
++            uint32_t guard = 0u;
++            do
++            {
++                ++info.fanVerts; info.ev('v');
++                nLQ(n, 27, vi[3], 1, XYZW);                                                            // 0xEC8
++                nLQ(n, 21, vi[3], 2, XY);                                                              // 0xED0
++                { const __m128 u = nF<FK::Mul>(n, W, nN(n, 5), nN(n, 0), _mm_setzero_ps(), &mac); nLQ(n, 20, vi[3], 3, XYZW); A = blendDest(A, u, W); } // 0xED8 MULA.w
++                vi[10] = i16(vi[10] - 1);                                                              // 0xEE0
++                nW(n, 26, nF<FK::Mul>(n, XYZ, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xEE8
++                nW(n, 26, nF<FK::Madd>(n, W, nN(n, 6), nN(n, 25), A, &mac), W);                        // 0xEF0 MADD.w
++                nW(n, 29, ftoi<0u>(nN(n, 27)), XYZW);                                                  // 0xEF8
++                nW(n, 28, nF<FK::Mul>(n, XYZ, nN(n, 21), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xF00
++                nW(n, 26, _mm_min_ps(nN(n, 26), _mm_set1_ps(vnormScalar(n.i))), W);                    // 0xF10 MINIi.w
++                nW(n, 26, _mm_max_ps(nN(n, 26), nB(n, 0, 0)), W);                                      // 0xF30 MAXx.w
++                A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac);              // 0xF38
++                A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac);                            // 0xF40
++                { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac); nSQ(n, 29, vi[7], 0, XYZW); A = u; } // 0xF48
++                nW(n, 26, ftoi<4u>(nN(n, 26)), XYZW);                                                  // 0xF50
++                { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac); nSQ(n, 28, vi[7], -1, XYZW); nW(n, 25, u, XYZW); } // 0xF58
++                vi[7] = i16(vi[7] + 3);                                                                // 0xF60
++                vi[3] = i16(vi[3] + 3);                                                                // 0xF68
++                nSQ(n, 26, vi[7], -2, XYZW);                                                           // 0xF70
++                n358Div(n, info, 1.0f, lane(n.R[25], 3), vu);                                          // 0xF78
++            } while (vi[10] != 0 && ++guard < 64u);                                                   // 0xF80 IBNE vi10
++            n358Kick(n, info, vi[2]);                                                                  // 0xF90 XGKICK vi2
++        }
++        nLQ(n, 1, 0, 0, XYZW); nLQ(n, 2, 0, 1, XYZW); nLQ(n, 3, 0, 2, XYZW); nLQ(n, 4, 0, 3, XYZW);    // 0xF98..0xFB0
++        // 0xFC0 JR vi1 -> 0x9D8 JR vi15
++    }
