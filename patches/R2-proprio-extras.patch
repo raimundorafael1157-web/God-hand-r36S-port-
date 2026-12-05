@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..f20f242
+index 0000000..b3663ad
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,986 @@
+@@ -0,0 +1,1016 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -587,21 +587,44 @@ index 0000000..f20f242
 +            const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
 +            return GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
 +        }
-+        void escreve(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
++        // Devolve se o valor na VRAM mudou.
++        bool escreve(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
 +        {
 +            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
 +            if (f.kind == GSSwizzle::Kind::Invalid)
-+                return;
++                return false;
 +            const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
++            const size_t n = f.kind == GSSwizzle::Kind::Bits32 || f.kind == GSSwizzle::Kind::Bits24 ? 4u : f.kind == GSSwizzle::Kind::Bits16 ? 2u : 1u;
++            uint32_t velho = 0, novo = 0;
++            std::memcpy(&velho, &vram[loc.byte], n);
 +            if (f.kind == GSSwizzle::Kind::Bits24)
 +            {
-+                uint32_t velho;
-+                std::memcpy(&velho, &vram[loc.byte], 4);
 +                v = (velho & 0xFF000000u) | (v & 0x00FFFFFFu);
 +                std::memcpy(&vram[loc.byte], &v, 4);
 +            }
 +            else
 +                GSSwizzle::StoreAt(f, &vram[loc.byte], loc.shift, v);
++            std::memcpy(&novo, &vram[loc.byte], n);
++            if (novo == velho)
++                return false;
++            ultimoByteMudado = loc.byte;
++            return true;
++        }
++        // Escrita de transferencia: a textura so cai se o valor mudou (o jogo sobe de novo texturas iguais a cada quadro).
++        uint32_t ultimoByteMudado = 0, ultimaPaginaMudada = 0xFFFFFFFFu;
++        uint64_t paginasMudadas = 0, uploadsIguais = 0;
++        bool escreveTransfer(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t v)
++        {
++            if (!escreve(psm, base, bw, x, y, v))
++                return false;
++            const uint32_t pg = ultimoByteMudado >> 13;
++            if (pg != ultimaPaginaMudada)
++            {
++                invalidaTexturas(pg, pg + 1u);
++                ultimaPaginaMudada = pg;
++                ++paginasMudadas;
++            }
++            return true;
 +        }
 +        static uint32_t bitsPorPixel(uint32_t psm)
 +        {
@@ -776,25 +799,29 @@ index 0000000..f20f242
 +            descarrega();
 +            trxdir = dir & 3u;
 +            trxX = trxY = 0;
++            ultimaPaginaMudada = 0xFFFFFFFFu;
++            mudouNaTransfer = false;
 +            if (trxdir == 0u)
 +            {
 +                const uint32_t dbp = bits(bitblt, 32, 14), dbw = bits(bitblt, 48, 6), dpsm = bits(bitblt, 56, 6);
 +                const uint32_t dsax = bits(trxpos, 32, 11), dsay = bits(trxpos, 48, 11);
 +                const uint32_t rrw = bits(trxreg, 0, 12), rrh = bits(trxreg, 32, 12);
-+                destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh);
++                destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, false);
 +            }
 +            else if (trxdir == 2u)
 +                copiaLocal();
 +        }
 +        // A area de destino de uma escrita na VRAM vai mudar: texturas dessas paginas caem; alvos do mesmo formato
 +        // recebem a area depois (pendentes), os de outro formato sao desfeitos.
-+        void destinoMuda(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++        // invalidaTex = false: as texturas caem depois, so nas paginas em que a escrita mudou algum valor (escreveTransfer).
++        void destinoMuda(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool invalidaTex = true)
 +        {
 +            if (w == 0 || h == 0)
 +                return;
 +            uint32_t p0, p1;
 +            paginas(psm, bp, bw, x + w, y + h, p0, p1);
-+            invalidaTexturas(p0, p1);
++            if (invalidaTex)
++                invalidaTexturas(p0, p1);
 +            for (auto it = alvos.begin(); it != alvos.end();)
 +            {
 +                Alvo &a = it->second;
@@ -833,10 +860,10 @@ index 0000000..f20f242
 +            uint32_t p0, p1;
 +            paginas(spsm, sbp, sbw, ssax + rrw, ssay + rrh, p0, p1);
 +            alvosParaVram(p0, p1);
-+            destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh);
++            destinoMuda(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, false);
 +            for (uint32_t y = 0; y < rrh; ++y)
 +                for (uint32_t x = 0; x < rrw; ++x)
-+                    escreve(dpsm, dbp, dbw, dsax + x, dsay + y, le(spsm, sbp, sbw, ssax + x, ssay + y));
++                    escreveTransfer(dpsm, dbp, dbw, dsax + x, dsay + y, le(spsm, sbp, sbw, ssax + x, ssay + y));
 +        }
 +        // Local -> host: os bytes da area pedida (os alvos desenhados que ela cobre vao antes para a VRAM espelho).
 +        void preparaLeitura(std::vector<uint8_t> &saida)
@@ -886,14 +913,17 @@ index 0000000..f20f242
 +                else
 +                    for (uint32_t j = 0; j < bitsPx / 8; ++j)
 +                        v |= uint32_t(dados[(b >> 3) + j]) << (8 * j);
-+                escreve(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
++                mudouNaTransfer |= escreveTransfer(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
 +                if (++trxX == rrw)
 +                {
 +                    trxX = 0;
 +                    ++trxY;
++                    if (trxY == rrh && !mudouNaTransfer)
++                        ++uploadsIguais;
 +                }
 +            }
 +        }
++        bool mudouNaTransfer = false;
 +
 +        // --- estado do desenho e lotes ---
 +        // O lote e desenhado com o estado de quando comecou (o registrador que fecha o lote ja mudou o estado atual).
@@ -3283,10 +3313,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..7c52bc5
+index 0000000..7b888ff
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,447 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3409,11 +3439,11 @@ index 0000000..7c52bc5
 +        ultimoRelatorio = agora;
 +        std::fprintf(stderr,
 +                     "[proprio] %.1f s: vsyncs %llu, presents %llu | GIF %.1f MB/s, %.2f ms/vsync | present %.2f ms | tris %llu, desenhos %llu, "
-+                     "uploads %llu (%llu KB), decodificacoes %llu, texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
++                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu, texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
 +                     s, (unsigned long long)vsyncs, (unsigned long long)presents, bytesGif / s / 1048576.0,
 +                     vsyncs ? nsGif / 1e6 / double(vsyncs) : 0.0, presents ? nsPresent / 1e6 / double(presents) : 0.0,
 +                     (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.desenhos, (unsigned long long)gs.uploads,
-+                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.decodificacoes, gs.texturas.size(), gs.alvos.size(),
++                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, gs.texturas.size(), gs.alvos.size(),
 +                     (unsigned long long)gs.alvosDesfeitos, (unsigned long long)gs.alvosAtualizados, (unsigned long long)gs.leiturasAlvo,
 +                     (unsigned long long)gs.texturasDeAlvo);
 +        std::fprintf(stderr, "[proprio] tela: pmode=0x%llx smode2=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx bg=0x%llx\n",
@@ -3423,6 +3453,7 @@ index 0000000..7c52bc5
 +        std::fflush(stderr);
 +        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
++        gs.uploadsIguais = gs.paginasMudadas = 0;
 +        gs.alvosDesfeitos = gs.alvosAtualizados = gs.leiturasAlvo = gs.texturasDeAlvo = 0;
 +    }
 +
