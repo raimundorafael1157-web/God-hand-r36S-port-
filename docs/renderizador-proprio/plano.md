@@ -75,3 +75,16 @@ texturas do GS atual. Pedido do usuário em 04/12: fazer as duas coisas ao mesmo
   passo 3a) e o VU1 deixa de fazer a conta (passo 3d); conta no vertex shader com a malha guardada.
 - **Falta ver no código:** como o backend do GPU apresenta o quadro no aparelho (DRM) sem ler os pixels de volta, e
   as leituras da VRAM pela CPU (local → host) com o GS sem desenhar na VRAM.
+
+### Etapa 3a: o backend no jogo (05/12, commit 6258f84; código, ainda sem rodada)
+- `runtime/nativo/gs_proprio.h` (no patch `R2-proprio-extras.patch`): o GS espelho do `renderiza` virou cabeçalho comum,
+  usado pelo `renderiza` e pelo jogo. Mudanças em relação ao v5 (código):
+  - funções de GL por ponteiro (`Fn::carrega`), sem ligar com a libGLESv2;
+  - texturas guardadas entre quadros, invalidadas só quando um upload (ou o primeiro desenho num alvo) cai nas
+    páginas delas (antes: todas refeitas a cada upload);
+  - upload que cai num alvo do mesmo formato atualiza o FBO; de outro formato, o alvo vai para a VRAM e é desfeito;
+  - cópia local→local e leitura local→host (alvos desenhados voltam para a VRAM espelho antes).
+- `gs_proprio_backend.cpp`: `PS2X_GS_RENDERER=proprio` (só Linux), backend de GIF cru dentro do `GSThreadedBackend`,
+  contexto EGL próprio (`GSGL::Context`), quadro pela leitura do FBO do DISPFB (`Present`), relatório `[proprio]` a
+  cada 5 s (GIF ms/vsync, present ms, desenhos, decodificações, alvos). Alvos 640x512 (`PS2X_PROPRIO_ALVO=LxA`).
+- Ainda roda o VU1 (as malhas conhecidas chegam pela conta de CPU do frontend). Falta medir no PC e no aparelho.
