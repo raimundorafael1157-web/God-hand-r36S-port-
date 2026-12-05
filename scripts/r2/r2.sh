@@ -73,7 +73,7 @@ pacote() {
     local P=$WORK/pkg/ports/godhand-r1 h
     rm -rf "$WORK/pkg"
     mkdir -p "$P"
-    cp "$REPO/scripts/r2/run_r2.sh" "$P/run_r1.sh"
+    cp "$REPO/scripts/r2/${R2_RUN:-run_r2.sh}" "$P/run_r1.sh" # R2_RUN=run_proprio.sh: rodadas do renderizador proprio
     cp "$REPO/scripts/r1/monitor_r1.sh" "$P/"
     cp "$REPO/scripts/r1/GodHand - 9 GS GPU R1.sh" "$WORK/pkg/ports/"
     cp "$REPO/scripts/r2/LEIA-ME-R1.txt" "$WORK/pkg/"
