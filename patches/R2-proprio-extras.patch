@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..9690bbf
+index 0000000..e357887
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1102 @@
+@@ -0,0 +1,1120 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -600,6 +600,22 @@ index 0000000..9690bbf
 +        void u3f(GLint loc, float a, float b, float c) { if (muda(loc, a, b, c)) fn->Uniform3f(loc, a, b, c); }
 +    };
 +
++    // Paginas de um retangulo (x, y, w, h) da area: [p0, p1), a partir da linha de paginas de y (nao do comeco da area).
++    inline void paginasRet(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t &p0, uint32_t &p1)
++    {
++        const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
++        if (f.kind == GSSwizzle::Kind::Invalid)
++        {
++            paginas(psm, base, bw, x + w, y + h, p0, p1);
++            return;
++        }
++        const uint32_t pw = 1u << f.pageShiftX;
++        const uint32_t porLinha = std::max<uint32_t>(1u, std::max<uint32_t>((bw * 64u) >> f.pageShiftX, (x + w + pw - 1u) / pw));
++        const uint32_t l0 = y >> f.pageShiftY, l1 = (y + h - 1u) >> f.pageShiftY;
++        p0 = (base >> 5u) + l0 * porLinha;
++        p1 = (base >> 5u) + (l1 + 1u) * porLinha + ((base & 31u) ? 1u : 0u);
++    }
++
 +    // O GS espelho.
 +    struct Gs
 +    {
@@ -641,6 +657,7 @@ index 0000000..9690bbf
 +        uint64_t &decodificacoes = texturas.decodificacoes;
 +        uint64_t alvosDesfeitos = 0, alvosAtualizados = 0, leiturasAlvo = 0;
 +        std::map<uint32_t, uint64_t> trisPorFbp;
++        std::map<uint64_t, uint64_t> motivosDesfeito; // (fbp do alvo << 32 | psm da escrita << 16 | pagina da escrita) -> vezes
 +        // lote atual (mesmo estado): triangulos acumulados
 +        std::vector<float> lote;
 +
@@ -905,7 +922,7 @@ index 0000000..9690bbf
 +            if (w == 0 || h == 0)
 +                return;
 +            uint32_t p0, p1;
-+            paginas(psm, bp, bw, x + w, y + h, p0, p1);
++            paginasRet(psm, bp, bw, x, y, w, h, p0, p1);
 +            if (invalidaTex)
 +                invalidaTexturas(p0, p1);
 +            for (auto it = alvos.begin(); it != alvos.end();)
@@ -927,6 +944,7 @@ index 0000000..9690bbf
 +                    }
 +                    pendentes.erase(std::remove_if(pendentes.begin(), pendentes.end(), [&](const Pendente &p) { return p.fbp == it->first; }),
 +                                    pendentes.end());
++                    ++motivosDesfeito[(uint64_t(it->first) << 32) | (uint64_t(psm) << 16) | (bp >> 5u)];
 +                    auto proximo = std::next(it);
 +                    desfazAlvo(it);
 +                    it = proximo;
@@ -3478,10 +3496,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..0670ca1
+index 0000000..abbbbf3
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,515 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3624,6 +3642,17 @@ index 0000000..0670ca1
 +                     (unsigned long long)ultimo.pmode, (unsigned long long)ultimo.smode2, (unsigned long long)ultimo.dispfb1,
 +                     (unsigned long long)ultimo.display1, (unsigned long long)ultimo.dispfb2, (unsigned long long)ultimo.display2,
 +                     (unsigned long long)ultimo.bgcolor);
++        if (!gs.motivosDesfeito.empty())
++        {
++            std::fprintf(stderr, "[proprio] alvos desfeitos por escrita (alvo:psm da escrita@pagina x vezes):");
++            int n = 0;
++            for (auto &[ch, v] : gs.motivosDesfeito)
++                if (n++ < 8)
++                    std::fprintf(stderr, " 0x%x:0x%x@0x%x x%llu", unsigned(ch >> 32), unsigned((ch >> 16) & 0xFFFFu), unsigned(ch & 0xFFFFu),
++                                 (unsigned long long)v);
++            std::fprintf(stderr, "\n");
++            gs.motivosDesfeito.clear();
++        }
 +        std::fflush(stderr);
 +        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
