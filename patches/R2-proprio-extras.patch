@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..e357887
+index 0000000..4bba8dc
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1120 @@
+@@ -0,0 +1,1190 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -682,7 +682,10 @@ index 0000000..e357887
 +            const GSSwizzle::Format &f = GSSwizzle::GetFormat(psm);
 +            if (f.kind == GSSwizzle::Kind::Invalid)
 +                return false;
-+            const auto loc = GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u);
++            return escreveEm(f, GSSwizzle::Locate(f, base, bw, x & 2047u, y & 2047u), v);
++        }
++        bool escreveEm(const GSSwizzle::Format &f, const GSSwizzle::Location &loc, uint32_t v)
++        {
 +            const size_t n = f.kind == GSSwizzle::Kind::Bits32 || f.kind == GSSwizzle::Kind::Bits24 ? 4u : f.kind == GSSwizzle::Kind::Bits16 ? 2u : 1u;
 +            uint32_t velho = 0, novo = 0;
 +            std::memcpy(&velho, &vram[loc.byte], n);
@@ -707,6 +710,11 @@ index 0000000..e357887
 +        {
 +            if (!escreve(psm, base, bw, x, y, v))
 +                return false;
++            marcaPaginaMudada();
++            return true;
++        }
++        void marcaPaginaMudada()
++        {
 +            const uint32_t pg = ultimoByteMudado >> 13;
 +            if (pg != ultimaPaginaMudada)
 +            {
@@ -719,7 +727,6 @@ index 0000000..e357887
 +                    ++paginasMudadas;
 +                }
 +            }
-+            return true;
 +        }
 +        static uint32_t bitsPorPixel(uint32_t psm)
 +        {
@@ -903,6 +910,7 @@ index 0000000..e357887
 +            trxX = trxY = 0;
 +            ultimaPaginaMudada = 0xFFFFFFFFu;
 +            std::memset(paginasDaTransfer, 0, sizeof(paginasDaTransfer));
++            sobra24.clear();
 +            mudouNaTransfer = false;
 +            if (trxdir == 0u)
 +            {
@@ -1007,27 +1015,89 @@ index 0000000..e357887
 +                return;
 +            ++uploads;
 +            bytesUpload += bytes;
-+            const uint64_t total = uint64_t(bytes) * 8u / bitsPx;
++            const GSSwizzle::Format &f = GSSwizzle::GetFormat(dpsm);
++            if (f.kind == GSSwizzle::Kind::Invalid)
++                return;
++            switch (f.kind)
++            {
++            case GSSwizzle::Kind::Bits32: imagemDe<GSSwizzle::Kind::Bits32>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits24:
++            {   // 3 bytes por texel: um texel pode ficar entre dois pedacos (qwords de 16 bytes)
++                sobra24.insert(sobra24.end(), dados, dados + bytes);
++                const size_t usa = sobra24.size() - sobra24.size() % 3u;
++                imagemDe<GSSwizzle::Kind::Bits24>(f, sobra24.data(), static_cast<uint32_t>(usa), dbp, dbw, dsax, dsay, rrw, rrh);
++                sobra24.erase(sobra24.begin(), sobra24.begin() + static_cast<std::ptrdiff_t>(usa));
++                break;
++            }
++            case GSSwizzle::Kind::Bits16: imagemDe<GSSwizzle::Kind::Bits16>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits8: imagemDe<GSSwizzle::Kind::Bits8>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            case GSSwizzle::Kind::Bits4: imagemDe<GSSwizzle::Kind::Bits4>(f, dados, bytes, dbp, dbw, dsax, dsay, rrw, rrh); break;
++            default: break;
++            }
++        }
++        // O laco do IMAGE por formato: linha do swizzle uma vez por linha, compara e grava sem chamadas por texel.
++        template <GSSwizzle::Kind K>
++        void imagemDe(const GSSwizzle::Format &f, const uint8_t *dados, uint32_t bytes, uint32_t dbp, uint32_t dbw, uint32_t dsax,
++                      uint32_t dsay, uint32_t rrw, uint32_t rrh)
++        {
++            constexpr uint32_t bpp = K == GSSwizzle::Kind::Bits32 || K == GSSwizzle::Kind::Bits24 ? (K == GSSwizzle::Kind::Bits24 ? 24u : 32u)
++                                   : K == GSSwizzle::Kind::Bits16 ? 16u : K == GSSwizzle::Kind::Bits8 ? 8u : 4u;
++            GSSwizzle::AxisPart linha = GSSwizzle::RowPart(f, dbp, dbw, (dsay + trxY) & 2047u);
++            const uint64_t total = uint64_t(bytes) * 8u / bpp;
++            uint8_t *m = vram.data();
 +            for (uint64_t q = 0; q < total && trxY < rrh; ++q)
 +            {
-+                uint32_t v = 0;
-+                const uint64_t b = q * bitsPx;
-+                if (bitsPx == 4)
-+                    v = (dados[b >> 3] >> (b & 4)) & 0xFu;
++                const auto loc = GSSwizzle::Combine(f, linha, GSSwizzle::ColumnPart(f, (dsax + trxX) & 2047u));
++                uint8_t *t = m + loc.byte;
++                bool mudou;
++                if constexpr (K == GSSwizzle::Kind::Bits4)
++                {
++                    const uint32_t v = (dados[q >> 1] >> ((q & 1u) * 4u)) & 0xFu;
++                    const uint8_t velho = *t, novo = static_cast<uint8_t>((velho & ~(0x0Fu << loc.shift)) | (v << loc.shift));
++                    mudou = novo != velho;
++                    *t = novo;
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits8)
++                {
++                    mudou = *t != dados[q];
++                    *t = dados[q];
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits16)
++                {
++                    mudou = std::memcmp(t, dados + q * 2u, 2) != 0;
++                    std::memcpy(t, dados + q * 2u, 2);
++                }
++                else if constexpr (K == GSSwizzle::Kind::Bits24)
++                {
++                    mudou = std::memcmp(t, dados + q * 3u, 3) != 0;
++                    std::memcpy(t, dados + q * 3u, 3);
++                }
 +                else
-+                    for (uint32_t j = 0; j < bitsPx / 8; ++j)
-+                        v |= uint32_t(dados[(b >> 3) + j]) << (8 * j);
-+                mudouNaTransfer |= escreveTransfer(dpsm, dbp, dbw, dsax + trxX, dsay + trxY, v);
++                {
++                    mudou = std::memcmp(t, dados + q * 4u, 4) != 0;
++                    std::memcpy(t, dados + q * 4u, 4);
++                }
++                if (mudou)
++                {
++                    mudouNaTransfer = true;
++                    if ((loc.byte >> 13) != ultimaPaginaMudada)
++                    {
++                        ultimoByteMudado = loc.byte;
++                        marcaPaginaMudada();
++                    }
++                }
 +                if (++trxX == rrw)
 +                {
 +                    trxX = 0;
 +                    ++trxY;
 +                    if (trxY == rrh && !mudouNaTransfer)
 +                        ++uploadsIguais;
++                    linha = GSSwizzle::RowPart(f, dbp, dbw, (dsay + trxY) & 2047u);
 +                }
 +            }
 +        }
 +        bool mudouNaTransfer = false;
++        std::vector<uint8_t> sobra24;
 +
 +        // --- estado do desenho e lotes ---
 +        // O lote e desenhado com o estado de quando comecou (o registrador que fecha o lote ja mudou o estado atual).
@@ -1375,10 +1445,10 @@ index 0000000..e357887
 +}
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
 new file mode 100644
-index 0000000..5d176f8
+index 0000000..0edda60
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
-@@ -0,0 +1,695 @@
+@@ -0,0 +1,698 @@
 +#pragma once
 +// Texturas do renderizador proprio (gs_proprio.h inclui este cabecalho antes do struct Gs; usa Fn, k, bits e paginas
 +// de la). O que muda em relacao ao Gs::textura antigo:
@@ -1698,7 +1768,8 @@ index 0000000..5d176f8
 +        uint32_t ultimaLinha = 0;
 +        bool temUltima = false;
 +        // estatisticas
-+        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0, deOutroEndereco = 0;
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0, deOutroEndereco = 0,
++                 bytesGpu = 0; // bytes enviados a GL pelas texturas (niveis decodificados + linhas de paleta)
 +        std::vector<uint32_t> px;
 +        std::vector<uint8_t> ix;
 +
@@ -1802,6 +1873,7 @@ index 0000000..5d176f8
 +                fn.BindTexture(k::TEXTURE_2D, atlas);
 +                fn.PixelStorei(k::UNPACK_ALIGNMENT, 4);
 +                fn.TexSubImage2D(k::TEXTURE_2D, 0, 0, static_cast<GLint>(linha), 256, 1, k::RGBA, k::UNSIGNED_BYTE, cores);
++                bytesGpu += sizeof(cores);
 +                ++paletasNovas;
 +            }
 +            linhas[linha].uso = ++relogio;
@@ -1965,6 +2037,7 @@ index 0000000..5d176f8
 +                {
 +                    const uint32_t lw = std::max<uint32_t>(1u, r.tw >> l), lh = std::max<uint32_t>(1u, r.th >> l);
 +                    decodificaNivel(psm, bps[l], bws[l], lw, lh, texa, ind);
++                    bytesGpu += uint64_t(lw) * lh * (ind ? 1u : 4u);
 +                    if (ind)
 +                        fn.TexImage2D(k::TEXTURE_2D, static_cast<GLint>(l), kt::R8, lw, lh, 0, kt::RED, k::UNSIGNED_BYTE, ix.data());
 +                    else
@@ -3496,7 +3569,7 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..abbbbf3
+index 0000000..5ba68b7
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 @@ -0,0 +1,515 @@
@@ -3631,11 +3704,11 @@ index 0000000..abbbbf3
 +        ultimoRelatorio = agora;
 +        std::fprintf(stderr,
 +                     "[proprio] %.1f s: vsyncs %llu, presents %llu | GIF %.1f MB/s, %.2f ms/vsync | present %.2f ms | tris %llu, desenhos %llu, "
-+                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu (subidas %llu, bruto igual %llu, de outro endereco %llu), texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
++                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu (subidas %llu, bruto igual %llu, de outro endereco %llu, para a GPU %llu KB), texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
 +                     s, (unsigned long long)vsyncs, (unsigned long long)presents, bytesGif / s / 1048576.0,
 +                     vsyncs ? nsGif / 1e6 / double(vsyncs) : 0.0, presents ? nsPresent / 1e6 / double(presents) : 0.0,
 +                     (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.desenhos, (unsigned long long)gs.uploads,
-+                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, (unsigned long long)gs.texturas.deOutroEndereco, gs.texturas.size(), gs.alvos.size(),
++                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, (unsigned long long)gs.texturas.deOutroEndereco, (unsigned long long)(gs.texturas.bytesGpu / 1024u), gs.texturas.size(), gs.alvos.size(),
 +                     (unsigned long long)gs.alvosDesfeitos, (unsigned long long)gs.alvosAtualizados, (unsigned long long)gs.leiturasAlvo,
 +                     (unsigned long long)gs.texturasDeAlvo);
 +        std::fprintf(stderr, "[proprio] tela: pmode=0x%llx smode2=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx bg=0x%llx\n",
@@ -3657,7 +3730,7 @@ index 0000000..abbbbf3
 +        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
 +        gs.uploadsIguais = gs.paginasMudadas = 0;
-+        gs.texturas.subidas = gs.texturas.brutoIgual = gs.texturas.deOutroEndereco = 0;
++        gs.texturas.subidas = gs.texturas.brutoIgual = gs.texturas.deOutroEndereco = gs.texturas.bytesGpu = 0;
 +        gs.alvosDesfeitos = gs.alvosAtualizados = gs.leiturasAlvo = gs.texturasDeAlvo = 0;
 +    }
 +
