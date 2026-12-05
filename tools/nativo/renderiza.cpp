@@ -504,6 +504,11 @@ int main(int argc, char **argv)
     Gs gs(gl.fn, gl.prog);
     estadoInicial(gs);
     gs.fbpAlvo = melhor;
+    if (const char *r = std::getenv("RENDERIZA_RASTRO"); r && *r)
+    {   // RENDERIZA_RASTRO=<fbp hex>: os lotes desenhados nesse FBP, com o estado (o mesmo rastro do jogo)
+        gs.rastro = true;
+        gs.rastroFbp = static_cast<uint32_t>(std::strtoul(r, nullptr, 16));
+    }
     nativo::EstadoVif vif;
     Caminhada c{fl, gs, execs};
     c.contar = true;

@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..0703419
+index 0000000..ad7f8d0
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1064 @@
+@@ -0,0 +1,1082 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -559,6 +559,9 @@ index 0000000..0703419
 +        uint32_t nfila = 0;
 +        // estatisticas
 +        uint64_t trisDesenhados = 0, trisOutroAlvo = 0, desenhos = 0, uploads = 0, bytesUpload = 0, texturasDeAlvo = 0;
++        // Diagnostico: com rastro ligado, cada lote desenhado no FBP rastroFbp sai no stderr com o estado inteiro.
++        bool rastro = false;
++        uint32_t rastroFbp = 0;
 +        uint64_t decodificacoes = 0, alvosDesfeitos = 0, alvosAtualizados = 0, leiturasAlvo = 0;
 +        std::map<uint32_t, uint64_t> trisPorFbp;
 +        // lote atual (mesmo estado): triangulos acumulados
@@ -851,6 +854,7 @@ index 0000000..0703419
 +                        v = ((v >> 3) & 31u) | (((v >> 11) & 31u) << 5) | (((v >> 19) & 31u) << 10) | ((v >> 31) ? 0x8000u : 0u);
 +                    escreve(c16 ? a.psm : a.psm == 0x01 ? 0x01u : 0x00u, fbp * 32u, a.fbw, x, y, v);
 +                }
++            invalidaTexturas(a.p0, a.p1); // texturas decodificadas dessas paginas sao da VRAM de antes
 +            ++leiturasAlvo;
 +        }
 +        // Grava na VRAM espelho os alvos desenhados que cobrem [p0, p1).
@@ -1160,6 +1164,20 @@ index 0000000..0703419
 +            fn.Enable(k::SCISSOR_TEST);
 +            const uint32_t x0 = bits(sc, 0, 11), x1 = bits(sc, 16, 11), y0 = bits(sc, 32, 11), y1 = bits(sc, 48, 11);
 +            fn.Scissor(x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0);
++            if (rastro && fbp == rastroFbp)
++            {
++                const uint32_t tbp = bits(tex0[c], 0, 14);
++                auto rt = alvos.find(tbp / 32u);
++                std::fprintf(stderr,
++                             "[proprio-rastro] fbp 0x%x tris %zu prim 0x%llx tex0 0x%llx tex1 0x%llx clamp 0x%llx alpha 0x%llx test 0x%llx frame 0x%llx "
++                             "zbuf 0x%llx fba 0x%llx texa 0x%llx | rtt %s (alvo 0x%x desenhado %d) | v0 x %.1f y %.1f rgba %.0f %.0f %.0f %.0f stq %.3f %.3f %.3f\n",
++                             fbp, lote.size() / 36u, (unsigned long long)p, (unsigned long long)tex0[c], (unsigned long long)tex1[c],
++                             (unsigned long long)clamp[c], (unsigned long long)alpha[c], (unsigned long long)test[c], (unsigned long long)frame[c],
++                             (unsigned long long)zbuf[c], (unsigned long long)fba[c], (unsigned long long)texa,
++                             (tme && tbp % 32u == 0u && rt != alvos.end() && rt->second.desenhado) ? "sim" : "nao", tbp / 32u,
++                             rt != alvos.end() ? int(rt->second.desenhado) : -1, lote[0], lote[1], lote[4], lote[5], lote[6], lote[7], lote[8], lote[9],
++                             lote[10]);
++            }
 +            fn.BindBuffer(k::ARRAY_BUFFER, gl.vbo);
 +            fn.BufferData(k::ARRAY_BUFFER, static_cast<GLsizeiptr>(lote.size() * 4u), lote.data(), k::STREAM_DRAW);
 +            fn.DrawArrays(k::TRIANGLES, 0, static_cast<GLsizei>(lote.size() / 12u));
@@ -2739,10 +2757,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..bfb7d45
+index 0000000..7c52bc5
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,446 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3116,6 +3134,19 @@ index 0000000..bfb7d45
 +    frame.sourceFbp = fbp;
 +    ++m->presents;
 +    m->ultimo = request;
++    // PS2X_PROPRIO_RASTRO=<n>[,<fbp hex>]: os lotes desenhados no FBP (padrao: o da tela) entre o present n e o n+1
++    static const char *rastroSpec = std::getenv("PS2X_PROPRIO_RASTRO");
++    if (rastroSpec && *rastroSpec)
++    {
++        static uint64_t contados = 0;
++        const uint64_t n = std::strtoull(rastroSpec, nullptr, 10);
++        ++contados;
++        gs.rastro = contados == n;
++        const char *virgula = std::strchr(rastroSpec, ',');
++        gs.rastroFbp = virgula ? static_cast<uint32_t>(std::strtoul(virgula + 1, nullptr, 16)) : fbp;
++        if (gs.rastro)
++            std::fprintf(stderr, "[proprio-rastro] comeca no present %llu, FBP 0x%x\n", (unsigned long long)n, gs.rastroFbp);
++    }
 +    // PS2X_PROPRIO_DUMP=<n>[,<pasta>]: no n-esimo present grava o quadro e cada alvo (PPM, alfa ignorado) para diagnostico
 +    static const char *dumpSpec = std::getenv("PS2X_PROPRIO_DUMP");
 +    if (dumpSpec && *dumpSpec && ++m->presentsTotal == std::strtoull(dumpSpec, nullptr, 10))
