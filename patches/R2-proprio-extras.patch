@@ -259,7 +259,7 @@ index 0000000..b89a21f
 +    std::unique_ptr<Impl> m;
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h b/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
-index 0b5e293..4bc2cea 100644
+index 0b5e293..c1f32a7 100644
 --- a/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
 +++ b/runtime/ps2xRuntime/include/runtime/gs/gs_threaded_backend.h
 @@ -76,6 +76,7 @@ private:
@@ -270,7 +270,7 @@ index 0b5e293..4bc2cea 100644
      };
  
      void Enqueue(Op op, const void *payload, uint32_t size);
-@@ -87,6 +88,11 @@ private:
+@@ -87,6 +88,12 @@ private:
  
      std::unique_ptr<GSRasterBackend> m_inner;
      bool m_rawGif = false; // m_inner->WantsRawGif(), read without going to the worker
@@ -278,6 +278,7 @@ index 0b5e293..4bc2cea 100644
 +    mutable std::mutex m_asyncFrameMutex;
 +    PresentationFrame m_asyncNew; // filled by the GS thread
 +    bool m_asyncHasNew = false;
++    bool m_asyncQueued = false; // one present in the queue at a time: more would only cost GS-thread time
 +    PresentationFrame m_asyncLast; // the producer's copy, given again while no newer one exists
  
      mutable std::mutex m_producerMutex;
@@ -4339,7 +4340,7 @@ index 0000000..8243ea4
 +
 +#endif
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
-index 5247240..1c63021 100644
+index 5247240..3d5731c 100644
 --- a/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_threaded_backend.cpp
 @@ -6,6 +6,7 @@
@@ -4373,25 +4374,26 @@ index 5247240..1c63021 100644
      if (GSRasterGlesBackend::Requested())
      {
          // R2: GS tradicional (vertex/fragment); usa o backend de compute para tudo o que ainda nao desenha.
-@@ -555,6 +565,17 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
+@@ -555,6 +565,18 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
          case Op::Present:
              m_inner->Present(readAt<GSPresentationRequest>(payload));
              break;
 +        case Op::PresentAsync:
 +        {
 +            PresentationFrame frame = m_inner->Present(readAt<GSPresentationRequest>(payload));
++            std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
 +            if (frame)
 +            {
-+                std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
 +                m_asyncNew = std::move(frame);
 +                m_asyncHasNew = true;
 +            }
++            m_asyncQueued = false;
 +            break;
 +        }
          case Op::Call:
              (*readAt<const std::function<void()> *>(payload))();
              break;
-@@ -796,7 +817,7 @@ void GSThreadedBackend::TextureFlush()
+@@ -796,7 +818,7 @@ void GSThreadedBackend::TextureFlush()
  
  void GSThreadedBackend::Sync(GSSyncReason reason)
  {
@@ -4400,14 +4402,21 @@ index 5247240..1c63021 100644
          return;
      if (reason == GSSyncReason::Finish)
      {
-@@ -815,6 +836,21 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
+@@ -815,6 +837,28 @@ PresentationFrame GSThreadedBackend::Present(const GSPresentationRequest &reques
          PublishLocked();
          return {};
      }
 +    if (m_presentAsync)
 +    {   // the GS thread presents when it gets here; the caller takes the newest finished image without waiting for it
-+        Enqueue(Op::PresentAsync, &request, sizeof(request));
++        bool enfileira;
 +        {
++            std::lock_guard<std::mutex> lock(m_asyncFrameMutex);
++            enfileira = !m_asyncQueued;
++            m_asyncQueued = true;
++        }
++        if (enfileira)
++        {
++            Enqueue(Op::PresentAsync, &request, sizeof(request));
 +            std::lock_guard<std::mutex> lock(m_producerMutex);
 +            PublishLocked();
 +        }
