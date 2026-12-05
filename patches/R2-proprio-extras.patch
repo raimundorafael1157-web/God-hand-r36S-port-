@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..c9920e2
+index 0000000..9b9049d
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1029 @@
+@@ -0,0 +1,1095 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -535,6 +535,71 @@ index 0000000..c9920e2
 +        p1 = p0 + linhas * porLinha + ((base & 31u) ? 1u : 0u);
 +    }
 +
++    // Estado do GL ja posto pelo desenho dos lotes: so chama o GL quando muda (no Mali cada chamada custa). esquece() depois
++    // de qualquer codigo que mexa nesse estado por fora (criacao de alvo, leitura de alvo, present).
++    struct EstadoGl
++    {
++        const Fn *fn = nullptr;
++        GLuint prog = ~0u, vao = ~0u, fbo = ~0u, vbo = ~0u;
++        GLint vp[4] = {-1, -1, -1, -1}, sc[4] = {-1, -1, -1, -1};
++        int mascara = -1, profFunc = -1, profMasc = -1, blend = -1, prof = -1, tesoura = -1;
++        GLenum eq = 0, fs = ~0u, fd = ~0u;
++        float corBlend = -1.0f;
++        static constexpr int kUnif = 64;
++        float unif[kUnif][3];
++        bool unifOk[kUnif];
++        EstadoGl() { esquece(); }
++        void esquece()
++        {
++            prog = vao = fbo = vbo = ~0u;
++            for (int i = 0; i < 4; ++i) vp[i] = sc[i] = -1;
++            mascara = profFunc = profMasc = blend = prof = tesoura = -1;
++            eq = 0; fs = fd = ~0u; corBlend = -1.0f;
++            for (bool &b : unifOk) b = false;
++        }
++        void usa(GLuint p) { if (p != prog) { fn->UseProgram(p); prog = p; } }
++        void vaoUsa(GLuint v) { if (v != vao) { fn->BindVertexArray(v); vao = v; } }
++        void quadro(GLuint f) { if (f != fbo) { fn->BindFramebuffer(k::FRAMEBUFFER, f); fbo = f; } }
++        void vertices(GLuint b) { if (b != vbo) { fn->BindBuffer(k::ARRAY_BUFFER, b); vbo = b; } }
++        void janela(GLint x, GLint y, GLint w, GLint h)
++        {
++            if (vp[0] != x || vp[1] != y || vp[2] != w || vp[3] != h) { fn->Viewport(x, y, w, h); vp[0] = x; vp[1] = y; vp[2] = w; vp[3] = h; }
++        }
++        void tesouraRet(GLint x, GLint y, GLint w, GLint h)
++        {
++            if (sc[0] != x || sc[1] != y || sc[2] != w || sc[3] != h) { fn->Scissor(x, y, w, h); sc[0] = x; sc[1] = y; sc[2] = w; sc[3] = h; }
++        }
++        void liga(GLenum cap, int &guardado, bool on)
++        {
++            if (guardado != int(on)) { on ? fn->Enable(cap) : fn->Disable(cap); guardado = on; }
++        }
++        void mascaraCor(bool r, bool g, bool b, bool a)
++        {
++            const int m = int(r) | int(g) << 1 | int(b) << 2 | int(a) << 3;
++            if (m != mascara) { fn->ColorMask(r, g, b, a); mascara = m; }
++        }
++        void funcProf(GLenum f) { if (int(f) != profFunc) { fn->DepthFunc(f); profFunc = int(f); } }
++        void mascProf(bool on) { if (int(on) != profMasc) { fn->DepthMask(on ? k::TRUE_ : k::FALSE_); profMasc = on; } }
++        void mistura(GLenum e, GLenum s0, GLenum d0, float cor)
++        {
++            if (cor != corBlend) { fn->BlendColor(0, 0, 0, cor); corBlend = cor; }
++            if (e != eq) { fn->BlendEquationSeparate(e, k::FUNC_ADD); eq = e; }
++            if (s0 != fs || d0 != fd) { fn->BlendFuncSeparate(s0, d0, k::ONE, k::ZERO); fs = s0; fd = d0; }
++        }
++        bool muda(GLint loc, float a, float b, float c)
++        {
++            if (loc < 0) return false;
++            if (loc >= kUnif) return true;
++            if (unifOk[loc] && unif[loc][0] == a && unif[loc][1] == b && unif[loc][2] == c) return false;
++            unif[loc][0] = a; unif[loc][1] = b; unif[loc][2] = c; unifOk[loc] = true;
++            return true;
++        }
++        void u1i(GLint loc, int v) { if (muda(loc, float(v), 0, 0)) fn->Uniform1i(loc, v); }
++        void u1f(GLint loc, float v) { if (muda(loc, v, 0, 0)) fn->Uniform1f(loc, v); }
++        void u2f(GLint loc, float a, float b) { if (muda(loc, a, b, 0)) fn->Uniform2f(loc, a, b); }
++        void u3f(GLint loc, float a, float b, float c) { if (muda(loc, a, b, c)) fn->Uniform3f(loc, a, b, c); }
++    };
++
 +    // O GS espelho.
 +    struct Gs
 +    {
@@ -579,7 +644,8 @@ index 0000000..c9920e2
 +        // lote atual (mesmo estado): triangulos acumulados
 +        std::vector<float> lote;
 +
-+        Gs(const Fn &f, Programa &p) : fn(f), gl(p) {}
++        EstadoGl est;
++        Gs(const Fn &f, Programa &p) : fn(f), gl(p) { est.fn = &fn; }
 +
 +        int ctx() const { return ((prmodecont & 1u) ? bits(prim, 9, 1) : bits(prmode, 9, 1)) ? 1 : 0; }
 +        uint64_t primEf() const { return (prmodecont & 1u) ? prim : (prim & 7u) | (prmode & ~7ull); }
@@ -725,6 +791,7 @@ index 0000000..c9920e2
 +            fn.DepthMask(k::TRUE_);
 +            fn.ClearDepthf(0.0f);
 +            fn.Clear(k::DEPTH_BUFFER_BIT);
++            est.esquece();
 +            return alvos.emplace(fbp, a).first->second;
 +        }
 +        void desfazAlvo(std::map<uint32_t, Alvo>::iterator it)
@@ -765,6 +832,7 @@ index 0000000..c9920e2
 +                    escreve(c16 ? a.psm : a.psm == 0x01 ? 0x01u : 0x00u, fbp * 32u, a.fbw, x, y, v);
 +                }
 +            invalidaTexturas(a.p0, a.p1); // a VRAM espelho dessas paginas mudou
++            est.esquece();
 +            ++leiturasAlvo;
 +        }
 +        // Grava na VRAM espelho os alvos desenhados que cobrem [p0, p1).
@@ -994,16 +1062,16 @@ index 0000000..c9920e2
 +                destino.desenhado = true;
 +                invalidaTexturas(destino.p0, destino.p1);
 +            }
-+            fn.UseProgram(gl.prog);
-+            fn.BindVertexArray(gl.vao);
-+            fn.BindFramebuffer(k::FRAMEBUFFER, destino.fbo);
-+            fn.Viewport(0, 0, gl.larg, gl.alt);
++            est.usa(gl.prog);
++            est.vaoUsa(gl.vao);
++            est.quadro(destino.fbo);
++            est.janela(0, 0, gl.larg, gl.alt);
 +            // FBMSK: bits mascarados nao sao escritos (so o caso comum: canais inteiros)
 +            const uint32_t msk = bits(frame[c], 32, 32);
-+            fn.ColorMask((msk & 0xFFu) != 0xFFu, (msk & 0xFF00u) != 0xFF00u, (msk & 0xFF0000u) != 0xFF0000u, (msk & 0xFF000000u) != 0xFF000000u);
-+            fn.Uniform1i(gl.uUsaTex, tme);
-+            fn.Uniform1i(gl.uAlvoTex, 0);
-+            fn.Uniform2f(gl.uEscala, 1.0f, 1.0f);
++            est.mascaraCor((msk & 0xFFu) != 0xFFu, (msk & 0xFF00u) != 0xFF00u, (msk & 0xFF0000u) != 0xFF0000u, (msk & 0xFF000000u) != 0xFF000000u);
++            est.u1i(gl.uUsaTex, tme);
++            est.u1i(gl.uAlvoTex, 0);
++            est.u2f(gl.uEscala, 1.0f, 1.0f);
 +            if (tme)
 +            {
 +                uint32_t tw, th;
@@ -1016,8 +1084,8 @@ index 0000000..c9920e2
 +                    tw = 1u << std::min<uint32_t>(bits(tex0[c], 26, 4), 10);
 +                    th = 1u << std::min<uint32_t>(bits(tex0[c], 30, 4), 10);
 +                    fn.BindTexture(k::TEXTURE_2D, rt->second.cor);
-+                    fn.Uniform1i(gl.uAlvoTex, 1);
-+                    fn.Uniform2f(gl.uEscala, float(tw) / float(gl.larg), float(th) / float(gl.alt));
++                    est.u1i(gl.uAlvoTex, 1);
++                    est.u2f(gl.uEscala, float(tw) / float(gl.larg), float(th) / float(gl.alt));
 +                    ++texturasDeAlvo;
 +                }
 +                // TEX1: MXL (niveis de mipmap), MMAG, MMIN (0 nearest, 1 linear, 2-5 com mipmap). PS2X_PROPRIO_MIP=0 desliga.
@@ -1042,30 +1110,30 @@ index 0000000..c9920e2
 +                    tw = r.tw;
 +                    th = r.th;
 +                }
-+                fn.Uniform2f(gl.uTam, float(tw) * 16.0f, float(th) * 16.0f);
-+                fn.Uniform1i(gl.uTfx, bits(tex0[c], 35, 2));
-+                fn.Uniform1i(gl.uTcc, bits(tex0[c], 34, 1));
-+                fn.Uniform1i(gl.uFst, fst);
++                est.u2f(gl.uTam, float(tw) * 16.0f, float(th) * 16.0f);
++                est.u1i(gl.uTfx, bits(tex0[c], 35, 2));
++                est.u1i(gl.uTcc, bits(tex0[c], 34, 1));
++                est.u1i(gl.uFst, fst);
 +            }
 +            const uint64_t te = test[c];
-+            fn.Uniform1i(gl.uAtst, bits(te, 0, 1) ? int(bits(te, 1, 3)) : 1);
-+            fn.Uniform1f(gl.uAref, float(bits(te, 4, 8)));
-+            fn.Uniform1i(gl.uFog, fge);
-+            fn.Uniform3f(gl.uFogCol, float(bits(fogcol, 0, 8)), float(bits(fogcol, 8, 8)), float(bits(fogcol, 16, 8)));
++            est.u1i(gl.uAtst, bits(te, 0, 1) ? int(bits(te, 1, 3)) : 1);
++            est.u1f(gl.uAref, float(bits(te, 4, 8)));
++            est.u1i(gl.uFog, fge);
++            est.u3f(gl.uFogCol, float(bits(fogcol, 0, 8)), float(bits(fogcol, 8, 8)), float(bits(fogcol, 16, 8)));
 +            // profundidade: ZTE/ZTST (Z maior = mais perto), ZMSK
 +            const bool zte = bits(te, 16, 1);
 +            const uint32_t ztst = bits(te, 17, 2);
 +            if (zte && ztst != 1)
 +            {
-+                fn.Enable(k::DEPTH_TEST);
-+                fn.DepthFunc(ztst == 0 ? k::NEVER : ztst == 2 ? k::GEQUAL : k::GREATER);
++                est.liga(k::DEPTH_TEST, est.prof, true);
++                est.funcProf(ztst == 0 ? k::NEVER : ztst == 2 ? k::GEQUAL : k::GREATER);
 +            }
 +            else
 +            {   // sem teste (ou ALWAYS) o GS ainda escreve Z se ZMSK = 0
-+                fn.Enable(k::DEPTH_TEST);
-+                fn.DepthFunc(k::ALWAYS);
++                est.liga(k::DEPTH_TEST, est.prof, true);
++                est.funcProf(k::ALWAYS);
 +            }
-+            fn.DepthMask(bits(zbuf[c], 32, 1) ? k::FALSE_ : k::TRUE_);
++            est.mascProf(!bits(zbuf[c], 32, 1));
 +            // mistura do GS: (A - B) * C + D, com A, B, D em {Cs, Cd, 0} e C em {As, Ad, FIX}. Escrita como Cs * fs + Cd * fd,
 +            // cada fator k0 + kC * C (k0 em -1..1, kC em -1..1), e levada para a equacao do GL (soma ou subtracao). O alfa
 +            // do pixel nao se mistura: o GS grava o As (fonte ONE, destino ZERO no alfa).
@@ -1075,7 +1143,6 @@ index 0000000..c9920e2
 +                const uint32_t A = bits(al, 0, 2), B = bits(al, 2, 2), C = bits(al, 4, 2), D = bits(al, 6, 2);
 +                const GLenum fc = C == 0 ? k::SRC_ALPHA : C == 1 ? k::DST_ALPHA : k::CONSTANT_ALPHA;
 +                const GLenum fcInv = C == 0 ? k::ONE_MINUS_SRC_ALPHA : C == 1 ? k::ONE_MINUS_DST_ALPHA : k::ONE_MINUS_CONSTANT_ALPHA;
-+                fn.BlendColor(0, 0, 0, std::min(1.0f, float(bits(al, 32, 8)) / 128.0f));
 +                // coeficientes de Cs (indice 0) e Cd (indice 1): k0 + kC * C
 +                int k0[2] = {0, 0}, kC[2] = {0, 0};
 +                if (A < 2) kC[A] += 1;
@@ -1099,17 +1166,16 @@ index 0000000..c9920e2
 +                if (negS && !negD) eq = k::FUNC_REVERSE_SUBTRACT;      // Cd*fd - Cs*fs
 +                else if (negD && !negS) eq = k::FUNC_SUBTRACT;         // Cs*fs - Cd*fd
 +                else if (negS && negD) { fs = fd = k::ZERO; }           // tudo negativo: satura em 0
-+                fn.Enable(k::BLEND);
-+                fn.BlendEquationSeparate(eq, k::FUNC_ADD);
-+                fn.BlendFuncSeparate(fs, fd, k::ONE, k::ZERO);
++                est.liga(k::BLEND, est.blend, true);
++                est.mistura(eq, fs, fd, std::min(1.0f, float(bits(al, 32, 8)) / 128.0f));
 +            }
 +            else
-+                fn.Disable(k::BLEND);
++                est.liga(k::BLEND, est.blend, false);
 +            // scissor
 +            const uint64_t sc = scissor[c];
-+            fn.Enable(k::SCISSOR_TEST);
++            est.liga(k::SCISSOR_TEST, est.tesoura, true);
 +            const uint32_t x0 = bits(sc, 0, 11), x1 = bits(sc, 16, 11), y0 = bits(sc, 32, 11), y1 = bits(sc, 48, 11);
-+            fn.Scissor(x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0);
++            est.tesouraRet(x0, y0, x1 >= x0 ? x1 - x0 + 1 : 0, y1 >= y0 ? y1 - y0 + 1 : 0);
 +            if (rastro && fbp == rastroFbp)
 +            {
 +                const uint32_t tbp = bits(tex0[c], 0, 14);
@@ -1124,7 +1190,7 @@ index 0000000..c9920e2
 +                             rt != alvos.end() ? int(rt->second.desenhado) : -1, lote[0], lote[1], lote[4], lote[5], lote[6], lote[7], lote[8], lote[9],
 +                             lote[10]);
 +            }
-+            fn.BindBuffer(k::ARRAY_BUFFER, gl.vbo);
++            est.vertices(gl.vbo);
 +            fn.BufferData(k::ARRAY_BUFFER, static_cast<GLsizeiptr>(lote.size() * 4u), lote.data(), k::STREAM_DRAW);
 +            fn.DrawArrays(k::TRIANGLES, 0, static_cast<GLsizei>(lote.size() / 12u));
 +            ++desenhos;
@@ -3352,10 +3418,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..fb0c526
+index 0000000..72e3746
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,503 @@
+@@ -0,0 +1,504 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3627,6 +3693,7 @@ index 0000000..fb0c526
 +    auto &gs = m->gs;
 +    gs.descarrega();
 +    gs.aplicaPendentes();
++    gs.est.esquece(); // o present mexe no FBO e nos buffers por fora do cache de estado
 +    // Os dois circuitos do CRTC misturados como no GS (a mesma conta do present do backend de GPU): o circuito 2 (ou a
 +    // cor de fundo, com SLBG) embaixo; o 1 por cima, com o fator ALP (MMOD = 1) ou o alfa do pixel x 2.
 +    struct Circuito
