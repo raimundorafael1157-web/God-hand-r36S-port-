@@ -249,10 +249,10 @@ index 0000000..eb82a51
 +};
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
 new file mode 100644
-index 0000000..b3663ad
+index 0000000..c9920e2
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio.h
-@@ -0,0 +1,1016 @@
+@@ -0,0 +1,1029 @@
 +#pragma once
 +// Renderizador proprio (docs/renderizador-proprio/plano.md): o GS espelho que desenha em GLES 3 com o pipeline grafico.
 +// Usado pelo renderizador fora do jogo (tools/nativo/renderiza.cpp) e pelo backend do jogo (PS2X_GS_RENDERER=proprio,
@@ -308,6 +308,8 @@ index 0000000..b3663ad
 +        constexpr GLenum TEXTURE0 = 0x84C0, TEXTURE_2D = 0x0DE1, TEXTURE_MAG_FILTER = 0x2800, TEXTURE_MIN_FILTER = 0x2801;
 +        constexpr GLenum TEXTURE_WRAP_S = 0x2802, TEXTURE_WRAP_T = 0x2803, TRIANGLES = 0x0004;
 +        constexpr GLenum PACK_ALIGNMENT = 0x0D05, UNPACK_ALIGNMENT = 0x0CF5;
++        constexpr GLenum PIXEL_PACK_BUFFER = 0x88EB, STREAM_READ = 0x88E1;
++        constexpr GLbitfield MAP_READ_BIT = 0x0001;
 +        constexpr GLenum NEAREST_MIPMAP_NEAREST = 0x2700, LINEAR_MIPMAP_NEAREST = 0x2701, NEAREST_MIPMAP_LINEAR = 0x2702,
 +                         LINEAR_MIPMAP_LINEAR = 0x2703, TEXTURE_MAX_LEVEL = 0x813D;
 +        constexpr GLboolean TRUE_ = 1, FALSE_ = 0;
@@ -359,6 +361,8 @@ index 0000000..b3663ad
 +    X(void, GetShaderiv, (GLuint, GLenum, GLint *))                                                                      \
 +    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                                                               \
 +    X(void, LinkProgram, (GLuint))                                                                                       \
++    X(void *, MapBufferRange, (GLenum, std::ptrdiff_t, GLsizeiptr, GLbitfield))                                          \
++    X(GLboolean, UnmapBuffer, (GLenum))                                                                                  \
 +    X(void, PixelStorei, (GLenum, GLint))                                                                                \
 +    X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *))                                        \
 +    X(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei))                                                     \
@@ -548,6 +552,8 @@ index 0000000..b3663ad
 +        {
 +            GLuint fbo = 0, cor = 0, prof = 0;
 +            uint32_t fbw = 0, psm = 0, p0 = 0, p1 = 0;
++            uint32_t altura = 0; // linhas ja desenhadas (o maior SCISSOR.y1 + 1): o que volta para a VRAM
++            bool sujo = false;   // desenhado desde a ultima ida para a VRAM espelho
 +            uint64_t tris = 0;
 +            bool desenhado = false;
 +        };
@@ -737,18 +743,23 @@ index 0000000..b3663ad
 +            pendentes.clear();
 +        }
 +        // Le o FBO e grava os pixels na VRAM espelho (para uma leitura local -> host ou uma copia local -> local).
-+        void alvoParaVram(const Alvo &a, uint32_t fbp)
++        // So a parte desenhada (largura do FBW, altura ja desenhada) e so se houve desenho desde a ultima vez.
++        void alvoParaVram(Alvo &a, uint32_t fbp)
 +        {
-+            const uint32_t W = gl.larg, H = gl.alt, w = std::min(W, a.fbw * 64u);
-+            std::vector<uint32_t> px(static_cast<size_t>(W) * H);
++            if (!a.sujo)
++                return;
++            a.sujo = false;
++            const uint32_t W = gl.larg, w = std::min(W, a.fbw * 64u), H = std::min(gl.alt, a.altura ? a.altura : gl.alt);
++            static thread_local std::vector<uint32_t> px;
++            px.resize(static_cast<size_t>(w) * H);
 +            fn.BindFramebuffer(k::FRAMEBUFFER, a.fbo);
 +            fn.PixelStorei(k::PACK_ALIGNMENT, 4);
-+            fn.ReadPixels(0, 0, W, H, k::RGBA, k::UNSIGNED_BYTE, px.data());
++            fn.ReadPixels(0, 0, w, H, k::RGBA, k::UNSIGNED_BYTE, px.data());
 +            const bool c16 = a.psm == 0x02 || a.psm == 0x0A;
 +            for (uint32_t y = 0; y < H; ++y)
 +                for (uint32_t x = 0; x < w; ++x)
 +                {
-+                    uint32_t v = doFbo(px[static_cast<size_t>(y) * W + x]);
++                    uint32_t v = doFbo(px[static_cast<size_t>(y) * w + x]);
 +                    if (c16)
 +                        v = ((v >> 3) & 31u) | (((v >> 11) & 31u) << 5) | (((v >> 19) & 31u) << 10) | ((v >> 31) ? 0x8000u : 0u);
 +                    escreve(c16 ? a.psm : a.psm == 0x01 ? 0x01u : 0x00u, fbp * 32u, a.fbw, x, y, v);
@@ -976,6 +987,8 @@ index 0000000..b3663ad
 +            aplicaPendentes();
 +            const uint32_t fbp = bits(frame[c], 0, 9), fbw = bits(frame[c], 16, 6), fpsm = bits(frame[c], 24, 6);
 +            Alvo &destino = alvo(fbp, fbw, fpsm, bits(scissor[c], 48, 11) + 1u);
++            destino.sujo = true;
++            destino.altura = std::min(gl.alt, std::max(destino.altura, bits(scissor[c], 48, 11) + 1u));
 +            if (!destino.desenhado)
 +            {   // o alvo passa a valer pelo FBO: texturas lidas das paginas dele saem da VRAM espelho velha
 +                destino.desenhado = true;
@@ -1271,10 +1284,10 @@ index 0000000..b3663ad
 +}
 diff --git a/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
 new file mode 100644
-index 0000000..7855094
+index 0000000..d4159c7
 --- /dev/null
 +++ b/runtime/ps2xRuntime/include/runtime/nativo/gs_proprio_tex.h
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,642 @@
 +#pragma once
 +// Texturas do renderizador proprio (gs_proprio.h inclui este cabecalho antes do struct Gs; usa Fn, k, bits e paginas
 +// de la). O que muda em relacao ao Gs::textura antigo:
@@ -1566,7 +1579,7 @@ index 0000000..7855094
 +        {
 +            GLuint id = 0;
 +            uint32_t tw = 0, th = 0, niveis = 1, p0 = 0, p1 = 0;
-+            uint64_t gens = 0, conteudo = 0, uso = 0;
++            uint64_t gens = 0, conteudo = 0, uso = 0, bruto = 0;
 +            bool indices = false;
 +        };
 +        std::unordered_map<uint64_t, Entrada> mapa;
@@ -1583,7 +1596,7 @@ index 0000000..7855094
 +        uint32_t ultimaLinha = 0;
 +        bool temUltima = false;
 +        // estatisticas
-+        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0;
++        uint64_t decodificacoes = 0, subidas = 0, iguais = 0, paletasNovas = 0, paletasTrocadas = 0, brutoIgual = 0;
 +        std::vector<uint32_t> px;
 +        std::vector<uint8_t> ix;
 +
@@ -1617,6 +1630,14 @@ index 0000000..7855094
 +            linhaDoHash.clear();
 +            linhas.assign(kLinhas, Linha{});
 +            temUltima = false;
++        }
++        // Hash dos bytes crus das paginas [p0, p1) da VRAM (bem mais barato que decodificar com o swizzle).
++        uint64_t hashBruto(uint32_t p0, uint32_t p1) const
++        {
++            uint64_t h = 0x51ED27ull;
++            for (uint32_t p = p0; p < p1 && p < p0 + kPaginas; ++p)
++                h = mistura(h, hashBytes(&vram[size_t(p % kPaginas) * 8192u], 8192u));
++            return h;
 +        }
 +        uint64_t somaGens(uint32_t p0, uint32_t p1) const
 +        {
@@ -1705,10 +1726,15 @@ index 0000000..7855094
 +                px.assign(static_cast<size_t>(lw) * lh, 0u);
 +            if (f.kind == GSSwizzle::Kind::Invalid)
 +                return;
++            cols.resize(lw);
++            for (uint32_t x = 0; x < lw; ++x)
++                cols[x] = GSSwizzle::ColumnPart(f, x & 2047u);
 +            for (uint32_t y = 0; y < lh; ++y)
++            {
++                const GSSwizzle::AxisPart linha = GSSwizzle::RowPart(f, bp, bw, y & 2047u);
 +                for (uint32_t x = 0; x < lw; ++x)
 +                {
-+                    const auto loc = GSSwizzle::Locate(f, bp, bw, x & 2047u, y & 2047u);
++                    const auto loc = GSSwizzle::Combine(f, linha, cols[x]);
 +                    const uint32_t v = GSSwizzle::LoadAt(f, &vram[loc.byte], loc.shift);
 +                    const size_t o = static_cast<size_t>(y) * lw + x;
 +                    if (indices)
@@ -1720,7 +1746,9 @@ index 0000000..7855094
 +                    else
 +                        px[o] = aplicaTexa(texa, psm, de5551(v));
 +                }
++            }
 +        }
++        std::vector<GSSwizzle::AxisPart> cols;
 +
 +        // A textura do TEX0 (com mipmaps se niveis > 1), validada pelas paginas; sobe para a GL so se o conteudo mudou.
 +        // Liga a textura na unidade 0 e o atlas na unidade 1 (quando indexada). Deixa a unidade 0 ativa.
@@ -1769,6 +1797,16 @@ index 0000000..7855094
 +            const uint64_t gens = somaGens(p0, p1);
 +            Entrada &e = mapa[chave];
 +            e.uso = ++relogio;
++            uint64_t bruto = 0;
++            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
++            {
++                bruto = hashBruto(p0, p1);
++                if (e.id && e.p0 == p0 && e.p1 == p1 && e.bruto == bruto)
++                {   // as paginas foram tocadas, mas os bytes sao os mesmos: nada a fazer
++                    e.gens = gens;
++                    ++brutoIgual;
++                }
++            }
 +            if (!(e.id && e.gens == gens && e.p0 == p0 && e.p1 == p1))
 +            {
 +                ++decodificacoes;
@@ -1807,6 +1845,7 @@ index 0000000..7855094
 +                e.gens = gens;
 +                e.p0 = p0;
 +                e.p1 = p1;
++                e.bruto = bruto;
 +                e.conteudo = h;
 +                e.niveis = feitos;
 +                e.tw = r.tw;
@@ -3313,10 +3352,10 @@ index 6090b29..0bbcf40 100644
          regAddr == GS_REG_RGBAQ ||
 diff --git a/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
 new file mode 100644
-index 0000000..7b888ff
+index 0000000..fb0c526
 --- /dev/null
 +++ b/runtime/ps2xRuntime/src/lib/gs/gs_proprio_backend.cpp
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,503 @@
 +// Renderizador proprio, etapa 3: o backend do jogo (include/runtime/gs/gs_proprio_backend.h).
 +#include "runtime/gs/gs_proprio_backend.h"
 +
@@ -3388,6 +3427,15 @@ index 0000000..7b888ff
 +    std::chrono::steady_clock::time_point ultimoRelatorio = std::chrono::steady_clock::now();
 +    uint64_t nsGif = 0, nsPresent = 0;
 +    GSPresentationRequest ultimo{};
++    // Leitura assincrona da tela (so o circuito 2 ligado, sem SLBG, o caso do God Hand): o quadro sai um present atrasado
++    // de um PBO, sem esperar a GPU. PS2X_PROPRIO_PBO=0 volta para a leitura sincrona.
++    struct Pbo
++    {
++        nativo::proprio::GLuint id = 0;
++        uint32_t w = 0, h = 0, fbp = 0;
++        bool cheio = false;
++    } pbo[2];
++    uint32_t pboAtual = 0;
 +    uint64_t presentsTotal = 0;
 +
 +    Impl() { gs.fbpAlvo = 0xFFFFFFFFu; } // ate o GL abrir: so a VRAM espelho e os registradores
@@ -3439,11 +3487,11 @@ index 0000000..7b888ff
 +        ultimoRelatorio = agora;
 +        std::fprintf(stderr,
 +                     "[proprio] %.1f s: vsyncs %llu, presents %llu | GIF %.1f MB/s, %.2f ms/vsync | present %.2f ms | tris %llu, desenhos %llu, "
-+                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu, texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
++                     "uploads %llu (%llu KB, iguais %llu, paginas mudadas %llu), decodificacoes %llu (subidas %llu, bruto igual %llu), texturas %zu, alvos %zu (desfeitos %llu, atualizados %llu, lidos %llu), RTT %llu\n",
 +                     s, (unsigned long long)vsyncs, (unsigned long long)presents, bytesGif / s / 1048576.0,
 +                     vsyncs ? nsGif / 1e6 / double(vsyncs) : 0.0, presents ? nsPresent / 1e6 / double(presents) : 0.0,
 +                     (unsigned long long)gs.trisDesenhados, (unsigned long long)gs.desenhos, (unsigned long long)gs.uploads,
-+                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, gs.texturas.size(), gs.alvos.size(),
++                     (unsigned long long)(gs.bytesUpload / 1024u), (unsigned long long)gs.uploadsIguais, (unsigned long long)gs.paginasMudadas, (unsigned long long)gs.decodificacoes, (unsigned long long)gs.texturas.subidas, (unsigned long long)gs.texturas.brutoIgual, gs.texturas.size(), gs.alvos.size(),
 +                     (unsigned long long)gs.alvosDesfeitos, (unsigned long long)gs.alvosAtualizados, (unsigned long long)gs.leiturasAlvo,
 +                     (unsigned long long)gs.texturasDeAlvo);
 +        std::fprintf(stderr, "[proprio] tela: pmode=0x%llx smode2=0x%llx dispfb1=0x%llx display1=0x%llx dispfb2=0x%llx display2=0x%llx bg=0x%llx\n",
@@ -3454,6 +3502,7 @@ index 0000000..7b888ff
 +        vsyncs = presents = bytesGif = nsGif = nsPresent = 0;
 +        gs.trisDesenhados = gs.desenhos = gs.uploads = gs.bytesUpload = gs.decodificacoes = 0;
 +        gs.uploadsIguais = gs.paginasMudadas = 0;
++        gs.texturas.subidas = gs.texturas.brutoIgual = 0;
 +        gs.alvosDesfeitos = gs.alvosAtualizados = gs.leiturasAlvo = gs.texturasDeAlvo = 0;
 +    }
 +
@@ -3608,6 +3657,52 @@ index 0000000..7b888ff
 +                      decodifica((request.pmode & 2u) != 0u, request.dispfb2, request.display2)};
 +    if (!cs[0].ligado && !cs[1].ligado)
 +        return frame;
++    static const bool usaPbo = [] { const char *v = std::getenv("PS2X_PROPRIO_PBO"); return !(v && *v == '0'); }();
++    if (usaPbo && !cs[0].ligado && cs[1].ligado && !((request.pmode >> 7) & 1u))
++    {   // caminho rapido: so o circuito 2, copia direta da area do DISPFB2, lida no PBO e entregue no proximo present
++        namespace k = nativo::proprio::k;
++        const Circuito &c = cs[1];
++        const uint32_t W = m->prog.larg, H = m->prog.alt;
++        const uint32_t w = std::min<uint32_t>(static_cast<uint32_t>(c.dw / c.hdiv), W > c.dbx ? W - c.dbx : 0u);
++        const uint32_t h = std::min<uint32_t>(static_cast<uint32_t>(c.dh / c.vdiv), H > c.dby ? H - c.dby : 0u);
++        if (w == 0 || h == 0)
++            return frame;
++        auto &alvo = gs.alvo(c.fbp, c.fbw, c.psm);
++        auto &fn = m->fn;
++        Impl::Pbo &novo = m->pbo[m->pboAtual], &velho = m->pbo[m->pboAtual ^ 1u];
++        if (!novo.id)
++            fn.GenBuffers(1, &novo.id);
++        fn.BindBuffer(k::PIXEL_PACK_BUFFER, novo.id);
++        if (novo.w != w || novo.h != h)
++            fn.BufferData(k::PIXEL_PACK_BUFFER, static_cast<nativo::proprio::GLsizeiptr>(w) * h * 4, nullptr, k::STREAM_READ);
++        fn.BindFramebuffer(k::FRAMEBUFFER, alvo.fbo);
++        fn.PixelStorei(k::PACK_ALIGNMENT, 4);
++        fn.ReadPixels(static_cast<int>(c.dbx), static_cast<int>(c.dby), static_cast<int>(w), static_cast<int>(h), k::RGBA, k::UNSIGNED_BYTE, nullptr);
++        novo.w = w;
++        novo.h = h;
++        novo.fbp = c.fbp;
++        novo.cheio = true;
++        m->pboAtual ^= 1u;
++        Impl::Pbo &le = velho.cheio ? velho : novo; // o primeiro present espera o proprio
++        fn.BindBuffer(k::PIXEL_PACK_BUFFER, le.id);
++        const auto *dados = static_cast<const uint8_t *>(fn.MapBufferRange(k::PIXEL_PACK_BUFFER, 0, static_cast<nativo::proprio::GLsizeiptr>(le.w) * le.h * 4,
++                                                                          k::MAP_READ_BIT));
++        if (dados)
++        {
++            frame.pixels.assign(dados, dados + static_cast<size_t>(le.w) * le.h * 4u);
++            fn.UnmapBuffer(k::PIXEL_PACK_BUFFER);
++            for (size_t i = 3; i < frame.pixels.size(); i += 4)
++                frame.pixels[i] = 0xFFu;
++            frame.width = le.w;
++            frame.height = le.h;
++            frame.displayFbp = frame.sourceFbp = le.fbp;
++        }
++        fn.BindBuffer(k::PIXEL_PACK_BUFFER, 0);
++        ++m->presents;
++        m->ultimo = request;
++        m->nsPresent += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++        return frame;
++    }
 +    const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
 +    const uint32_t alp = static_cast<uint32_t>((request.pmode >> 8) & 0xFFu);
 +    // area de saida: a uniao dos retangulos dos circuitos ligados, no passo do mais fino
