@@ -208,3 +208,15 @@ Base: renderizador próprio 3d65643 (igual ao d66dc272) + lotes 2 e 3. Rodadas d
   VU1 todo interpretado.
 - **Tempo (medido, PC):** com o próprio, 21,6 → 17,0 µs por chamada (−22%, inclui a entrega ao GS); só a conta nativa
   ~10 µs. Com raster fica igual (~190 µs/chamada, quase tudo GS).
+
+## 358 rápido e SIF sem join (06/12, PC; pacote b3736a3c)
+- **358 rápido** (`PS2X_VU1_NATIVE_358_RAPIDO=1`, `patches/R2-vu1-358-rapido.patch` no lpcwwr 3cbe5b8): MAC calculada só no
+  fim da chamada, FMAC rápida sempre em linha, caminho exato numa função fria, sem estáticos com guarda no caminho quente.
+  Medido: check 49.152 e 184.320 chamadas idênticas; 4945/4946 iguais; PC 16,8 → 14,8 µs/chamada com o próprio;
+  aarch64 −31% de instruções estáticas no caminho quente (código). No ARM o 358 de antes dava ~90 µs (e74c2b50).
+- **SIF sem join** (`PS2X_SIF_SEM_JOIN=1`, `patches/R2-sif-sem-join.patch` no lpcwwr 3cbe5b8): sceSifSetDma copia os
+  bytes e enfileira com os ciclos de EE anteriores; o worker do IOP aplica no começo do próximo lote; qualquer join
+  aplica o resto antes. CallRpc continua com join. Medido no menu (PC, próprio): GameThread 1,97 → 1,62 ms/campo,
+  EE join wait 2,7% → 0,1%; imagens do menu e da luta iguais.
+- Pacote b3736a3c: rodadas P PV PVF PMO PMS PS P2 (falta o resultado do aparelho).
+- Próximo: mixer do ADX_Driver nativo no IOP (82% das instruções do IOP no menu).
