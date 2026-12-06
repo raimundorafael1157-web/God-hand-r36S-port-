@@ -1,0 +1,441 @@
+diff --git a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
+--- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_4dfe.inl
+@@ -29,6 +29,10 @@
+         uint32_t lastTaken, lastSkip, firstTaken, firstSkip;
+         uint32_t paths[4]; // cd8f: 0 = vi11 (marcado), 1 = recortado, 2 = de costas, 3 = desenhado
+         uint32_t skip; // R2 (fatia B): vertices iniciais pulados (a GPU faz); 0 = todos
++        // 358 rapido (PS2X_VU1_NATIVE_358_RAPIDO=1): a MAC da ultima FMAC so e calculada quando alguem a le
++        __m128 macRes;
++        uint32_t macDest;
++        bool macPend;
+     };
+ 
+     static VU1_FORCE_INLINE __m128 nN(const Native4dfe &n, uint32_t r)
+diff --git a/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl b/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
+--- a/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
++++ b/runtime/ps2xRuntime/src/lib/vu/vu1_native_358.inl
+@@ -105,9 +105,137 @@
+ 
+     static VU1_FORCE_INLINE bool n358Fcor(const Native4dfe &n, uint32_t imm) { return ((n.clip | imm) & 0xFFFFFFu) == 0xFFFFFFu; }
+ 
++
++    // ---------------------------------------------------------------------------------------------------------------
++    // 358 rapido (PS2X_VU1_NATIVE_358_RAPIDO=1, R2 05/12): mesma aritmetica, menos trabalho por operacao.
++    //  - a MAC (zero/sinal por componente) de cada FMAC so e lida no fim (vu.m_state.mac e o nibble do status) e pelo
++    //    FMAND (crossMac do OPMSUB, ja explicito): guarda o resultado e o dest da ultima e calcula uma vez no fim;
++    //  - o caminho exato (fora da faixa, produto saturado, OPMSUB, PS2X_VU1_NATIVE_FAST=0) e uma funcao fria fora de
++    //    linha (o nF original, igual bit a bit), entao a FMAC rapida fica pequena e sempre em linha, sem o estatico com
++    //    guarda (dummyCtx) do caminho exato em cada copia;
++    //  - o PS2X_VU1_NATIVE_FAST sai do corpo (lido uma vez no invólucro).
++    // O arredondamento ja e para zero (MXCSR 0x6000 no x86, FPCR via fesetround no ARM, sem FTZ nos dois) e o caminho
++    // rapido ja e float .4s: o double so aparece no fmacExact, raro (~2,6 operacoes por chamada na luta).
++    // ---------------------------------------------------------------------------------------------------------------
++    template <FK K>
++    static VU1_NOINLINE __m128 n358FFrio(Native4dfe &n, uint32_t dest, __m128 s, __m128 t, __m128 a, uint32_t *mac)
++    {
++        return nF<K>(n, dest, s, t, a, mac);
++    }
++
++    static VU1_FORCE_INLINE void n358SetMac(Native4dfe &n, uint32_t value)
++    {
++        n.lastMac = value;
++        n.macPend = false;
++    }
++
++    static VU1_FORCE_INLINE void n358ResolveMac(Native4dfe &n)
++    {
++        if (!n.macPend)
++            return;
++        const uint32_t d = n.macDest;
++        n.lastMac = (kRev4[_mm_movemask_ps(_mm_cmpeq_ps(n.macRes, _mm_setzero_ps()))] & d) | ((kRev4[_mm_movemask_ps(n.macRes)] & d) << 4);
++        n.macPend = false;
++    }
++
++    template <bool R, FK K>
++    static VU1_FORCE_INLINE __m128 n358F(Native4dfe &n, uint32_t dest, __m128 s, __m128 t, __m128 a, uint32_t *mac)
++    {
++        if constexpr (!R)
++            return nF<K>(n, dest, s, t, a, mac);
++        else
++        {
++            constexpr bool productSum = K == FK::Madd || K == FK::Msub || K == FK::Opmsub;
++            constexpr bool cross = K == FK::Opmsub || K == FK::Opmula;
++            if (K == FK::Opmsub || !n.fast)
++            {
++                if (mac == &n.lastMac)
++                    n.macPend = false;
++                return n358FFrio<K>(n, dest, s, t, a, mac);
++            }
++            __m128 fs = s, ft = t;
++            if constexpr (cross)
++            {
++                fs = _mm_shuffle_ps(s, s, _MM_SHUFFLE(3, 0, 2, 1));
++                ft = _mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 1, 0, 2));
++            }
++            __m128 result, product = _mm_setzero_ps();
++            if constexpr (K == FK::Add)
++                result = _mm_add_ps(fs, ft);
++            else if constexpr (K == FK::Sub)
++                result = _mm_sub_ps(fs, ft);
++            else
++            {
++                product = _mm_mul_ps(fs, ft);
++                if constexpr (productSum)
++                {
++                    const __m128 sat = _mm_cmpge_ps(_mm_and_ps(product, _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))),
++                                                    _mm_set1_ps(std::numeric_limits<float>::max()));
++                    if ((static_cast<uint32_t>(_mm_movemask_ps(sat)) & kRev4[dest]) != 0u)
++                    {
++                        if (mac == &n.lastMac)
++                            n.macPend = false;
++                        return n358FFrio<K>(n, dest, s, t, a, mac);
++                    }
++                }
++                if constexpr (K == FK::Mul || K == FK::Opmula)
++                    result = product;
++                else if constexpr (K == FK::Madd)
++                    result = _mm_add_ps(a, product);
++                else
++                    result = _mm_sub_ps(a, product);
++            }
++            if constexpr (cross)
++                result = _mm_and_ps(result, destMask(0xEu));
++            const __m128 zero = _mm_setzero_ps();
++            __m128 zeroLanes = _mm_cmpeq_ps(result, zero), signLanes = result;
++            if constexpr (productSum)
++            {
++                zeroLanes = _mm_or_ps(zeroLanes, _mm_or_ps(_mm_cmpeq_ps(fs, zero), _mm_cmpeq_ps(ft, zero)));
++                signLanes = _mm_or_ps(signLanes, product);
++            }
++            if (dest != 0xFu)
++            {
++                const __m128 mask = destMask(dest);
++                zeroLanes = _mm_and_ps(zeroLanes, mask);
++                signLanes = _mm_and_ps(signLanes, mask);
++            }
++            n.stickyZero = _mm_or_ps(n.stickyZero, zeroLanes);
++            n.stickySign = _mm_or_ps(n.stickySign, signLanes);
++            if (mac == &n.lastMac)
++            {
++                n.macRes = result;
++                n.macDest = dest;
++                n.macPend = true;
++            }
++            else if (mac)
++                *mac = (kRev4[_mm_movemask_ps(_mm_cmpeq_ps(result, zero))] & dest) | ((kRev4[_mm_movemask_ps(result)] & dest) << 4);
++            return result;
++        }
++    }
++
++    static bool native358Rapido()
++    {
++        static const bool on = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_358_RAPIDO"); return v && *v == '1'; }();
++        return on;
++    }
++
++    // Roda da entrada (0x358 ou 0x0C8) ate o E do 0x348; com PS2X_VU1_NATIVE_358_RAPIDO=1, a versao rapida.
++    static bool native358Run(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
++    {
++        static const bool fastEnv = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_FAST"); return !v || *v != '0'; }();
++        static const bool rapido = native358Rapido();
++        n.fast = fastEnv;
++        n.macPend = false;
++        const bool ok = rapido ? native358RunT<true>(vu, n, info) : native358RunT<false>(vu, n, info);
++        n358ResolveMac(n);
++        return ok;
++    }
++
+     // Roda da entrada (0x358 ou 0x0C8) ate o E do 0x348 (o XGKICK da faixa, no 0x340, fica com o chamador).
+     // Devolve false so se a forma do lote for impossivel (contagem fora da faixa); nesse caso nada foi escrito.
+-    static bool native358Run(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
++    template <bool R>
++    static bool native358RunT(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
+     {
+         constexpr uint32_t X = 0x8u, XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
+         const float k001 = std::bit_cast<float>(0x3C23D70Au); // LOI 0.01
+@@ -116,8 +244,6 @@
+         int32_t *vi = n.vi;
+         for (uint32_t r = 0; r < 33u; ++r)
+             n.Nn[r] = vnorm(n.R[r]);
+-        static const bool fastEnv = [] { const char *v = std::getenv("PS2X_VU1_NATIVE_FAST"); return !v || *v != '0'; }();
+-        n.fast = fastEnv;
+         n.stickyZero = _mm_setzero_ps();
+         n.stickySign = _mm_setzero_ps();
+         n.stickyScalar = 0u;
+@@ -163,14 +289,14 @@
+         nLQ(n, 5, vi[4], 0, XYZW);                                    // 0x118
+         nW(n, 5, itof<0u>(n.R[5]), XYZ);                              // 0x138
+         n.i = k001;                                                   // 0x150 LOI
+-        nW(n, 5, nF<FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ); // 0x158 MULi.xyz
++        nW(n, 5, n358F<R, FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ); // 0x158 MULi.xyz
+         nLQ(n, 7, vi[4], 1, XYZW);                                    // 0x160
+         nLQ(n, 27, 0, 8, XYZW);                                       // 0x168
+         nLQ(n, 28, 0, 9, XYZW);                                       // 0x170
+-        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = -2; // 0x178
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); vi[12] = -2;              // 0x180
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[13] = -2;              // 0x188
+-        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac); nW(n, 24, kVf0(), XYZW); nW(n, 23, u, XYZW); } // 0x190 | MOVE vf24,vf0
++        A = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = -2; // 0x178
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); vi[12] = -2;              // 0x180
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[13] = -2;              // 0x188
++        { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac); nW(n, 24, kVf0(), XYZW); nW(n, 23, u, XYZW); } // 0x190 | MOVE vf24,vf0
+         { const __m128 u = itof<0u>(n.R[7]); nW(n, 25, kVf0(), XYZW); nW(n, 7, u, XYZW); }  // 0x198 | MOVE vf25,vf0
+         nW(n, 14, _mm_set1_ps(1.0f), Z);                              // 0x1A0 MR32.z vf14,vf0
+         nW(n, 13, kVf0(), XYZW);                                      // 0x1A8 MOVE vf13,vf0
+@@ -182,46 +308,46 @@
+             ++n.vertices;
+             if (n.vertices > 2048u)
+                 return false; // impossivel (count <= 2048); nunca visto
+-            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 23), Qv(), _mm_setzero_ps(), &mac); nLQ(n, 18, 0, 20, XYZW); nW(n, 8, u, XYZW); } // 0x1E8
++            { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 23), Qv(), _mm_setzero_ps(), &mac); nLQ(n, 18, 0, 20, XYZW); nW(n, 8, u, XYZW); } // 0x1E8
+             { const __m128 u = itof<12u>(n.R[14]); nW(n, 24, n.R[25], XYZW); nW(n, 14, u, XY); }   // 0x1F0 | MOVE vf24,vf25
+-            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 7), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 19, 0, 21, XYZW); nW(n, 7, u, XYZW); } // 0x1F8
+-            A = blendDest(A, nF<FK::Mul>(n, W, nN(n, 27), nN(n, 0), _mm_setzero_ps(), &mac), W); vi[7] = i16(vi[7] - 1); // 0x200 MULA.w
+-            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 8), nN(n, 18), _mm_setzero_ps(), &mac); nSQ(n, 8, 0, 20, XYZW); nW(n, 22, u, XYZ); } // 0x208
+-            { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 14), nN(n, 26), _mm_setzero_ps(), &mac); nW(n, 25, n.R[13], XYZW); nW(n, 6, u, XYZW); } // 0x210 | MOVE vf25,vf13
++            { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 7), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 19, 0, 21, XYZW); nW(n, 7, u, XYZW); } // 0x1F8
++            A = blendDest(A, n358F<R, FK::Mul>(n, W, nN(n, 27), nN(n, 0), _mm_setzero_ps(), &mac), W); vi[7] = i16(vi[7] - 1); // 0x200 MULA.w
++            { const __m128 u = n358F<R, FK::Sub>(n, XYZ, nN(n, 8), nN(n, 18), _mm_setzero_ps(), &mac); nSQ(n, 8, 0, 20, XYZW); nW(n, 22, u, XYZ); } // 0x208
++            { const __m128 u = n358F<R, FK::Add>(n, XYZW, nN(n, 14), nN(n, 26), _mm_setzero_ps(), &mac); nW(n, 25, n.R[13], XYZW); nW(n, 6, u, XYZW); } // 0x210 | MOVE vf25,vf13
+             { const __m128 u = _mm_min_ps(nN(n, 7), Iv()); nSQ(n, 18, 0, 21, XYZW); nW(n, 7, u, XYZW); } // 0x218 MINIi
+-            { const __m128 u = nF<FK::Sub>(n, XYZ, nN(n, 19), nN(n, 18), _mm_setzero_ps(), &mac); vi[11] = vi[12]; nW(n, 20, u, XYZ); } // 0x220
+-            { const __m128 u = nF<FK::Madd>(n, W, nN(n, 28), nN(n, 23), A, &mac); vi[12] = vi[13]; nW(n, 8, u, W); } // 0x228 MADD.w
+-            { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps(), &mac); nSQ(n, 6, vi[4], 2, XY); A = u; } // 0x230
+-            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A, &mac); vi[14] = nILW(n, vi[4], 0, 3); A = u; }        // 0x238
+-            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A, &mac); vi[11] = i16(vi[11] + vi[12]); A = u; }       // 0x240
++            { const __m128 u = n358F<R, FK::Sub>(n, XYZ, nN(n, 19), nN(n, 18), _mm_setzero_ps(), &mac); vi[11] = vi[12]; nW(n, 20, u, XYZ); } // 0x220
++            { const __m128 u = n358F<R, FK::Madd>(n, W, nN(n, 28), nN(n, 23), A, &mac); vi[12] = vi[13]; nW(n, 8, u, W); } // 0x228 MADD.w
++            { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 9), nB(n, 5, 0), _mm_setzero_ps(), &mac); nSQ(n, 6, vi[4], 2, XY); A = u; } // 0x230
++            { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 10), nB(n, 5, 1), A, &mac); vi[14] = nILW(n, vi[4], 0, 3); A = u; }        // 0x238
++            { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 11), nB(n, 5, 2), A, &mac); vi[11] = i16(vi[11] + vi[12]); A = u; }       // 0x240
+             { const __m128 u = _mm_min_ps(nN(n, 8), Iv()); nLQ(n, 5, vi[4], 3, XYZW); nW(n, 8, u, W); }                               // 0x248 MINIi.w
+-            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A, &mac); nLQ(n, 14, vi[4], 5, XY); nW(n, 13, u, XYZW); } // 0x250
++            { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 12), nB(n, 0, 3), A, &mac); nLQ(n, 14, vi[4], 5, XY); nW(n, 13, u, XYZW); } // 0x250
+             nW(n, 7, ftoi<0u>(nN(n, 7)), XYZW);                                                                                       // 0x258
+-            { const __m128 u = nF<FK::Mul>(n, XYZ, nN(n, 6), Qv(), _mm_setzero_ps(), &mac); vi[2] = i16(vi[14] & vi[8]); nW(n, 6, u, XYZ); } // 0x260
++            { const __m128 u = n358F<R, FK::Mul>(n, XYZ, nN(n, 6), Qv(), _mm_setzero_ps(), &mac); vi[2] = i16(vi[14] & vi[8]); nW(n, 6, u, XYZ); } // 0x260
+             { const __m128 u = itof<0u>(n.R[5]); vi[15] = 0x20; nW(n, 5, u, XYZ); }                                                   // 0x268
+             { const __m128 u = _mm_max_ps(nN(n, 8), nB(n, 0, 0)); n.i = k001; nW(n, 8, u, W); }                                      // 0x270 MAXx.w | LOI
+             nCLIP(n, n.R[13], n.R[13]); nSQ(n, 7, vi[3], 1, XYZW);                                                                    // 0x278
+             nSQ(n, 6, vi[3], 0, XYZW);                                                                                                // 0x280
+             const bool odd = vi[2] != 0;                                                                                             // 0x288 MULi | IBNE vi2
+-            nW(n, 5, nF<FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ);
++            nW(n, 5, n358F<R, FK::Mul>(n, XYZ, nN(n, 5), Iv(), _mm_setzero_ps(), &mac), XYZ);
+             { const __m128 u = ftoi<4u>(nN(n, 8)); n.i = k255; nW(n, 8, u, XYZW); }                                                   // 0x290 (atraso) FTOI4 | LOI
+             uint32_t crossMac = 0u;
+             if (!odd)
+             {
+-                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 20), nN(n, 22), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x298
+-                nF<FK::Opmsub>(n, XYZ, nN(n, 22), nN(n, 20), A, &crossMac); mac = crossMac;                                          // 0x2A0 (vf0)
++                A = blendDest(A, n358F<R, FK::Opmula>(n, XYZ, nN(n, 20), nN(n, 22), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x298
++                n358F<R, FK::Opmsub>(n, XYZ, nN(n, 22), nN(n, 20), A, &crossMac); n358SetMac(n, crossMac);                                          // 0x2A0 (vf0)
+                 vi[13] = vi[1];                                                                                                       // 0x2A8 (atraso)
+             }
+             else
+             {
+-                A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 22), nN(n, 20), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x2B0
+-                nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 22), A, &crossMac); mac = crossMac;                                          // 0x2B8 (vf0)
++                A = blendDest(A, n358F<R, FK::Opmula>(n, XYZ, nN(n, 22), nN(n, 20), _mm_setzero_ps(), &mac), XYZ); vi[1] = (n.clip & 0x3Fu) != 0u ? 1 : 0; // 0x2B0
++                n358F<R, FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 22), A, &crossMac); n358SetMac(n, crossMac);                                          // 0x2B8 (vf0)
+                 vi[13] = vi[1];                                                                                                       // 0x2C0
+             }
+-            A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = i16(vi[11] + vi[13]);                 // 0x2C8
+-            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); nSQ(n, 8, vi[3], 2, XYZW); A = u; }             // 0x2D0
+-            A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[15] = i16(static_cast<int32_t>(crossMac & static_cast<uint32_t>(static_cast<uint16_t>(vi[15])))); // 0x2D8 FMAND
+-            { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac);                                                 // 0x2E0 | MTIR vi9,vf8w
++            A = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac); vi[11] = i16(vi[11] + vi[13]);                 // 0x2C8
++            { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac); nSQ(n, 8, vi[3], 2, XYZW); A = u; }             // 0x2D0
++            A = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac); vi[15] = i16(static_cast<int32_t>(crossMac & static_cast<uint32_t>(static_cast<uint16_t>(vi[15])))); // 0x2D8 FMAND
++            { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 0, 3), A, &mac);                                                 // 0x2E0 | MTIR vi9,vf8w
+               vi[9] = static_cast<int16_t>(static_cast<uint32_t>(_mm_extract_ps(n.R[8], 3)) & 0xFFFFu); nW(n, 23, u, XYZW); }
+             nCLIP(n, n.R[24], n.R[24]); vi[2] = i16(vi[14] & vi[6]);                                                                  // 0x2E8
+             nCLIP(n, n.R[25], n.R[25]); nLQ(n, 7, vi[4], 4, XYZW);                                                                    // 0x2F0
+@@ -236,7 +362,7 @@
+             else if (vi[11] > 0)                                                                                                      // 0x308 IBGTZ vi11,0x368
+             {
+                 // 0x368: MULx vf31,vf31,vf0x | FCOR; rejeicao (os 3 fora do mesmo plano, ou algum alem do +z)
+-                nW(n, 31, nF<FK::Mul>(n, XYZW, nN(n, 31), nB(n, 0, 0), _mm_setzero_ps(), &mac), XYZW);
++                nW(n, 31, n358F<R, FK::Mul>(n, XYZW, nN(n, 31), nB(n, 0, 0), _mm_setzero_ps(), &mac), XYZW);
+                 adc = true;
+                 int rej = -1;
+                 vi[1] = n358Fcor(n, 0xFF7DF7u) ? 1 : 0;                                                                              // 0x368
+@@ -297,7 +423,7 @@
+                     }
+                     // 0x10C8 JR vi15 -> 0x408 BAL vi15,0x448
+                     vi[15] = 0x418 / 8;
+-                    native358Recorte(vu, n, info);
++                    native358RecorteT<R>(vu, n, info);
+                     // 0x9D8 JR vi15 -> 0x418 BAL vi15,0x10D8: restaura
+                     vi[15] = 0x428 / 8;
+                     vi[1] = vi[15];                                                                                                    // 0x10D8
+@@ -349,14 +475,15 @@
+ 
+     // Uma aresta do recorte (0xA28, chamada com BAL vi2): copia o vertice atual para vf17..19, carrega o proximo em
+     // vf21..23, testa os dois contra o plano (CLIP; FCGET & vi5 / vi6) e grava 0, 1 ou 2 vertices na saida (vi9).
+-    static VU1_FORCE_INLINE void n358Edge(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info, uint32_t plane)
++    template <bool R>
++    static VU1_FORCE_INLINE void n358EdgeT(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info, uint32_t plane)
+     {
+         constexpr uint32_t X = 0x8u, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u;
+         int32_t *vi = n.vi;
+         uint32_t &mac = n.lastMac;
+-        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 21, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 17, u, XYZW); } // 0xA28
+-        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 22), _mm_setzero_ps(), &mac); nLQ(n, 22, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 18, u, XYZW); } // 0xA30
+-        { const __m128 u = nF<FK::Add>(n, XYZW, nN(n, 31), nN(n, 23), _mm_setzero_ps(), &mac); nLQ(n, 23, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 19, u, XYZW); } // 0xA38
++        { const __m128 u = n358F<R, FK::Add>(n, XYZW, nN(n, 31), nN(n, 21), _mm_setzero_ps(), &mac); nLQ(n, 21, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 17, u, XYZW); } // 0xA28
++        { const __m128 u = n358F<R, FK::Add>(n, XYZW, nN(n, 31), nN(n, 22), _mm_setzero_ps(), &mac); nLQ(n, 22, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 18, u, XYZW); } // 0xA30
++        { const __m128 u = n358F<R, FK::Add>(n, XYZW, nN(n, 31), nN(n, 23), _mm_setzero_ps(), &mac); nLQ(n, 23, vi[8], 0, XYZW); vi[8] = i16(vi[8] + 1); nW(n, 19, u, XYZW); } // 0xA38
+         nCLIP(n, n.R[17], n.R[17]);                                                                    // 0xA48
+         nCLIP(n, n.R[21], n.R[21]);                                                                    // 0xA50
+         vi[1] = static_cast<int16_t>(n.clip & 0x0FFFu);                                                // 0xA70 FCGET
+@@ -364,30 +491,30 @@
+         const auto inter = [&](uint32_t link)
+         {   // 0xBB0 (BAL vi1): ponto do plano entre vf17 e vf21 (e o mesmo t para os outros 2 qwords)
+             vi[1] = static_cast<int32_t>(link / 8u);
+-            nW(n, 25, nF<FK::Mul>(n, W, nN(n, 17), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB0
+-            nW(n, 26, nF<FK::Mul>(n, W, nN(n, 21), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB8
++            nW(n, 25, n358F<R, FK::Mul>(n, W, nN(n, 17), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB0
++            nW(n, 26, n358F<R, FK::Mul>(n, W, nN(n, 21), nB(n, 30, 0), _mm_setzero_ps(), &mac), W);          // 0xBB8
+             vi[12] = vi[7];                                                                            // 0xBC0
+-            nW(n, 25, nF<FK::Sub>(n, XYZW, nN(n, 17), nB(n, 25, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBC8
+-            nW(n, 26, nF<FK::Sub>(n, XYZW, nN(n, 21), nB(n, 26, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBD0
++            nW(n, 25, n358F<R, FK::Sub>(n, XYZW, nN(n, 17), nB(n, 25, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBC8
++            nW(n, 26, n358F<R, FK::Sub>(n, XYZW, nN(n, 21), nB(n, 26, 3), _mm_setzero_ps(), &mac), XYZW);    // 0xBD0
+             while (vi[12] != 0)                                                                        // 0xBE0 IBEQ vi12
+             {
+                 nW(n, 25, _mm_shuffle_ps(n.R[25], n.R[25], _MM_SHUFFLE(0, 3, 2, 1)), XYZW);            // 0xBF0 MR32
+                 nW(n, 26, _mm_shuffle_ps(n.R[26], n.R[26], _MM_SHUFFLE(0, 3, 2, 1)), XYZW);            // 0xBF8 MR32
+                 vi[12] = i16(vi[12] - 1);                                                              // 0xC00
+             }
+-            nW(n, 27, nF<FK::Sub>(n, XYZ, nN(n, 26), nN(n, 25), _mm_setzero_ps(), &mac), XYZ);        // 0xC20
++            nW(n, 27, n358F<R, FK::Sub>(n, XYZ, nN(n, 26), nN(n, 25), _mm_setzero_ps(), &mac), XYZ);        // 0xC20
+             n358Div(n, info, lane(n.R[25], 0), lane(n.R[27], 0), vu);                                 // 0xC40 DIV q,vf25x,vf27x (+ WAITQ)
+-            nW(n, 29, nF<FK::Add>(n, X, nN(n, 0), nQ(n), _mm_setzero_ps(), &mac), X);                 // 0xC50 ADDq.x
++            nW(n, 29, n358F<R, FK::Add>(n, X, nN(n, 0), nQ(n), _mm_setzero_ps(), &mac), X);                 // 0xC50 ADDq.x
+             nW(n, 29, absN(nN(n, 29)), X);                                                             // 0xC58 ABS.x
+-            nW(n, 25, nF<FK::Sub>(n, XYZW, nN(n, 21), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC60
+-            nW(n, 26, nF<FK::Sub>(n, XYZW, nN(n, 22), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC68
+-            nW(n, 27, nF<FK::Sub>(n, XYZW, nN(n, 23), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xC70
+-            nW(n, 25, nF<FK::Mul>(n, XYZW, nN(n, 25), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC78
+-            nW(n, 26, nF<FK::Mul>(n, XYZW, nN(n, 26), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC80
+-            nW(n, 27, nF<FK::Mul>(n, XYZW, nN(n, 27), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC88
+-            nW(n, 25, nF<FK::Add>(n, XYZW, nN(n, 25), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC90
+-            nW(n, 26, nF<FK::Add>(n, XYZW, nN(n, 26), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC98
+-            nW(n, 27, nF<FK::Add>(n, XYZW, nN(n, 27), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xCA0
++            nW(n, 25, n358F<R, FK::Sub>(n, XYZW, nN(n, 21), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC60
++            nW(n, 26, n358F<R, FK::Sub>(n, XYZW, nN(n, 22), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC68
++            nW(n, 27, n358F<R, FK::Sub>(n, XYZW, nN(n, 23), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xC70
++            nW(n, 25, n358F<R, FK::Mul>(n, XYZW, nN(n, 25), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC78
++            nW(n, 26, n358F<R, FK::Mul>(n, XYZW, nN(n, 26), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC80
++            nW(n, 27, n358F<R, FK::Mul>(n, XYZW, nN(n, 27), nB(n, 29, 0), _mm_setzero_ps(), &mac), XYZW);   // 0xC88
++            nW(n, 25, n358F<R, FK::Add>(n, XYZW, nN(n, 25), nN(n, 17), _mm_setzero_ps(), &mac), XYZW);      // 0xC90
++            nW(n, 26, n358F<R, FK::Add>(n, XYZW, nN(n, 26), nN(n, 18), _mm_setzero_ps(), &mac), XYZW);      // 0xC98
++            nW(n, 27, n358F<R, FK::Add>(n, XYZW, nN(n, 27), nN(n, 19), _mm_setzero_ps(), &mac), XYZW);      // 0xCA0
+             // 0xCA8 JR vi1
+         };
+         const auto out = [&](uint32_t r)
+@@ -430,7 +557,8 @@
+ 
+     // 0x448 (BAL vi15): monta o triangulo (k-1, k-2, k ou k-2, k-1, k, pela paridade vi2) em K com cor e UV, recorta
+     // contra os 6 planos (lista em 0x3D <-> 0x65) e, se sobrar poligono, manda o leque (0xCB8).
+-    static void native358Recorte(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
++    template <bool R>
++    static void native358RecorteT(const VU1Interpreter &vu, Native4dfe &n, Native358Info &info)
+     {
+         constexpr uint32_t X = 0x8u, XY = 0xCu, XYZ = 0xEu, XYZW = 0xFu, W = 0x1u, Z = 0x2u;
+         __m128 &A = n.R[32];
+@@ -476,8 +604,8 @@
+             vi[10] = p == 0u ? 3 : vi[11];
+             vi[11] = 0;
+             // SUBw.x / ADDw.x vf30, vf0, vf0w
+-            nW(n, 30, pl.mais ? nF<FK::Add>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac)
+-                              : nF<FK::Sub>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac), X);
++            nW(n, 30, pl.mais ? n358F<R, FK::Add>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac)
++                              : n358F<R, FK::Sub>(n, X, nN(n, 0), nB(n, 0, 3), _mm_setzero_ps(), &mac), X);
+             for (uint32_t k = 0; k < 3u; ++k)
+             {   // LQI vf21..23 (vi8++)
+                 nLQ(n, 21u + k, vi[8], 0, XYZW);
+@@ -486,7 +614,7 @@
+             do
+             {
+                 vi[2] = static_cast<int32_t>(pl.lk / 8u);                                              // BAL vi2,0xA28
+-                n358Edge(vu, n, info, p);
++                n358EdgeT<R>(vu, n, info, p);
+                 vi[10] = i16(vi[10] - 1);                                                              // ISUBIU vi10
+             } while (vi[10] != 0);                                                                     // IBNE vi10
+             vi[8] = pl.para;                                                                           // IADDIU vi8 (inicio da saida)
+@@ -514,26 +642,26 @@
+         n358Kick(n, info, vi[2]);                                                                      // 0xCE0 XGKICK vi2
+         nLQ(n, 20, vi[3], 0, XYZW);                                                                    // 0xCE8
+         nLQ(n, 1, 0, 16, XYZW); nLQ(n, 2, 0, 17, XYZW); nLQ(n, 3, 0, 18, XYZW); nLQ(n, 4, 0, 19, XYZW); // 0xCF0..0xD08
+-        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac); nLQ(n, 6, vi[3], 3, XYZW); A = u; } // 0xD10
+-        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac); nLQ(n, 5, vi[3], 6, XYZW); A = u; }             // 0xD18
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac);                                    // 0xD20
+-        nW(n, 25, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac), XYZW);                       // 0xD28
+-        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 6, 0), _mm_setzero_ps(), &mac);                       // 0xD30
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 6, 1), A, &mac);                                     // 0xD38
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 6, 2), A, &mac);                                     // 0xD40
+-        { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 6, 3), A, &mac); n358Div(n, info, 1.0f, lane(n.R[25], 3), vu); nW(n, 6, u, XYZW); } // 0xD48
+-        A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac);                       // 0xD50
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac);                                     // 0xD58
+-        A = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac);                                     // 0xD60
+-        nW(n, 5, nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 5, 3), A, &mac), XYZW);                         // 0xD68
+-        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[6], 3), vu); nW(n, 20, u, XYZW); } // 0xD80
+-        { const __m128 u = nF<FK::Mul>(n, XYZW, nN(n, 6), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[5], 3), vu); nW(n, 6, u, XYZW); }   // 0xDB8
+-        nW(n, 5, nF<FK::Mul>(n, XYZW, nN(n, 5), nQ(n), _mm_setzero_ps(), &mac), XYZW);                 // 0xDF0
+-        nW(n, 20, nF<FK::Sub>(n, XYZ, nN(n, 20), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);              // 0xE08
+-        nW(n, 5, nF<FK::Sub>(n, XYZ, nN(n, 5), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);                // 0xE10
+-        A = blendDest(A, nF<FK::Opmula>(n, XYZ, nN(n, 5), nN(n, 20), _mm_setzero_ps(), &mac), XYZ);    // 0xE30
++        { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac); nLQ(n, 6, vi[3], 3, XYZW); A = u; } // 0xD10
++        { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac); nLQ(n, 5, vi[3], 6, XYZW); A = u; }             // 0xD18
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac);                                    // 0xD20
++        nW(n, 25, n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac), XYZW);                       // 0xD28
++        A = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 6, 0), _mm_setzero_ps(), &mac);                       // 0xD30
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 6, 1), A, &mac);                                     // 0xD38
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 6, 2), A, &mac);                                     // 0xD40
++        { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 6, 3), A, &mac); n358Div(n, info, 1.0f, lane(n.R[25], 3), vu); nW(n, 6, u, XYZW); } // 0xD48
++        A = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 5, 0), _mm_setzero_ps(), &mac);                       // 0xD50
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 5, 1), A, &mac);                                     // 0xD58
++        A = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 5, 2), A, &mac);                                     // 0xD60
++        nW(n, 5, n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 5, 3), A, &mac), XYZW);                         // 0xD68
++        { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[6], 3), vu); nW(n, 20, u, XYZW); } // 0xD80
++        { const __m128 u = n358F<R, FK::Mul>(n, XYZW, nN(n, 6), nQ(n), _mm_setzero_ps(), &mac); n358Div(n, info, 1.0f, lane(n.R[5], 3), vu); nW(n, 6, u, XYZW); }   // 0xDB8
++        nW(n, 5, n358F<R, FK::Mul>(n, XYZW, nN(n, 5), nQ(n), _mm_setzero_ps(), &mac), XYZW);                 // 0xDF0
++        nW(n, 20, n358F<R, FK::Sub>(n, XYZ, nN(n, 20), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);              // 0xE08
++        nW(n, 5, n358F<R, FK::Sub>(n, XYZ, nN(n, 5), nN(n, 6), _mm_setzero_ps(), &mac), XYZ);                // 0xE10
++        A = blendDest(A, n358F<R, FK::Opmula>(n, XYZ, nN(n, 5), nN(n, 20), _mm_setzero_ps(), &mac), XYZ);    // 0xE30
+         uint32_t crossMac = 0u;
+-        nF<FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 5), A, &crossMac); mac = crossMac;                     // 0xE38 (vf0)
++        n358F<R, FK::Opmsub>(n, XYZ, nN(n, 20), nN(n, 5), A, &crossMac); n358SetMac(n, crossMac);                     // 0xE38 (vf0)
+         vi[7] = 0x20;                                                                                  // 0xE58
+         vi[7] = i16(static_cast<int32_t>(crossMac & static_cast<uint32_t>(static_cast<uint16_t>(vi[7])))); // 0xE60 FMAND
+         if (vi[7] != 0)                                                                                // 0xE68 IBNE vi7,0xF98: de costas
+@@ -554,19 +682,19 @@
+                 ++info.fanVerts; info.ev('v');
+                 nLQ(n, 27, vi[3], 1, XYZW);                                                            // 0xEC8
+                 nLQ(n, 21, vi[3], 2, XY);                                                              // 0xED0
+-                { const __m128 u = nF<FK::Mul>(n, W, nN(n, 5), nN(n, 0), _mm_setzero_ps(), &mac); nLQ(n, 20, vi[3], 3, XYZW); A = blendDest(A, u, W); } // 0xED8 MULA.w
++                { const __m128 u = n358F<R, FK::Mul>(n, W, nN(n, 5), nN(n, 0), _mm_setzero_ps(), &mac); nLQ(n, 20, vi[3], 3, XYZW); A = blendDest(A, u, W); } // 0xED8 MULA.w
+                 vi[10] = i16(vi[10] - 1);                                                              // 0xEE0
+-                nW(n, 26, nF<FK::Mul>(n, XYZ, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xEE8
+-                nW(n, 26, nF<FK::Madd>(n, W, nN(n, 6), nN(n, 25), A, &mac), W);                        // 0xEF0 MADD.w
++                nW(n, 26, n358F<R, FK::Mul>(n, XYZ, nN(n, 25), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xEE8
++                nW(n, 26, n358F<R, FK::Madd>(n, W, nN(n, 6), nN(n, 25), A, &mac), W);                        // 0xEF0 MADD.w
+                 nW(n, 29, ftoi<0u>(nN(n, 27)), XYZW);                                                  // 0xEF8
+-                nW(n, 28, nF<FK::Mul>(n, XYZ, nN(n, 21), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xF00
++                nW(n, 28, n358F<R, FK::Mul>(n, XYZ, nN(n, 21), nQ(n), _mm_setzero_ps(), &mac), XYZ);         // 0xF00
+                 nW(n, 26, _mm_min_ps(nN(n, 26), _mm_set1_ps(vnormScalar(n.i))), W);                    // 0xF10 MINIi.w
+                 nW(n, 26, _mm_max_ps(nN(n, 26), nB(n, 0, 0)), W);                                      // 0xF30 MAXx.w
+-                A = nF<FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac);              // 0xF38
+-                A = nF<FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac);                            // 0xF40
+-                { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac); nSQ(n, 29, vi[7], 0, XYZW); A = u; } // 0xF48
++                A = n358F<R, FK::Mul>(n, XYZW, nN(n, 1), nB(n, 20, 0), _mm_setzero_ps(), &mac);              // 0xF38
++                A = n358F<R, FK::Madd>(n, XYZW, nN(n, 2), nB(n, 20, 1), A, &mac);                            // 0xF40
++                { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 3), nB(n, 20, 2), A, &mac); nSQ(n, 29, vi[7], 0, XYZW); A = u; } // 0xF48
+                 nW(n, 26, ftoi<4u>(nN(n, 26)), XYZW);                                                  // 0xF50
+-                { const __m128 u = nF<FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac); nSQ(n, 28, vi[7], -1, XYZW); nW(n, 25, u, XYZW); } // 0xF58
++                { const __m128 u = n358F<R, FK::Madd>(n, XYZW, nN(n, 4), nB(n, 20, 3), A, &mac); nSQ(n, 28, vi[7], -1, XYZW); nW(n, 25, u, XYZW); } // 0xF58
+                 vi[7] = i16(vi[7] + 3);                                                                // 0xF60
+                 vi[3] = i16(vi[3] + 3);                                                                // 0xF68
+                 nSQ(n, 26, vi[7], -2, XYZW);                                                           // 0xF70

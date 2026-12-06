@@ -1,0 +1,230 @@
+diff --git a/runtime/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/runtime/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+--- a/runtime/ps2xIOP/include/ps2x/iop/iop_subsystem.h
++++ b/runtime/ps2xIOP/include/ps2x/iop/iop_subsystem.h
+@@ -41,6 +41,12 @@
+         [[nodiscard]] bool writeMemory(uint32_t address, const void *source, size_t size);
+         [[nodiscard]] bool zeroMemory(uint32_t address, size_t size);
+         [[nodiscard]] bool isMemoryRange(uint32_t address, size_t size) const;
++        // PS2X_SIF_SEM_JOIN=1 (R2): an EE -> IOP SIF DMA (sceSifSetDma) without waiting for the IOP worker. The bytes are
++        // copied now and queued with the EE cycles that precede them; the worker applies the queue at the start of its
++        // next batch (catch-up cycles, then the write: the same order as the inline flush), and any other entry point that
++        // joins applies what is left first. Returns false (nothing queued) when the mode is off or the IOP runs inline.
++        [[nodiscard]] bool queueSifDma(uint32_t address, std::vector<uint8_t> &&data);
++        [[nodiscard]] static bool sifSemJoin() noexcept;
+ 
+         [[nodiscard]] DebugSnapshot debugSnapshot() const;
+ 
+diff --git a/runtime/ps2xIOP/src/iop_subsystem.cpp b/runtime/ps2xIOP/src/iop_subsystem.cpp
+--- a/runtime/ps2xIOP/src/iop_subsystem.cpp
++++ b/runtime/ps2xIOP/src/iop_subsystem.cpp
+@@ -239,6 +239,13 @@
+             static const bool enabled = [] { const char *v = std::getenv("PS2X_IOP_THREAD"); return !v || *v != '0'; }();
+             return enabled;
+         }
++
++        // PS2X_SIF_SEM_JOIN=1 (R2): sceSifSetDma queues instead of joining (see IopSubsystem::queueSifDma).
++        bool sifSemJoinEnabled()
++        {
++            static const bool enabled = [] { const char *v = std::getenv("PS2X_SIF_SEM_JOIN"); return v && *v == '1'; }();
++            return enabled;
++        }
+     }
+ 
+     class IopSubsystem::Impl
+@@ -348,16 +355,23 @@
+         void runEeCyclesAsync(uint64_t eeCycles) noexcept
+         {
+             pendingEeCycles += eeCycles;
+-            if (pendingEeCycles < kAsyncBatchEeCycles)
++            if (pendingEeCycles + sifQueuedCycles < kAsyncBatchEeCycles)
+                 return;
+             // While the worker is still on the previous batch, keep running and let cycles pile up (the EE skipping
+             // idle time produces several batches back to back), up to kMaxAsyncLagEeCycles; then wait as before.
+             // Every IOP interaction (RPC, SIF DMA, IOP memory) still joins and catches up first.
+-            if (busy.load(std::memory_order_acquire) && pendingEeCycles < kMaxAsyncLagEeCycles)
++            if (busy.load(std::memory_order_acquire) && pendingEeCycles + sifQueuedCycles < kMaxAsyncLagEeCycles)
+                 return;
+-            join();
++            joinImpl(false);
+             postedEeCycles = pendingEeCycles;
+             pendingEeCycles = 0u;
++            if (!sifQueue.empty())
++            {
++                // The worker is idle (joined): the queue goes with this batch, ahead of its cycles.
++                sifAppliedOnWorker.fetch_add(static_cast<uint32_t>(sifQueue.size()), std::memory_order_relaxed);
++                postedSifQueue.swap(sifQueue);
++                sifQueuedCycles = 0u;
++            }
+             if (!worker.joinable())
+                 worker = std::thread([this] { workerLoop(); });
+ #if defined(_WIN32)
+@@ -382,8 +396,30 @@
+             }
+         }
+ 
++        // PS2X_SIF_SEM_JOIN=1: queued SIF DMA writes, each after the EE cycles that preceded it.
++        struct SifDmaItem
++        {
++            uint64_t cyclesBefore;
++            uint32_t address;
++            std::vector<uint8_t> data;
++        };
++
++        void applySifItems(std::vector<SifDmaItem> &items) noexcept
++        {
++            for (SifDmaItem &item : items)
++            {
++                if (item.cyclesBefore != 0u)
++                    emulator.runEeCycles(item.cyclesBefore);
++                (void)emulator.writeMemory(item.address, item.data.data(), item.data.size());
++            }
++            items.clear();
++        }
++
+         // Waits for the running batch, then replays its EE-side effects on this (the EE) thread.
+-        void join() noexcept
++        void join() noexcept { joinImpl(true); }
++
++        // applySif = false only when posting the next batch: the queue then travels with it and the worker applies it.
++        void joinImpl(bool applySif) noexcept
+         {
+             if (!worker.joinable())
+                 return;
+@@ -403,6 +439,13 @@
+                 {
+                 }
+             }
++            if (applySif && !sifQueue.empty())
++            {
++                // Something touches the IOP before the next batch: apply the queue here, as the inline flush would have.
++                sifAppliedOnEe.fetch_add(static_cast<uint32_t>(sifQueue.size()), std::memory_order_relaxed);
++                applySifItems(sifQueue);
++                sifQueuedCycles = 0u;
++            }
+             deferringHost.drain();
+         }
+ 
+@@ -470,6 +513,8 @@
+         void runPostedBatch()
+         {
+             const auto batchStart = std::chrono::steady_clock::now();
++            if (!postedSifQueue.empty())
++                applySifItems(postedSifQueue);
+             emulator.runEeCycles(postedEeCycles);
+             const auto batchEnd = std::chrono::steady_clock::now();
+             // PS2X_IOP_THREAD_STATS=1: batches per second, worker busy time and EE join wait, every 5 s.
+@@ -489,6 +534,10 @@
+                                  batches / windowS, busyUs / (windowS * 1e4), busyUs / static_cast<double>(batches),
+                                  joinWaitUs.exchange(0.0) / (windowS * 1e4), workerWakes.exchange(0u) / windowS,
+                                  joinSleeps.exchange(0u) / windowS);
++                    if (sifSemJoinEnabled())
++                        std::fprintf(stderr, "[iop-thread] sif sem join: %.0f SetDma/s na fila, aplicados no worker %.0f/s, no EE (join) %.0f/s\n",
++                                     sifQueuedCount.exchange(0u) / windowS, sifAppliedOnWorker.exchange(0u) / windowS,
++                                     sifAppliedOnEe.exchange(0u) / windowS);
+                     windowStart = batchEnd;
+                     busyUs = 0.0;
+                     batches = 0u;
+@@ -559,6 +608,12 @@
+         std::atomic<uint32_t> workerWakes{0u};
+         std::atomic<uint32_t> joinSleeps{0u};
+         std::atomic<double> joinWaitUs{0.0};
++        std::vector<SifDmaItem> sifQueue;       // EE thread only
++        std::vector<SifDmaItem> postedSifQueue; // handed to the worker with a batch (busy = true publishes it)
++        uint64_t sifQueuedCycles = 0u;          // EE cycles held in sifQueue
++        std::atomic<uint32_t> sifQueuedCount{0u};
++        std::atomic<uint32_t> sifAppliedOnWorker{0u};
++        std::atomic<uint32_t> sifAppliedOnEe{0u};
+         std::mutex wakeMutex;
+         std::condition_variable wakeCv;
+         detail::ServiceList coreServices;
+@@ -783,10 +838,30 @@
+ 
+     bool IopSubsystem::isMemoryRange(uint32_t address, size_t size) const
+     {
+-        m_impl->join();
++        // A pure range check (constant IOP RAM layout): with PS2X_SIF_SEM_JOIN=1 it no longer waits for the worker.
++        if (!sifSemJoinEnabled())
++            m_impl->join();
+         return m_impl->emulator.isMemoryRange(address, size);
+     }
+ 
++    bool IopSubsystem::sifSemJoin() noexcept
++    {
++        return sifSemJoinEnabled();
++    }
++
++    bool IopSubsystem::queueSifDma(uint32_t address, std::vector<uint8_t> &&data)
++    {
++        if (!sifSemJoinEnabled() || !iopThreadEnabled() || !m_impl->worker.joinable() ||
++            !m_impl->emulator.isMemoryRange(address, data.size()))
++            return false;
++        const uint64_t cycles = m_impl->pendingEeCycles;
++        m_impl->pendingEeCycles = 0u;
++        m_impl->sifQueuedCycles += cycles;
++        m_impl->sifQueue.push_back({cycles, address, std::move(data)});
++        m_impl->sifQueuedCount.fetch_add(1u, std::memory_order_relaxed);
++        return true;
++    }
++
+     DebugSnapshot IopSubsystem::debugSnapshot() const
+     {
+         m_impl->flushEeCycles();
+diff --git a/runtime/ps2xRuntime/include/ps2_runtime.h b/runtime/ps2xRuntime/include/ps2_runtime.h
+--- a/runtime/ps2xRuntime/include/ps2_runtime.h
++++ b/runtime/ps2xRuntime/include/ps2_runtime.h
+@@ -301,6 +301,8 @@
+     bool writeIopMemory(uint32_t address, const void *source, size_t size);
+     bool zeroIopMemory(uint32_t address, size_t size);
+     bool isIopMemoryRange(uint32_t address, size_t size) const;
++    // PS2X_SIF_SEM_JOIN=1: queue an EE -> IOP SIF DMA write for the IOP worker (false: do it the old way).
++    bool queueIopSifDma(uint32_t address, std::vector<uint8_t> &&data);
+ 
+     using DebugUiCallback = void (*)(PS2Runtime &runtime, void *userData);
+     void setDebugUiCallbacks(DebugUiCallback initCallback,
+diff --git a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+--- a/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
++++ b/runtime/ps2xRuntime/src/lib/ps2_runtime.cpp
+@@ -962,6 +962,11 @@
+     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
+ }
+ 
++bool PS2Runtime::queueIopSifDma(uint32_t address, std::vector<uint8_t> &&data)
++{
++    return m_iopSubsystem && m_iopSubsystem->queueSifDma(address, std::move(data));
++}
++
+ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
+ {
+     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
+diff --git a/runtime/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/runtime/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+--- a/runtime/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
++++ b/runtime/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
+@@ -3,6 +3,7 @@
+ #include "ps2x/state_io.h"
+ #include "../Syscalls/RPC.h"
+ #include "../../ps2_iop_transport.h"
++#include "ps2x/iop/iop_subsystem.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/ee_scheduler.h"
+ 
+@@ -792,9 +793,20 @@
+ 
+         if (ok)
+         {
++            // PS2X_SIF_SEM_JOIN=1 (R2): copy the bytes now and queue them for the IOP worker (applied at the start of
++            // its next batch, after the EE cycles that precede them) instead of joining the running batch and catching
++            // the IOP up here. The SIF transfer notifications are no-ops in every service, so only the write moves.
++            static const bool sifSemJoin = ps2x::iop::IopSubsystem::sifSemJoin();
+             for (uint32_t i = 0; i < pendingCount; ++i)
+             {
+                 const Ps2SifDmaTransfer &xfer = pending[i];
++                if (sifSemJoin && runtime)
++                {
++                    std::vector<uint8_t> queued(static_cast<uint32_t>(xfer.size));
++                    if (readEeRange(rdram, xfer.src, queued.data(), static_cast<uint32_t>(xfer.size)) &&
++                        runtime->queueIopSifDma(xfer.dest, std::move(queued)))
++                        continue;
++                }
+                 if (runtime)
+                 {
+                     PS2IopTransport::notifyTransfer(runtime, rdram, {
